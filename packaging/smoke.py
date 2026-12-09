@@ -242,6 +242,44 @@ def mac(files, tmp, args):
         consumer(expanded_app / "Contents/MacOS", tmp / "data", args.screenshot)
 
 
+def verify_windows_uninstall(dest, log):
+    # Inno starts a temporary copy of the uninstaller. Wait for the entire
+    # process tree, including that copy, before inspecting removed files.
+    env = os.environ.copy()
+    env["CALENDAR_UNINSTALLER"] = str(dest / "unins000.exe")
+    env["CALENDAR_UNINSTALL_LOG"] = str(log)
+    script = """$ErrorActionPreference='Stop'
+$arguments=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="' + $env:CALENDAR_UNINSTALL_LOG + '"'))
+$process=Start-Process -FilePath $env:CALENDAR_UNINSTALLER -ArgumentList $arguments -Wait -PassThru
+exit $process.ExitCode"""
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=env,
+        check=False,
+        timeout=180,
+    )
+    remaining = [name for name in (CLI, GUI) if (dest / (name + ".exe")).exists()]
+    task = subprocess.run(
+        ["schtasks", "/Query", "/TN", TITLE],
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+    if result.returncode or remaining or task.returncode == 0:
+        details = (
+            log.read_text(encoding="utf-8-sig", errors="replace")
+            if log.is_file()
+            else "No uninstall log"
+        )
+        raise RuntimeError(
+            f"Windows uninstall returned {result.returncode}, remaining apps {remaining}, "
+            f"scheduled task present: {task.returncode == 0}.\n{details[-7000:]}"
+        )
+    print(
+        "Verified Windows uninstaller removed the CLI, native app and scheduled task."
+    )
+
+
 def windows(files, tmp, args):
     archive = one(files, f"*-{args.target}.zip")
     dest = tmp / "portable"
@@ -249,8 +287,12 @@ def windows(files, tmp, args):
         package.extractall(dest)
     if args.install:
         setup = one(files, f"*-{args.target}-setup.exe")
-        dest = tmp / "installed"
-        command(setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/DIR={dest}")
+        dest = Path(os.environ["LOCALAPPDATA"]) / "Programs" / TITLE
+        if dest.exists():
+            raise ValueError(
+                "Windows installer checks require an unused per-user application folder"
+            )
+        command(setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
     # Headless Windows runners supply an integrity-checked OpenGL driver
     # beside the installed executable. This only changes the disposable test.
     if driver := os.environ.get("CALENDAR_SMOKE_DISPLAY"):
@@ -267,20 +309,7 @@ def windows(files, tmp, args):
             )
     finally:
         if args.install:
-            command(
-                dest / "unins000.exe", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
-            )
-            if (dest / (CLI + ".exe")).exists() or (dest / (GUI + ".exe")).exists():
-                raise ValueError("Uninstaller left an application executable")
-            if (
-                subprocess.run(
-                    ["schtasks", "/Query", "/TN", TITLE],
-                    check=False,
-                    capture_output=True,
-                ).returncode
-                == 0
-            ):
-                raise ValueError("Uninstaller left the Calendar Sync scheduled task")
+            verify_windows_uninstall(dest, tmp / "uninstall.log")
 
 
 def linux(files, tmp, args):

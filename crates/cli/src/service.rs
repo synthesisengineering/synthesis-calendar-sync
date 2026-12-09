@@ -292,7 +292,12 @@ pub fn run(dir: &Path, action: ServiceCommand) -> Result<Value> {
         }
         ServiceCommand::Install { dry_run } => {
             let exe = std::env::current_exe()?.canonicalize()?;
-            let dir = dir.canonicalize()?;
+            let dir = if dry_run {
+                std::path::absolute(dir)?
+            } else {
+                fs::create_dir_all(dir)?;
+                dir.canonicalize()?
+            };
             let definition = platform::definition(&exe, &dir)?;
             if dry_run {
                 return Ok(json!({"dry_run":true,"path":path,"definition":definition}));

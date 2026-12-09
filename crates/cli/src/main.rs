@@ -463,6 +463,11 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             .data_local_dir()
             .to_path_buf(),
     };
+    // Registration belongs to the OS. A missing or unreadable calendar
+    // database must not prevent a user from stopping the background job.
+    if let Command::Service { command } = command {
+        return service::run(&dir, command);
+    }
     let s = Store::open(&dir)?;
     match command {
         Command::Status => Ok(
@@ -545,7 +550,7 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             }
             std::thread::sleep(Duration::from_secs(interval));
         },
-        Command::Service { command } => service::run(&s.dir, command),
+        Command::Service { .. } => unreachable!(),
         _ => unreachable!(),
     }
 }

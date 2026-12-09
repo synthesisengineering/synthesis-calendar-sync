@@ -86,6 +86,22 @@ fn first_visit_runs_without_accounts_or_a_state_directory() {
             .all(|r| r["title"] == "Busy")
     );
 }
+
+#[test]
+fn service_preview_works_with_the_calendar_database_offline() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("no account data");
+    let preview = invoke(&[
+        "--data-dir",
+        path.to_str().unwrap(),
+        "--json",
+        "service",
+        "install",
+        "--dry-run",
+    ]);
+    assert_eq!(preview["dry_run"], true);
+    assert!(!path.exists());
+}
 #[test]
 fn empty_install_roundtrips_status_and_declines_unknown_routes() {
     let root = tempfile::tempdir().unwrap();
