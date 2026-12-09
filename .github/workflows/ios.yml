@@ -21,22 +21,49 @@ jobs:
       - uses: actions/checkout@v4
       - name: Test calendar identity and duplicate handling
         run: swift test --package-path ios
-      - name: Select an installed iPhone simulator
+      - name: Create a disposable iPhone
         run: |
           DEVICE=$(python3 - <<'PY'
-          import json, subprocess
-          runtimes = json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"]))["devices"]
-          devices=[dev for runtime,items in runtimes.items() if ".iOS-" in runtime for dev in items if dev["name"].startswith("iPhone")]
-          if not devices: raise SystemExit("No iPhone simulator is installed")
-          print(devices[0]["udid"])
+          import json, os, subprocess
+          simctl = ["xcrun", "simctl"]
+          runtimes = json.loads(subprocess.check_output(simctl + ["list", "devices", "available", "-j"]))["devices"]
+          for runtime, devices in runtimes.items():
+              if ".iOS-" not in runtime:
+                  continue
+              template = next((d for d in devices if d["name"].startswith("iPhone")), None)
+              if template:
+                  name = "Calendar Sync CI " + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+                  print(subprocess.check_output(simctl + ["create", name, template["deviceTypeIdentifier"], runtime], text=True).strip())
+                  break
+          else:
+              raise SystemExit("No installed iPhone simulator runtime is available")
           PY
           )
           echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
           xcrun simctl boot "$DEVICE"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Build and exercise the native calendar
+      - name: Test the denied and authorized EventKit reader
         run: |
-          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/calendar-build" -resultBundlePath iPhone.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+          bundle=org.synthesiswork.calendar-sync.mobile
+          build="$RUNNER_TEMP/calendar-build"
+          options=(-project ios/CalendarSync.xcodeproj -scheme CalendarSync -destination "platform=iOS Simulator,id=$DEVICE"
+                   -derivedDataPath "$build" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO)
+          xcodebuild "${options[@]}" build-for-testing
+          xcrun simctl install "$DEVICE" "$build/Build/Products/Debug-iphonesimulator/CalendarSync.app"
+          denied=CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable
+          xcrun simctl privacy "$DEVICE" revoke calendar "$bundle"
+          xcodebuild "${options[@]}" -only-testing:"$denied" -resultBundlePath iPhonePermission.xcresult test-without-building
+          xcrun simctl privacy "$DEVICE" grant calendar "$bundle"
+          xcodebuild "${options[@]}" -skip-testing:"$denied" -resultBundlePath iPhone.xcresult test-without-building
+          python3 - <<'PY'
+          import json, subprocess
+          for path, minimum in [("iPhonePermission.xcresult", 1), ("iPhone.xcresult", 2)]:
+              result = json.loads(subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", path]))
+              if result["skippedTests"] or result["passedTests"] < minimum:
+                  raise SystemExit(f"{path}: expected at least {minimum} passing tests with no skips, got {result}")
+          PY
+      - name: Capture the example calendar
+        run: |
           xcrun simctl launch "$DEVICE" org.synthesiswork.calendar-sync.mobile -use-device-calendars NO
           xcrun simctl io "$DEVICE" screenshot iPhone.png
       - name: Package the tested simulator application
@@ -60,4 +87,10 @@ jobs:
           name: iPhone-calendar-verification
           path: |
             iPhone.xcresult
+            iPhonePermission.xcresult
             iPhone.png
+      - name: Remove the disposable iPhone
+        if: always() && env.DEVICE != ''
+        run: |
+          xcrun simctl shutdown "$DEVICE" || true
+          xcrun simctl delete "$DEVICE"

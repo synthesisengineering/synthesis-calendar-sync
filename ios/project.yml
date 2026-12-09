@@ -32,6 +32,17 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         ITSAppUsesNonExemptEncryption: false
+  CalendarSyncDeviceTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests/Device]
+    dependencies:
+      - target: CalendarSync
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: org.synthesiswork.calendar-sync.mobile.devicetests
+        SUPPORTED_PLATFORMS: iphonesimulator
   CalendarSyncUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -48,4 +59,4 @@ schemes:
       targets:
         CalendarSync: all
     test:
-      targets: [CalendarSyncUITests]
+      targets: [CalendarSyncDeviceTests, CalendarSyncUITests]

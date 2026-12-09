@@ -9,12 +9,20 @@
 /* Begin PBXBuildFile section */
 		2FCA070503C656D53C1D1D20 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DF107BD882AA22F1FCF9941B /* Assets.xcassets */; };
 		5A841A31A4B11D3E6BC4B59A /* CalendarIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAFD0FE76E8F6B5F4F5F6D70 /* CalendarIndex.swift */; };
+		7F25C18245E9FCE1B6919B50 /* DeviceCalendarIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5120994EB8175D6F9314A698 /* DeviceCalendarIntegrationTests.swift */; };
 		B0573D8FA132A658879094CE /* CalendarSyncUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA23D565E8E288921CFAE21F /* CalendarSyncUITests.swift */; };
 		D194D2FBC4E8AFD3932E2E68 /* DeviceCalendar.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3442A338AD15BF9BAF45B26 /* DeviceCalendar.swift */; };
 		FEDFD389960BD813366CF6FB /* CalendarHome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67498ABA2592969A6C7A5685 /* CalendarHome.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		AA988C7E20AFEBC518BD6B70 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 10005FF400F1B6F87E2D7691 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 5000AE4A053B2688BA687654;
+			remoteInfo = CalendarSync;
+		};
 		C78CC72F6B807A146CDEC7FA /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 10005FF400F1B6F87E2D7691 /* Project object */;
@@ -25,6 +33,8 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		0AE030A0EF7D69381D69EF76 /* CalendarSyncDeviceTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CalendarSyncDeviceTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		5120994EB8175D6F9314A698 /* DeviceCalendarIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCalendarIntegrationTests.swift; sourceTree = "<group>"; };
 		67498ABA2592969A6C7A5685 /* CalendarHome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarHome.swift; sourceTree = "<group>"; };
 		7ADF1876E6988B9A7E1B4082 /* CalendarSyncUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CalendarSyncUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A3442A338AD15BF9BAF45B26 /* DeviceCalendar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCalendar.swift; sourceTree = "<group>"; };
@@ -40,15 +50,26 @@
 			children = (
 				AF17CBCC695520E4DE331514 /* App */,
 				974908498525479F57AB15F9 /* CalendarIndex */,
+				4A4F0E5266377AEA47C62EAD /* Device */,
 				CBB85D42E6C8E84FB2721F82 /* UI */,
 				5AFA9CC88CCA93D9D4DFF451 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		4A4F0E5266377AEA47C62EAD /* Device */ = {
+			isa = PBXGroup;
+			children = (
+				5120994EB8175D6F9314A698 /* DeviceCalendarIntegrationTests.swift */,
+			);
+			name = Device;
+			path = Tests/Device;
 			sourceTree = "<group>";
 		};
 		5AFA9CC88CCA93D9D4DFF451 /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				D418012FBDE6D6537B48B07C /* CalendarSync.app */,
+				0AE030A0EF7D69381D69EF76 /* CalendarSyncDeviceTests.xctest */,
 				7ADF1876E6988B9A7E1B4082 /* CalendarSyncUITests.xctest */,
 			);
 			name = Products;
@@ -104,6 +125,24 @@
 			productReference = D418012FBDE6D6537B48B07C /* CalendarSync.app */;
 			productType = "com.apple.product-type.application";
 		};
+		7B70E3732C89690245DF516D /* CalendarSyncDeviceTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1A2555D603F2753CDF912878 /* Build configuration list for PBXNativeTarget "CalendarSyncDeviceTests" */;
+			buildPhases = (
+				35EBBACEFEEB2CCCD21D0C3E /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				EB2C9D5BFDE419853E957328 /* PBXTargetDependency */,
+			);
+			name = CalendarSyncDeviceTests;
+			packageProductDependencies = (
+			);
+			productName = CalendarSyncDeviceTests;
+			productReference = 0AE030A0EF7D69381D69EF76 /* CalendarSyncDeviceTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		D9F659F0C2CBC703DEDF39CE /* CalendarSyncUITests */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 0A48A7E57D53D30602CD2DDD /* Build configuration list for PBXNativeTarget "CalendarSyncUITests" */;
@@ -151,6 +190,7 @@
 			projectRoot = "";
 			targets = (
 				5000AE4A053B2688BA687654 /* CalendarSync */,
+				7B70E3732C89690245DF516D /* CalendarSyncDeviceTests */,
 				D9F659F0C2CBC703DEDF39CE /* CalendarSyncUITests */,
 			);
 		};
@@ -168,6 +208,14 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		35EBBACEFEEB2CCCD21D0C3E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7F25C18245E9FCE1B6919B50 /* DeviceCalendarIntegrationTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		6D9311D9DBD496D4AB0A6878 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -193,6 +241,11 @@
 			isa = PBXTargetDependency;
 			target = 5000AE4A053B2688BA687654 /* CalendarSync */;
 			targetProxy = C78CC72F6B807A146CDEC7FA /* PBXContainerItemProxy */;
+		};
+		EB2C9D5BFDE419853E957328 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 5000AE4A053B2688BA687654 /* CalendarSync */;
+			targetProxy = AA988C7E20AFEBC518BD6B70 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -388,6 +441,42 @@
 			};
 			name = Debug;
 		};
+		EC1DA566E957D293C6E2C6B5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "org.synthesiswork.calendar-sync.mobile.devicetests";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CalendarSync.app/CalendarSync";
+			};
+			name = Debug;
+		};
+		F994C1DED672A4CD61AC1C87 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "org.synthesiswork.calendar-sync.mobile.devicetests";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CalendarSync.app/CalendarSync";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -396,6 +485,15 @@
 			buildConfigurations = (
 				A8B8B12C81BA9BBB0190ED80 /* Debug */,
 				270FD0B59201C835BD172E15 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		1A2555D603F2753CDF912878 /* Build configuration list for PBXNativeTarget "CalendarSyncDeviceTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				EC1DA566E957D293C6E2C6B5 /* Debug */,
+				F994C1DED672A4CD61AC1C87 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

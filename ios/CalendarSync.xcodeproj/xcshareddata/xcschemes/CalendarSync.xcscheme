@@ -45,6 +45,17 @@
             parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "7B70E3732C89690245DF516D"
+               BuildableName = "CalendarSyncDeviceTests.xctest"
+               BlueprintName = "CalendarSyncDeviceTests"
+               ReferencedContainer = "container:CalendarSync.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "D9F659F0C2CBC703DEDF39CE"
                BuildableName = "CalendarSyncUITests.xctest"
                BlueprintName = "CalendarSyncUITests"

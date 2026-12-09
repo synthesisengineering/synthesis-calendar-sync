@@ -123,7 +123,8 @@ import SwiftUI
     defaults.set(links, forKey: "manual-event-links")
   }
   func edit(_ row: CalendarEntry) -> EKEvent? {
-    guard mode == .device, row.editable, !row.isMirror, links[row.id] == nil,
+    guard mode == .device, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
+      row.editable, !row.isMirror, links[row.id] == nil,
       let event = originals[row.id], event.calendar.allowsContentModifications
     else { return nil }
     return event
@@ -143,10 +144,13 @@ struct OriginalEditor: UIViewControllerRepresentable {
   }
   func makeCoordinator() -> Coordinator { Coordinator(closed) }
   func makeUIViewController(context: Context) -> EKEventEditViewController {
+    makeController(delegate: context.coordinator)
+  }
+  func makeController(delegate: Coordinator) -> EKEventEditViewController {
     let controller = EKEventEditViewController()
     controller.eventStore = store
     controller.event = event
-    controller.editViewDelegate = context.coordinator
+    controller.editViewDelegate = delegate
     return controller
   }
   func updateUIViewController(_ uiViewController: EKEventEditViewController, context: Context) {}
