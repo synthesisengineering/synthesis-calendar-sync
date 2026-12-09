@@ -97,12 +97,15 @@ impl Client {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Job {
+    Agenda(String),
+    Rename,
     Demo,
     Status,
     Model,
     SetupModel,
     Service,
     Connect,
+    AuthorizeReaders(String),
     Calendars(String),
     AddRoute,
     Mesh,
@@ -180,6 +183,7 @@ pub struct Options {
     pub data_dir: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub smoke_test: bool,
+    pub assistant: bool,
 }
 
 impl Options {
@@ -191,7 +195,12 @@ impl Options {
                 Some("--data-dir") => options.data_dir = Some(args.next().ok_or("--data-dir needs a directory")?.into()),
                 Some("--screenshot") => options.screenshot = Some(args.next().ok_or("--screenshot needs a PNG path")?.into()),
                 Some("--smoke-test") => options.smoke_test = true,
-                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--smoke-test] [--screenshot PNG]".into()),
+                Some("--view") => match args.next().and_then(|arg| arg.into_string().ok()).as_deref() {
+                    Some("assistant") => options.assistant = true,
+                    Some("calendar") => options.assistant = false,
+                    _ => return Err("--view accepts calendar or assistant".into()),
+                },
+                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant] [--smoke-test] [--screenshot PNG]".into()),
             }
         }
         Ok(options)

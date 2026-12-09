@@ -1,4 +1,5 @@
 //! Shared availability projection. External mutations are performed only by the application.
+pub mod agenda;
 pub mod model;
 pub mod sample;
 
@@ -302,6 +303,7 @@ pub fn reconcile(
             })?;
         let stored = Tracked {
             mirror: Mirror {
+                mobile_link: event.mobile_link.clone(),
                 key: key.clone(),
                 title: event.title.clone(),
                 span: event.span.clone(),
@@ -341,6 +343,11 @@ pub fn reconcile(
             status = "Owner override".into();
         }
         let mirror = Mirror {
+            mobile_link: event
+                .ical_uid
+                .as_deref()
+                .filter(|uid| !uid.is_empty())
+                .map(|uid| fingerprint(&["mobile-v1", &key, uid])),
             key: key.clone(),
             title: route.policy.title(category, audience).into(),
             span: event.span.clone(),

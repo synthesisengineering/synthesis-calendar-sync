@@ -12,6 +12,8 @@ The desktop flow requests delegated `User.Read`, `Calendars.ReadWrite`, `Calenda
 
 For an independently built copy, register a public native client in Microsoft Entra. Select the work, school and personal account types you intend to support. Configure the application's loopback redirect according to Microsoft's desktop guidance and the URI used by this client. Enter its application ID in the dialog or use `--client-id`. Organization policy may require an administrator’s consent.
 
+The optional **Verify named coworkers** setting asks a Microsoft work or school account for the delegated `User.ReadBasic.All` permission. Calendar Sync needs this to tell an individually named coworker from an unresolved account or group. Use `authorize-readers ACCOUNT` to add it to an existing account. The consent must return to the same Microsoft user. Generic Busy sharing works without the directory permission. [Microsoft Graph user lookup](https://learn.microsoft.com/en-us/graph/api/user-get?view=graph-rest-1.0)
+
 ## Apple iCloud
 
 Use an Apple Account with two-factor authentication, generate an app-specific password and enter it in the native dialog. The CLI prompts without echoing it. Calendar Sync discovers calendars with CalDAV and checks destination write privileges. An iCloud destination receives Busy because a complete list of title readers is unavailable. Revoke an app-specific password in your Apple Account settings. [Apple app-specific passwords](https://support.apple.com/en-us/102654)

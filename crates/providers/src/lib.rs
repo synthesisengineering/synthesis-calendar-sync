@@ -7,7 +7,7 @@ mod http;
 mod tests;
 
 use anyhow::{Result, ensure};
-pub use auth::{connect_icloud, connect_oauth, disconnect};
+pub use auth::{authorize_readers, connect_icloud, connect_oauth, disconnect};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +78,17 @@ pub struct Event {
     pub id: String,
     /// Provider object ID for conditional writes to previously owned mirrors.
     pub remote_id: String,
+    #[serde(default)]
+    pub ical_uid: Option<String>,
+    /// Opaque correlation digest proven by this copy's provider ownership marker.
+    #[serde(default)]
+    pub mobile_link: Option<String>,
+    /// Native provider editor, restricted to the calendar service's HTTPS addresses.
+    #[serde(default)]
+    pub open_url: Option<String>,
+    /// The original's shape supports a rename. Save rechecks the account's write permission.
+    #[serde(default)]
+    pub can_rename: bool,
     pub title: String,
     pub notes: String,
     pub span: Span,
@@ -92,6 +103,8 @@ pub struct Mirror {
     pub key: String,
     pub title: String,
     pub span: Span,
+    #[serde(default)]
+    pub mobile_link: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,6 +138,26 @@ fn valid_key(key: &str) -> bool {
             s.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
+}
+
+const MOBILE_PREFIX: &str = "urn:synthesiswork:calendar-sync:v1:";
+
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn mobile_note(m: &Mirror) -> Option<String> {
+    m.mobile_link
+        .as_ref()
+        .map(|digest| format!("{MOBILE_PREFIX}{}:{digest}", m.key))
+}
+
+fn mobile_digest(note: &str, key: Option<&str>) -> Option<String> {
+    let key = key.filter(|key| valid_key(key))?;
+    let (claimed, digest) = note.trim().strip_prefix(MOBILE_PREFIX)?.split_once(':')?;
+    (claimed == key && valid_digest(digest)).then(|| digest.to_owned())
 }
 
 pub struct Provider {
@@ -172,6 +205,10 @@ impl Provider {
     ) -> Result<Receipt> {
         ensure!(valid_key(&mirror.key), "Invalid mirror identity");
         ensure!(
+            mirror.mobile_link.as_deref().is_none_or(valid_digest),
+            "Invalid mobile correlation digest"
+        );
+        ensure!(
             TITLES.contains(&mirror.title.as_str()),
             "The proposed title is outside the privacy vocabulary"
         );
@@ -207,6 +244,26 @@ impl Provider {
         match self.kind {
             ProviderKind::Icloud => caldav::remove(&self.api, calendar_id, key, previous),
             kind => cloud::remove(&self.api, kind, calendar_id, key, previous),
+        }
+    }
+
+    /// Rename an original after checking its current calendar, ownership, revision and event shape.
+    pub fn edit_original(
+        &self,
+        calendar_id: &str,
+        previous: &Receipt,
+        title: &str,
+    ) -> Result<Receipt> {
+        http::check_receipt(previous)?;
+        ensure!(
+            !title.trim().is_empty()
+                && title.chars().count() <= 512
+                && !title.chars().any(char::is_control),
+            "Enter a single-line title of up to 512 characters"
+        );
+        match self.kind {
+            ProviderKind::Icloud => caldav::edit_original(&self.api, calendar_id, previous, title),
+            kind => cloud::edit_original(&self.api, kind, calendar_id, previous, title),
         }
     }
 }

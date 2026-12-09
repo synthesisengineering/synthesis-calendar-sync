@@ -17,6 +17,10 @@ fn event(id: &str, start: u32) -> Event {
     Event {
         id: id.into(),
         remote_id: id.into(),
+        ical_uid: None,
+        mobile_link: None,
+        open_url: None,
+        can_rename: false,
         title: "Original private text".into(),
         notes: "Original private notes".into(),
         span: Span::Timed {

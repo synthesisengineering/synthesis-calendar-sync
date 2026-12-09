@@ -314,6 +314,91 @@ fn marker(v: &Value, google: bool) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn note(v: &Value, google: bool) -> String {
+    if google {
+        return v["description"].as_str().unwrap_or("").to_owned();
+    }
+    let Some(body) = v["body"]["content"].as_str() else {
+        return v["bodyPreview"].as_str().unwrap_or("").to_owned();
+    };
+    if !v["body"]["contentType"]
+        .as_str()
+        .is_some_and(|v| v.eq_ignore_ascii_case("html"))
+    {
+        return body.to_owned();
+    }
+    // Graph can wrap a plain-text note in HTML. Ignore the head and tags,
+    // then accept only an exact marker and digest from the remaining text.
+    let lower = body.to_ascii_lowercase();
+    let content = lower
+        .find("<body")
+        .and_then(|o| lower[o..].find('>').map(|n| o + n + 1))
+        .unwrap_or(0);
+    let mut text = String::new();
+    let mut rest=&body[content..];
+    while let Some((prefix, tag))=rest.split_once('<') {
+        text.push_str(prefix);
+        let Some((tag, tail))=tag.split_once('>') else {return String::new()};
+        let name=tag.trim_start_matches('/').split(|c:char|c.is_ascii_whitespace()||c=='/').next().unwrap_or("");
+        if ["body","div","p","br","li","tr","table"].iter().any(|n|name.eq_ignore_ascii_case(n)){text.push(' ');}
+        rest=tail;
+    }
+    text.push_str(rest);
+    text.replace("&nbsp;", " ")
+}
+
+fn editor_url(v: &Value, google: bool) -> Option<String> {
+    let url = Url::parse(v[if google { "htmlLink" } else { "webLink" }].as_str()?).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let path = url.path();
+    let valid = if google {
+        matches!(
+            url.host_str(),
+            Some("calendar.google.com" | "www.google.com")
+        ) && path.starts_with("/calendar/")
+    } else {
+        matches!(
+            url.host_str(),
+            Some("outlook.office.com" | "outlook.office365.com" | "outlook.live.com")
+        ) && (path.starts_with("/owa/") || path.starts_with("/calendar/"))
+    };
+    valid.then(|| url.to_string())
+}
+
+fn safe_original(v: &Value, google: bool) -> bool {
+    let marked = if google {
+        v["extendedProperties"]["private"].get(GOOGLE_KEY).is_some()
+    } else {
+        v["singleValueExtendedProperties"]
+            .as_array()
+            .is_some_and(|p| {
+                p.iter().any(|e| {
+                    e["id"]
+                        .as_str()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(PROPERTY))
+                })
+            })
+    };
+    clean_shape(v)
+        && !marked
+        && !note(v, google).contains(crate::MOBILE_PREFIX)
+        && if google {
+            v["organizer"]["self"] == true
+                && v["locked"] != true
+                && v.get("eventType").is_none_or(|t| t == "default")
+                && v["status"] != "cancelled"
+        } else {
+            v["isOrganizer"] == true && v["type"] == "singleInstance" && v["isCancelled"] != true
+                && v["attendees"].as_array().is_some_and(Vec::is_empty)
+        }
+}
+
 fn event(v: &Value, kind: ProviderKind) -> Result<Event> {
     let google = kind == ProviderKind::Google;
     let remote_id = field(v, "id")?.to_owned();
@@ -351,6 +436,13 @@ fn event(v: &Value, kind: ProviderKind) -> Result<Event> {
     Ok(Event {
         id,
         remote_id,
+        ical_uid: v[if google { "iCalUID" } else { "iCalUId" }]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        mobile_link: crate::mobile_digest(&note(v, google), marker(v, google).as_deref()),
+        open_url: editor_url(v, google),
+        can_rename: safe_original(v, google),
         span: span(v, google)?,
         title: v[if google { "summary" } else { "subject" }]
             .as_str()
@@ -403,6 +495,9 @@ fn payload(m: &Mirror, google: bool, create: bool) -> Value {
     if google {
         let mut v = json!({"summary":m.title,"start":start,"end":end,"transparency":"opaque","visibility":"default",
             "reminders":{"useDefault":false},"extendedProperties":{"private":{GOOGLE_KEY:&m.key}}});
+        if let Some(note) = crate::mobile_note(m) {
+            v["description"] = json!(note);
+        }
         if create {
             v["id"] = json!(format!("{:x}", Sha256::digest(m.key.as_bytes())));
         }
@@ -410,6 +505,9 @@ fn payload(m: &Mirror, google: bool, create: bool) -> Value {
     }
     let mut v = json!({"subject":m.title,"start":start,"end":end,"showAs":"busy","sensitivity":"normal",
          "isReminderOn":false,"isAllDay":matches!(m.span,Span::AllDay{..})});
+    if let Some(note) = crate::mobile_note(m) {
+        v["body"] = json!({"contentType":"Text","content":note});
+    }
     if create {
         v["singleValueExtendedProperties"] = json!([{"id":PROPERTY,"value":m.key}]);
         v["transactionId"] =
@@ -437,17 +535,22 @@ fn mutation_safe(v: &Value, google: bool, key: &str) -> Result<()> {
         "Target no longer identifies as this route’s mirror"
     );
     ensure!(
-        v.get("attendees")
-            .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty))
-            && v.get("attendeesOmitted").is_none_or(|flag| flag == false)
-            && v["recurrence"].is_null()
-            && v["seriesMasterId"].is_null()
-            && v["recurringEventId"].is_null()
-            && v.get("isOnlineMeeting").is_none_or(|flag| flag == false)
-            && v["conferenceData"].is_null(),
+        clean_shape(v),
         "Target now contains meeting or recurrence data; preserving it"
     );
     Ok(())
+}
+
+fn clean_shape(v: &Value) -> bool {
+    v.get("attendees")
+        .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty))
+        && v.get("attendeesOmitted").is_none_or(|flag| flag == false)
+        && v["recurrence"].is_null()
+        && v["seriesMasterId"].is_null()
+        && v["recurringEventId"].is_null()
+        && v.get("isOnlineMeeting").is_none_or(|flag| flag == false)
+        && v["conferenceData"].is_null()
+        && v["onlineMeeting"].is_null()
 }
 
 fn existing(api: &Api, kind: ProviderKind, cal: &str, id: &str) -> Result<Option<Value>> {
@@ -509,17 +612,29 @@ fn update(
         );
     }
     let stored = event(&row, kind)?;
-    if stored.title == mirror.title && stored.span == mirror.span && !stored.free {
+    if stored.title == mirror.title
+        && stored.span == mirror.span
+        && stored.mobile_link == mirror.mobile_link
+        && !stored.free
+    {
         return Ok(current);
     }
     let mut url = event_url(api, kind, cal, &current.id)?;
     if google {
         url.query_pairs_mut().append_pair("sendUpdates", "none");
     }
+    let mut body = payload(mirror, google, false);
+    if stored.mobile_link.is_some() && mirror.mobile_link.is_none() {
+        if google {
+            body["description"] = json!("");
+        } else {
+            body["body"] = json!({"contentType":"Text","content":""});
+        }
+    }
     let request = api
         .request(Method::PATCH, url)?
         .header("If-Match", &current.etag)
-        .json(&payload(mirror, google, false));
+        .json(&body);
     let reply = send(request.header("Prefer", PREFER))?;
     receipt(&reply.json()?, google, reply.etag.as_deref())
 }
@@ -638,4 +753,63 @@ pub fn remove(
         reply.ok()?;
     }
     Ok(())
+}
+
+pub fn edit_original(
+    api: &Api,
+    kind: ProviderKind,
+    calendar: &str,
+    previous: &Receipt,
+    title: &str,
+) -> Result<Receipt> {
+    let google = kind == ProviderKind::Google;
+    let permission_url = if google {
+        api.endpoint(&["users", "me", "calendarList", calendar])?
+    } else {
+        api.endpoint(&["me", "calendars", calendar])?
+    };
+    let access = get(api, permission_url)?.json()?;
+    ensure!(
+        access["id"] == calendar
+            && if google {
+                matches!(
+                    access["accessRole"].as_str(),
+                    Some("owner" | "writer" | "writerWithoutPrivateAccess")
+                )
+            } else {
+                access["canEdit"] == true
+            },
+        "This calendar does not grant event editing"
+    );
+    let row = existing(api, kind, calendar, &previous.id)?
+        .context("The original event no longer exists")?;
+    ensure!(
+        safe_original(&row, google),
+        "Open the original in its calendar to edit this event"
+    );
+    let current = receipt(&row, google, None)?;
+    ensure!(
+        current == *previous,
+        "The original changed; refresh it before saving"
+    );
+    let field = if google { "summary" } else { "subject" };
+    if row[field] == title {
+        return Ok(current);
+    }
+    let mut url = event_url(api, kind, calendar, &previous.id)?;
+    if google {
+        url.query_pairs_mut().append_pair("sendUpdates", "none");
+    }
+    let reply = send(
+        api.request(Method::PATCH, url)?
+            .header("If-Match", &current.etag)
+            .header("Prefer", PREFER)
+            .json(&json!({field:title})),
+    )?;
+    let changed = reply.json()?;
+    ensure!(
+        changed["id"] == previous.id && changed[field] == title,
+        "The provider did not confirm the original title"
+    );
+    receipt(&changed, google, reply.etag.as_deref())
 }

@@ -1,3 +1,4 @@
+use crate::agenda::Agenda;
 use crate::client::{Job, Options, Reply, Worker, words};
 use crate::view::{self, Slot, card, field, list, muted, primary, title};
 use eframe::egui::{self, Color32, Context, Frame, Margin, RichText, Ui};
@@ -10,6 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Calendar,
     Schedule,
     Accounts,
     Routes,
@@ -23,6 +25,7 @@ struct AccountForm {
     client_id: String,
     username: String,
     secret: String,
+    verify_readers: bool,
 }
 
 #[derive(Default)]
@@ -134,6 +137,8 @@ pub type Outcome = Arc<Mutex<Option<Result<(), String>>>>;
 pub struct Desktop {
     worker: Worker,
     selected: Tab,
+    agenda: Agenda,
+    initial_status: bool,
     demo: Vec<Slot>,
     demo_finished: bool,
     demo_scenario: String,
@@ -144,6 +149,7 @@ pub struct Desktop {
     service: Value,
     calendars: BTreeMap<String, Value>,
     account: AccountForm,
+    reader_consent: Option<String>,
     route: RouteForm,
     mesh_mode: bool,
     mesh_calendars: BTreeSet<String>,
@@ -182,7 +188,13 @@ impl Desktop {
         );
         Self {
             worker,
-            selected: Tab::Schedule,
+            selected: if options.assistant {
+                Tab::Schedule
+            } else {
+                Tab::Calendar
+            },
+            agenda: Agenda::default(),
+            initial_status: true,
             demo: Vec::new(),
             demo_finished: false,
             demo_scenario: "normal".into(),
@@ -193,6 +205,7 @@ impl Desktop {
             service: Value::Null,
             calendars: BTreeMap::new(),
             account: AccountForm::default(),
+            reader_consent: None,
             route: RouteForm::default(),
             mesh_mode: false,
             mesh_calendars: BTreeSet::new(),
@@ -221,6 +234,14 @@ impl Desktop {
     }
 
     fn apply_reply(&mut self, ctx: &Context, reply: Reply) {
+        if let Job::Agenda(request) = &reply.job {
+            self.agenda.accept(request, reply.value);
+            return;
+        }
+        if let Job::Rename = &reply.job {
+            self.agenda.renamed(reply.value);
+            return;
+        }
         if matches!(reply.job, Job::Demo) {
             self.demo_finished = true;
         }
@@ -237,7 +258,18 @@ impl Desktop {
                 Ok(rows) => self.demo = rows,
                 Err(err) => self.notice = Some((true, err)),
             },
-            Job::Status => self.status = value,
+            Job::Status => {
+                if self.initial_status
+                    && !self.unattended
+                    && self.capture.is_none()
+                    && !list(&value, "accounts").is_empty()
+                {
+                    self.agenda.switch(false);
+                }
+                self.initial_status = false;
+                self.status = value;
+            }
+            Job::Agenda(_) | Job::Rename => unreachable!(),
             Job::Model => self.model = value,
             Job::SetupModel => {
                 self.model = value;
@@ -248,6 +280,11 @@ impl Desktop {
                 message =
                     Some("Account connected. Discover its calendars to choose a route.".to_owned());
                 self.account = AccountForm::default();
+                self.refresh(ctx);
+            }
+            Job::AuthorizeReaders(_) => {
+                self.reader_consent = None;
+                message = Some("Microsoft account consent updated. Preview the destination again to check its readers.".into());
                 self.refresh(ctx);
             }
             Job::Remove(_) | Job::Disconnect(_) => {
@@ -321,8 +358,16 @@ impl Desktop {
             }
             Job::Sync(_) => {
                 self.preview = None;
-                message =
-                    Some("Sync pass finished. The current route status is available below.".into());
+                if let Some(error) = list(&value, "errors").first() {
+                    self.notice = Some((
+                        true,
+                        format!("Sync needs attention. {}", field(error, "error")),
+                    ));
+                } else {
+                    message = Some(
+                        "Sync pass finished. The current route status is available below.".into(),
+                    );
+                }
                 self.refresh(ctx);
             }
             Job::SetService(installed) => {
@@ -374,7 +419,8 @@ impl Desktop {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (tab, label) in [
-                        (Tab::Schedule, "Sample schedule"),
+                        (Tab::Calendar, "Calendar"),
+                        (Tab::Schedule, "Assistant view"),
                         (Tab::Accounts, "Accounts"),
                         (Tab::Routes, "Routes"),
                         (Tab::Health, "Sync health"),
@@ -496,7 +542,21 @@ impl Desktop {
                         if ui.button("Disconnect").clicked() {
                             self.live_action = Some(Confirmation::Disconnect(id.into()));
                         }
+                        if field(account, "provider").eq_ignore_ascii_case("outlook")
+                            && ui.button("Review coworker verification").clicked() {
+                            self.reader_consent = Some(id.into());
+                        }
                     });
+                    if self.reader_consent.as_deref() == Some(id) {
+                        muted(ui, "On a work or school account, Microsoft can verify the named coworkers who may read scheduling guidance. Review this additional directory permission in your browser.");
+                        let action = Job::AuthorizeReaders(id.into());
+                        if primary(ui, "Review Microsoft permission", !self.worker.pending.contains_key(&action)) {
+                            self.worker.start(ui.ctx(), action, "Reviewing Microsoft consent", words(&["authorize-readers", id]), None);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.reader_consent = None;
+                        }
+                    }
                     if let Some(data) = self.calendars.get(id) {
                         for cal in list(data, "calendars") {
                             ui.label(format!(
@@ -527,6 +587,7 @@ impl Desktop {
                         self.account.secret.zeroize();
                         self.account.client_id.clear();
                         self.account.username.clear();
+                        self.account.verify_readers = false;
                         self.account.provider = idx;
                     }
                 }
@@ -571,6 +632,10 @@ impl Desktop {
                     registration(ui);
                 }
                 muted(ui, "Continue in your browser to authorize calendar access.");
+                if self.account.provider == 1 {
+                    ui.checkbox(&mut self.account.verify_readers, "Verify named coworkers for booking guidance");
+                    muted(ui, "Work or school accounts can grant directory access to identify title readers. Busy-only routes work with calendar access alone.");
+                }
             }
             let name = self.account.name.trim();
             let valid_name = !name.is_empty() && name.chars().count() <= 80 && !name.contains('/') && !name.chars().any(char::is_control);
@@ -599,6 +664,9 @@ impl Desktop {
                 }
                 if provider == "icloud" {
                     args.extend(words(&["--username", self.account.username.trim()]));
+                }
+                if provider == "outlook" && self.account.verify_readers {
+                    args.push("--verify-readers".into());
                 }
                 let secret = (!self.account.secret.is_empty())
                     .then(|| Zeroizing::new(std::mem::take(&mut self.account.secret)));
@@ -837,10 +905,26 @@ impl Desktop {
                         ui,
                         format!(
                             "{} · {}",
-                            if enabled { "Enabled" } else { "Paused" },
+                            if !enabled {
+                                "Paused"
+                            } else if route["reviewed"] == false {
+                                "Enabled · Review required for shared titles"
+                            } else {
+                                "Enabled"
+                            },
                             view::human(field(&route, "policy"))
                         ),
                     );
+                    let health = &route["health"];
+                    if let Some(at) = health["at"].as_str() {
+                        muted(
+                            ui,
+                            format!("{} · {}", view::human(field(health, "state")), at),
+                        );
+                    }
+                    if let Some(message) = health["message"].as_str() {
+                        ui.label(message);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Preview route").clicked() {
                             self.preview = None;
@@ -1235,7 +1319,8 @@ impl Desktop {
             );
             return;
         }
-        if self.demo_finished && self.demo.is_empty() {
+        let owner_calendar = self.selected == Tab::Calendar;
+        if !owner_calendar && self.demo_finished && self.demo.is_empty() {
             self.finish(
                 ctx,
                 Err(self
@@ -1246,7 +1331,18 @@ impl Desktop {
             );
             return;
         }
-        if self.demo.is_empty() {
+        let ready = if owner_calendar {
+            match self.agenda.checked() {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    self.finish(ctx, Err(error));
+                    return;
+                }
+            }
+        } else {
+            !self.demo.is_empty()
+        };
+        if !ready {
             ctx.request_repaint_after(Duration::from_millis(120));
             return;
         }
@@ -1399,6 +1495,11 @@ impl eframe::App for Desktop {
                             });
                         }
                         match self.selected {
+                            Tab::Calendar => self.agenda.ui(
+                                ui,
+                                &mut self.worker,
+                                !list(&self.status, "accounts").is_empty(),
+                            ),
                             Tab::Schedule => self.samples(ui),
                             Tab::Accounts => self.accounts(ui),
                             Tab::Routes => self.routes(ui),

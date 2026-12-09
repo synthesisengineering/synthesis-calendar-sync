@@ -1,0 +1,44 @@
+name: iPhone calendar
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  calendar:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test calendar identity and duplicate handling
+        run: swift test --package-path ios
+      - name: Select an installed iPhone simulator
+        run: |
+          DEVICE=$(python3 - <<'PY'
+          import json, subprocess
+          runtimes = json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"]))["devices"]
+          devices=[dev for runtime,items in runtimes.items() if ".iOS-" in runtime for dev in items if dev["name"].startswith("iPhone")]
+          if not devices: raise SystemExit("No iPhone simulator is installed")
+          print(devices[0]["udid"])
+          PY
+          )
+          echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
+          xcrun simctl boot "$DEVICE"
+          xcrun simctl bootstatus "$DEVICE" -b
+      - name: Build and exercise the native calendar
+        run: |
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/calendar-build" -resultBundlePath iPhone.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
+          xcrun simctl launch "$DEVICE" org.synthesiswork.calendar-sync.mobile -use-device-calendars NO
+          xcrun simctl io "$DEVICE" screenshot iPhone.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iPhone-calendar-verification
+          path: |
+            iPhone.xcresult
+            iPhone.png

@@ -74,7 +74,7 @@ fn read_request(stream: &TcpStream) -> Request {
 }
 
 pub(super) struct Mock {
-    provider: Provider,
+    pub provider: Provider,
     pub root: String,
     worker: JoinHandle<Vec<Request>>,
 }
@@ -150,6 +150,7 @@ fn window() -> Window {
 }
 fn mirror() -> Mirror {
     Mirror {
+        mobile_link: None,
         key: KEY.into(),
         title: "Focus time — may book over".into(),
         span: Span::Timed {
@@ -524,4 +525,292 @@ fn caldav_conditional_create_redact_and_delete() {
     assert!(!req[3].body.contains("may book over"));
     assert_eq!(req[6].header("If-Match"), Some("\"created\""));
     assert_eq!(req[6].method, "DELETE");
+}
+
+fn cloud_original(google: bool) -> Value {
+    if google {
+        let mut raw = gevent();
+        raw.as_object_mut().unwrap().remove("extendedProperties");
+        raw["organizer"] = json!({"self":true});
+        raw["iCalUID"] = json!("series@example.invalid");
+        raw["htmlLink"] = json!("https://calendar.google.com/calendar/event?eid=fixture");
+        raw
+    } else {
+        let mut raw = mevent();
+        raw.as_object_mut()
+            .unwrap()
+            .remove("singleValueExtendedProperties");
+        raw["isOrganizer"] = json!(true);
+        raw["type"] = json!("singleInstance");
+        raw["attendees"] = json!([]);
+        raw["iCalUId"] = json!("series@example.invalid");
+        raw["webLink"] = json!("https://outlook.office.com/owa/?itemid=fixture");
+        raw
+    }
+}
+
+#[test]
+fn cloud_originals_have_native_links_and_conditional_title_only_edits() {
+    for kind in [ProviderKind::Google, ProviderKind::Outlook] {
+        let g = kind == ProviderKind::Google;
+        let raw = cloud_original(g);
+        let list = if g { "items" } else { "value" };
+        let field = if g { "summary" } else { "subject" };
+        let revision = if g { "etag" } else { "@odata.etag" };
+        let writable = if g {
+            json!({"id":"cal","accessRole":"owner"})
+        } else {
+            json!({"id":"cal","canEdit":true})
+        };
+        let mut changed = raw.clone();
+        changed[field] = json!("Revised original");
+        changed[revision] = json!("\"b\"");
+        let s = Mock::new(
+            kind,
+            vec![
+                json(json!({list:[raw.clone()]})),
+                json(writable.clone()),
+                json(raw.clone()),
+                json(changed),
+            ],
+        );
+        let events = s.provider.events("cal", &window()).unwrap();
+        assert!(events[0].can_rename && events[0].open_url.is_some());
+        assert_eq!(
+            events[0].ical_uid.as_deref(),
+            Some("series@example.invalid")
+        );
+        let result = s
+            .provider
+            .edit_original("cal", &previous(), "Revised original")
+            .unwrap();
+        assert_eq!(result.etag, "\"b\"");
+        let requests = s.done();
+        assert_eq!(requests[3].header("If-Match"), Some("\"a\""));
+        assert_eq!(requests[3].json(), json!({field:"Revised original"}));
+        for mut unsafe_event in [
+            if g { gevent() } else { mevent() },
+            raw.clone(),
+            raw.clone(),
+            raw.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match unsafe_event.0 {
+                1 => unsafe_event.1["attendees"] = json!([{"email":"friend@example.invalid"}]),
+                2 => {
+                    unsafe_event.1[if g {
+                        "recurringEventId"
+                    } else {
+                        "seriesMasterId"
+                    }] = json!("series")
+                }
+                3 => unsafe_event.1[revision] = json!("\"changed\""),
+                _ => (),
+            }
+            let s = Mock::new(kind, vec![json(writable.clone()), json(unsafe_event.1)]);
+            assert!(
+                s.provider
+                    .edit_original("cal", &previous(), "Revised original")
+                    .is_err()
+            );
+            assert_eq!(s.done().len(), 2);
+        }
+        let s = Mock::new(
+            kind,
+            vec![json(
+                json!({"id":"cal","accessRole":"reader","canEdit":false}),
+            )],
+        );
+        assert!(
+            s.provider
+                .edit_original("cal", &previous(), "Revised original")
+                .is_err()
+        );
+        assert_eq!(s.done().len(), 1);
+    }
+}
+
+#[test]
+fn mobile_digest_requires_ownership_and_exact_text_and_native_links_reject_other_sites() {
+    for kind in [ProviderKind::Google, ProviderKind::Outlook] {
+        let g = kind == ProviderKind::Google;
+        let mut owned = if g { gevent() } else { mevent() };
+        let digest = "d".repeat(64);
+        let line = format!("{}{}:{digest}", crate::MOBILE_PREFIX, KEY);
+        if g {
+            owned["description"] = json!(line)
+        } else {
+            owned["body"] = json!({"contentType":"HTML","content":format!("<html><head><style>x</style></head><body><p>{line}</p></body></html>")})
+        }
+        let mut ordinary = cloud_original(g);
+        ordinary["id"] = json!("ordinary");
+        ordinary[if g { "htmlLink" } else { "webLink" }] =
+            json!("https://outside.example.invalid/calendar/event?id=a");
+        ordinary[if g { "description" } else { "body" }] =
+            owned[if g { "description" } else { "body" }].clone();
+        let mut mismatch = owned.clone();
+        mismatch["id"] = json!("mismatch");
+        if g {
+            mismatch["description"] = json!(format!("{line} extra private content"));
+        } else {
+            mismatch["body"] =
+                json!({"contentType":"Text","content":line.replace(KEY,"different")});
+        }
+        let page = if g { "items" } else { "value" };
+        let s = Mock::new(kind, vec![json(json!({page:[owned,ordinary,mismatch]}))]);
+        let rows = s.provider.events("folder", &window()).unwrap();
+        assert_eq!(rows[0].mobile_link.as_deref(), Some(digest.as_str()));
+        assert!(!rows[0].can_rename);
+        assert!(rows[1].mobile_link.is_none() && rows[1].open_url.is_none() && !rows[1].can_rename);
+        assert!(rows[2].mobile_link.is_none());
+        s.done();
+        let mut mirror = mirror();
+        mirror.mobile_link = Some(digest.clone());
+        let created = if g { gevent() } else { mevent() };
+        let s = Mock::new(kind, vec![json(json!({page:[]})), json(created)]);
+        s.provider.put("folder", &mirror, None).unwrap();
+        let sent = s.done()[1].json();
+        if g {
+            assert_eq!(sent["description"], line)
+        } else {
+            assert_eq!(sent["body"], json!({"contentType":"Text","content":line}))
+        }
+        let s = Mock::new(kind, vec![]);
+        mirror.mobile_link = Some("original event subject".into());
+        assert!(s.provider.put("folder", &mirror, None).is_err());
+        assert!(s.done().is_empty());
+    }
+}
+
+fn dav_edit_access() -> Response {
+    raw(
+        207,
+        &multistat(&props(
+            "/cal/",
+            "<D:current-user-privilege-set><D:privilege><D:write-content/></D:privilege></D:current-user-privilege-set>",
+        )),
+    )
+}
+
+#[test]
+fn caldav_proves_original_shape_before_edit_and_preserves_reminders_and_unrelated_properties() {
+    let fields = "UID:original@example.invalid\r\nDTSTART:20270316T130000Z\r\nDTEND:20270316T140000Z\r\nSUMMARY:Old event\r\nDESCRIPTION:Private source\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT10M\r\nSUMMARY:Reminder title\r\nEND:VALARM";
+    let single = ics(&vevent(fields));
+    let series = ics(&vevent(&format!("{fields}\r\nRRULE:FREQ=DAILY")));
+    let one = |id: &str, body: &str| {
+        props(
+            id,
+            &format!(
+                "<D:getetag>\"a\"</D:getetag><C:calendar-data><![CDATA[{body}]]></C:calendar-data>"
+            ),
+        )
+    };
+    let initial = ics(&vevent(
+        &fields.replace("original@example.invalid", "series@example.invalid"),
+    ));
+    let report =
+        multistat(&(one("/cal/ordinary.ics", &single) + &one("/cal/series.ics", &initial)));
+    let raw_report =
+        multistat(&(one("/cal/ordinary.ics", &single) + &one("/cal/series.ics", &series)));
+    let s = Mock::new(
+        ProviderKind::Icloud,
+        vec![
+            raw(207, &report),
+            dav_edit_access(),
+            raw(207, &raw_report),
+            dav_edit_access(),
+            version(&single, "\"a\""),
+            version("", "\"b\""),
+        ],
+    );
+    let cal = format!("{}cal/", s.root);
+    let e = s.provider.events(&cal, &window()).unwrap();
+    assert!(e[0].can_rename && e[0].open_url.is_none() && !e[1].can_rename);
+    assert_eq!(e[0].ical_uid.as_deref(), Some("original@example.invalid"));
+    let receipt = Receipt {
+        id: e[0].remote_id.clone(),
+        etag: "\"a\"".into(),
+    };
+    let result = s
+        .provider
+        .edit_original(&cal, &receipt, "Review, revise; submit")
+        .unwrap();
+    assert_eq!(result.etag, "\"b\"");
+    let req = s.done();
+    assert!(req[2].body.contains("calendar-multiget"));
+    assert_eq!(req[5].header("If-Match"), Some("\"a\""));
+    assert!(req[5].body.contains("SUMMARY:Review\\, revise\\; submit"));
+    assert!(
+        req[5].body.contains("SUMMARY:Reminder title")
+            && req[5].body.contains("DESCRIPTION:Private source")
+    );
+    for body in [
+        &series,
+        &dav_owned(),
+        &ics(&vevent(&format!(
+            "{fields}\r\nATTENDEE:mailto:friend@example.invalid"
+        ))),
+    ] {
+        let s = Mock::new(
+            ProviderKind::Icloud,
+            vec![dav_edit_access(), version(body, "\"a\"")],
+        );
+        let cal = format!("{}cal/", s.root);
+        let r = Receipt {
+            id: format!("{cal}single.ics"),
+            etag: "\"a\"".into(),
+        };
+        assert!(s.provider.edit_original(&cal, &r, "Revised").is_err());
+        assert_eq!(s.done().len(), 2);
+    }
+}
+
+#[test]
+fn caldav_mobile_note_survives_line_folding_and_privacy_redaction() {
+    let mut m = mirror();
+    let digest = "e".repeat(64);
+    m.mobile_link = Some(digest.clone());
+    let line = format!("{}{}:{digest}", crate::MOBILE_PREFIX, KEY);
+    let s = Mock::new(
+        ProviderKind::Icloud,
+        vec![raw(404, ""), version("", "\"a\"")],
+    );
+    let cal = format!("{}cal/", s.root);
+    s.provider.put(&cal, &m, None).unwrap();
+    let text = s.done()[1].body.clone();
+    assert!(
+        text.replace("\r\n ", "")
+            .contains(&format!("DESCRIPTION:{line}"))
+    );
+    let prop = props(
+        "/cal/copy.ics",
+        &format!(
+            "<D:getetag>\"a\"</D:getetag><C:calendar-data><![CDATA[{text}]]></C:calendar-data>"
+        ),
+    );
+    let s = Mock::new(
+        ProviderKind::Icloud,
+        vec![
+            raw(207, &multistat(&prop)),
+            dav_edit_access(),
+            version(&text, "\"a\""),
+            version("", "\"b\""),
+        ],
+    );
+    let cal = format!("{}cal/", s.root);
+    let copies = s.provider.events(&cal, &window()).unwrap();
+    assert_eq!(copies[0].mobile_link.as_deref(), Some(digest.as_str()));
+    let r = Receipt {
+        id: copies[0].remote_id.clone(),
+        etag: "\"a\"".into(),
+    };
+    s.provider.redact(&cal, KEY, &r).unwrap();
+    assert!(
+        s.done()[3]
+            .body
+            .replace("\r\n ", "")
+            .contains(&format!("DESCRIPTION:{line}"))
+    );
 }

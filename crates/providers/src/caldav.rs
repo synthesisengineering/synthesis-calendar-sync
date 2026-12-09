@@ -198,12 +198,12 @@ fn timezone(name: &str) -> Result<chrono_tz::Tz> {
         .context("Unrecognized CalDAV time zone")
 }
 
-fn metadata(api: &Api, cal: &Url) -> Result<Option<chrono_tz::Tz>> {
+fn metadata(api: &Api, cal: &Url) -> Result<(Option<chrono_tz::Tz>, bool)> {
     let (_, r) = propfind(
         api,
         cal.clone(),
         "0",
-        "<C:calendar-timezone/><C:calendar-timezone-id/>",
+        "<C:calendar-timezone/><C:calendar-timezone-id/><D:current-user-privilege-set/>",
     )?;
     let doc = xml(&r.body)?;
     let zone = rows(&doc).find_map(|row| {
@@ -215,7 +215,16 @@ fn metadata(api: &Api, cal: &Url) -> Result<Option<chrono_tz::Tz>> {
                     .and_then(|v| v.lines().find_map(|s| s.trim().strip_prefix("TZID:")))
             })
     });
-    Ok(zone.and_then(|s| timezone(s).ok()))
+    let writable = rows(&doc)
+        .filter_map(|r| property(r, D, "current-user-privilege-set"))
+        .any(|p| {
+            p.descendants().any(|n| {
+                ["all", "write", "write-content"]
+                    .iter()
+                    .any(|k| tag(n, D, k))
+            })
+        });
+    Ok((zone.and_then(|s| timezone(s).ok()), writable))
 }
 
 pub fn events(api: &Api, calendar: &str, w: &Window) -> Result<Vec<Event>> {
@@ -226,10 +235,10 @@ pub fn events(api: &Api, calendar: &str, w: &Window) -> Result<Vec<Event>> {
     );
     let (base, reply) = dav(api, b"REPORT", cal.clone(), "1", query)?;
     let doc = xml(&reply.body)?;
-    let default_zone = if rows(&doc).next().is_some() {
+    let (default_zone, editable) = if rows(&doc).next().is_some() {
         metadata(api, &cal)?
     } else {
-        None
+        (None, false)
     };
     let mut result = Vec::new();
     let Auth::Basic(user, _) = &api.auth else {
@@ -247,6 +256,18 @@ pub fn events(api: &Api, calendar: &str, w: &Window) -> Result<Vec<Event>> {
             .and_then(|v| v.text())
             .context("CalDAV omitted an event version")?;
         result.extend(parse_events(data, &id, etag, user, default_zone, false)?);
+    }
+    // Expansion removes RRULE from the initial occurrence. Consult the original
+    // resource in batches before offering a direct edit on an apparent singleton.
+    if result.iter().any(|e| e.can_rename) {
+        let verified = if editable {
+            rename_candidates(api, &cal, &result, user).unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
+        for e in &mut result {
+            e.can_rename &= verified.contains(&(e.remote_id.clone(), e.etag.clone()));
+        }
     }
     Ok(result)
 }
@@ -466,6 +487,13 @@ fn parse_events(
         result.push(Event {
             id,
             remote_id: remote_id.into(),
+            ical_uid: Some(uid.to_owned()),
+            mobile_link: crate::mobile_digest(
+                &text_value(value(p, "DESCRIPTION").unwrap_or("")),
+                value(p, MARK),
+            ),
+            open_url: None,
+            can_rename: !owned && original_shape(p, user),
             span,
             declined,
             free: value(p, "TRANSP").is_some_and(|s| s.eq_ignore_ascii_case("TRANSPARENT")),
@@ -503,7 +531,7 @@ fn serialize(m: &Mirror) -> String {
             format!("DTEND;VALUE=DATE:{}", end.format("%Y%m%d")),
         ),
     };
-    let lines = [
+    let mut lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
         "PRODID:-//Synthesis Work//Calendar Sync//EN",
@@ -515,10 +543,13 @@ fn serialize(m: &Mirror) -> String {
         &format!("SUMMARY:{}", m.title),
         "TRANSP:OPAQUE",
         &format!("{MARK}:{}", m.key),
-        "END:VEVENT",
-        "END:VCALENDAR",
     ]
-    .map(folded);
+    .map(folded)
+    .to_vec();
+    if let Some(note) = crate::mobile_note(m) {
+        lines.push(folded(&format!("DESCRIPTION:{note}")));
+    }
+    lines.extend(["END:VEVENT".into(), "END:VCALENDAR".into()]);
     lines.join("\r\n") + "\r\n"
 }
 
@@ -568,7 +599,11 @@ pub fn put(api: &Api, cal: &str, m: &Mirror, previous: Option<&Receipt>) -> Resu
                 "The destination mirror changed independently; refresh before writing"
             );
         }
-        if event.title == m.title && event.span == m.span && !event.free {
+        if event.title == m.title
+            && event.span == m.span
+            && event.mobile_link == m.mobile_link
+            && !event.free
+        {
             return Ok(receipt);
         }
         req = req.header("If-Match", receipt.etag);
@@ -583,6 +618,7 @@ pub fn put(api: &Api, cal: &str, m: &Mirror, previous: Option<&Receipt>) -> Resu
         && let Some((rec, event, _)) = read_owned(api, &url, &m.key)?
         && event.title == m.title
         && event.span == m.span
+        && event.mobile_link == m.mobile_link
         && !event.free
     {
         return Ok(rec);
@@ -599,15 +635,19 @@ pub fn put(api: &Api, cal: &str, m: &Mirror, previous: Option<&Receipt>) -> Resu
     let (r, event, _) =
         read_owned(api, &url, &m.key)?.context("CalDAV write could not be verified")?;
     ensure!(
-        event.title == m.title && event.span == m.span && !event.free,
+        event.title == m.title
+            && event.span == m.span
+            && event.mobile_link == m.mobile_link
+            && !event.free,
         "CalDAV readback differs from the requested mirror"
     );
     Ok(r)
 }
 
-fn replace_summary(raw: &str) -> String {
+fn replace_summary(raw: &str, title: &str) -> String {
     let mut out = String::new();
     let mut in_event = false;
+    let mut nested = 0usize;
     let mut suppress_continuation = false;
     for line in raw.lines() {
         if line.starts_with([' ', '\t']) {
@@ -618,14 +658,20 @@ fn replace_summary(raw: &str) -> String {
             continue;
         }
         suppress_continuation = false;
+        let upper = line.to_ascii_uppercase();
         if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
             in_event = true;
-        }
-        if line.eq_ignore_ascii_case("END:VEVENT") {
+        } else if line.eq_ignore_ascii_case("END:VEVENT") {
             in_event = false;
-            out.push_str("SUMMARY:Busy\r\n");
+            out.push_str(&folded(&format!("SUMMARY:{title}")));
+            out.push_str("\r\n");
+        } else if in_event && upper.starts_with("BEGIN:") {
+            nested += 1;
+        } else if in_event && upper.starts_with("END:") {
+            nested = nested.saturating_sub(1);
         }
         if in_event
+            && nested == 0
             && line
                 .split([';', ':'])
                 .next()
@@ -652,7 +698,7 @@ pub fn redact(api: &Api, cal: &str, key: &str, prev: &Receipt) -> Result<Option<
         api.request(Method::PUT, url.clone())?
             .header("If-Match", current.etag)
             .header("Content-Type", "text/calendar; charset=utf-8")
-            .body(replace_summary(&raw)),
+            .body(replace_summary(&raw, "Busy")),
     )?;
     if matches!(reply.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         return Ok(None);
@@ -693,4 +739,140 @@ pub fn remove(api: &Api, cal: &str, key: &str, prev: &Receipt) -> Result<()> {
         reply.ok()?;
     }
     Ok(())
+}
+
+fn original_shape(p: &[Property], user: &str) -> bool {
+    ![
+        "ATTENDEE",
+        "RECURRENCE-ID",
+        "RRULE",
+        "RDATE",
+        "EXDATE",
+        "EXRULE",
+        MARK,
+    ]
+    .iter()
+    .any(|n| property_named(p, n).is_some())
+        && !value(p, "STATUS").is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED"))
+        && !value(p, "DESCRIPTION").is_some_and(|s| s.contains(crate::MOBILE_PREFIX))
+        && !value(p, "UID").is_some_and(|s| s.ends_with("@calendar-sync.synthesiswork.org"))
+        && value(p, "ORGANIZER").is_none_or(|o| o.eq_ignore_ascii_case(&format!("mailto:{user}")))
+}
+
+fn editable_raw(data: &str, user: &str) -> Result<bool> {
+    let mut objects = IcalParser::new(Cursor::new(data));
+    let cal = objects.next().context("Empty calendar resource")??;
+    Ok(objects.next().is_none()
+        && cal.events.len() == 1
+        && cal.todos.is_empty()
+        && cal.journals.is_empty()
+        && cal.free_busys.is_empty()
+        && value(&cal.properties, "METHOD").is_none_or(|s| s.eq_ignore_ascii_case("PUBLISH"))
+        && original_shape(&cal.events[0].properties, user))
+}
+
+fn rename_candidates(
+    api: &Api,
+    cal: &Url,
+    events: &[Event],
+    user: &str,
+) -> Result<std::collections::HashSet<(String, Option<String>)>> {
+    let ids: std::collections::BTreeSet<_> = events
+        .iter()
+        .filter(|e| e.can_rename)
+        .map(|e| e.remote_id.as_str())
+        .collect();
+    let mut confirmed = std::collections::HashSet::new();
+    for batch in ids.into_iter().collect::<Vec<_>>().chunks(80) {
+        let mut query = format!(
+            r#"<C:calendar-multiget xmlns:D="DAV:" xmlns:C="{C}"><D:prop><D:getetag/><C:calendar-data/></D:prop>"#
+        );
+        for id in batch {
+            let url = item(api, cal, id)?;
+            query.push_str(&format!(
+                "<D:href>{}</D:href>",
+                url.path().replace('&', "&amp;").replace('<', "&lt;")
+            ));
+        }
+        query.push_str("</C:calendar-multiget>");
+        let (base, reply) = dav(api, b"REPORT", cal.clone(), "1", query)?;
+        let doc = xml(&reply.body)?;
+        for row in rows(&doc) {
+            let id = item(api, cal, href(row, &base)?.as_str())?.to_string();
+            if let (Some(data), Some(tag)) = (
+                property(row, C, "calendar-data").and_then(|p| p.text()),
+                property(row, D, "getetag").and_then(|p| p.text()),
+            ) && editable_raw(data, user)?
+            {
+                confirmed.insert((id, Some(tag.to_owned())));
+            }
+        }
+    }
+    Ok(confirmed)
+}
+
+pub fn edit_original(api: &Api, cal: &str, previous: &Receipt, title: &str) -> Result<Receipt> {
+    let cal = collection(api, cal)?;
+    let url = item(api, &cal, &previous.id)?;
+    ensure!(
+        url.as_str() == previous.id && metadata(api, &cal)?.1,
+        "This calendar does not grant event editing"
+    );
+    let Auth::Basic(user, _) = &api.auth else {
+        bail!("Missing iCloud credentials")
+    };
+    let source = send(api.request(Method::GET, url.clone())?)?;
+    source.ok()?;
+    ensure!(
+        source.etag.as_deref() == Some(previous.etag.as_str()),
+        "The original changed; refresh it before saving"
+    );
+    let raw = std::str::from_utf8(&source.body)?;
+    ensure!(
+        editable_raw(raw, user)?,
+        "Open the original in its calendar to edit this event"
+    );
+    let text = title
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,");
+    let description = replace_summary(raw, &text);
+    let reply = send(
+        api.request(Method::PUT, url.clone())?
+            .header("If-Match", &previous.etag)
+            .header("Content-Type", "text/calendar; charset=utf-8")
+            .body(description),
+    )?;
+    reply.ok()?;
+    let etag = match reply.etag {
+        Some(v) => v,
+        None => {
+            let fetched = send(api.request(Method::GET, url)?)?;
+            fetched.ok()?;
+            let raw = std::str::from_utf8(&fetched.body)?;
+            ensure!(
+                editable_raw(raw, user)?,
+                "The original changed during readback"
+            );
+            let cal = IcalParser::new(Cursor::new(raw))
+                .next()
+                .context("Empty calendar response")??;
+            ensure!(
+                value(&cal.events[0].properties, "SUMMARY")
+                    .map(text_value)
+                    .as_deref()
+                    == Some(title),
+                "The calendar did not confirm the original title"
+            );
+            fetched
+                .etag
+                .context("CalDAV supplied no updated event version")?
+        }
+    };
+    let r = Receipt {
+        id: previous.id.clone(),
+        etag,
+    };
+    check_receipt(&r)?;
+    Ok(r)
 }

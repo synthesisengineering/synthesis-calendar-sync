@@ -138,6 +138,9 @@ fn date_line(first: &Slot) -> Option<String> {
 }
 
 pub fn calendar_name(raw: &str) -> String {
+    if let Some((account, calendar)) = raw.split_once(" / ") {
+        return format!("{account} · {calendar}");
+    }
     raw.split_once('/')
         .map(|(account, calendar)| {
             format!(

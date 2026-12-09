@@ -51,11 +51,20 @@ def icon(size):
             raw.extend(color)
 
     def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
 
     header = struct.pack(">2I5B", size, size, 8, 6, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
 
 
 def include_binaries(source, dest, suffix=""):
@@ -76,14 +85,23 @@ def macos(binary, out, staging, version, stem):
     include_binaries(binary, mac)
     shutil.copy2(ROOT / "LICENSE", resources)
     with (contents / "Info.plist").open("wb") as dest:
-        plistlib.dump({
-            "CFBundleDisplayName": TITLE, "CFBundleName": TITLE, "CFBundleIdentifier": APP_ID,
-            "CFBundleExecutable": GUI, "CFBundlePackageType": "APPL",
-            "CFBundleIconFile": "CalendarSync.icns", "CFBundleInfoDictionaryVersion": "6.0",
-            "CFBundleShortVersionString": version, "CFBundleVersion": version.split("-")[0],
-            "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True,
-            "NSPrincipalClass": "NSApplication",
-        }, dest)
+        plistlib.dump(
+            {
+                "CFBundleDisplayName": TITLE,
+                "CFBundleName": TITLE,
+                "CFBundleIdentifier": APP_ID,
+                "CFBundleExecutable": GUI,
+                "CFBundlePackageType": "APPL",
+                "CFBundleIconFile": "CalendarSync.icns",
+                "CFBundleInfoDictionaryVersion": "6.0",
+                "CFBundleShortVersionString": version,
+                "CFBundleVersion": version.split("-")[0],
+                "LSMinimumSystemVersion": "13.0",
+                "NSHighResolutionCapable": True,
+                "NSPrincipalClass": "NSApplication",
+            },
+            dest,
+        )
     iconset = staging / "CalendarSync.iconset"
     iconset.mkdir()
     for size in [16, 32, 128, 256, 512]:
@@ -113,10 +131,31 @@ def macos(binary, out, staging, version, stem):
         item["BundleIsRelocatable"] = False
     with components.open("wb") as dst:
         plistlib.dump(bundles, dst)
-    run("pkgbuild", "--root", root, "--component-plist", components, "--install-location", "/", "--identifier", APP_ID,
-        "--version", version, *flags, pkg)
+    run(
+        "pkgbuild",
+        "--root",
+        root,
+        "--component-plist",
+        components,
+        "--install-location",
+        "/",
+        "--identifier",
+        APP_ID,
+        "--version",
+        version,
+        *flags,
+        pkg,
+    )
     if profile := os.environ.get("CALENDAR_MAC_NOTARY_PROFILE"):
-        run("xcrun", "notarytool", "submit", pkg, "--keychain-profile", profile, "--wait")
+        run(
+            "xcrun",
+            "notarytool",
+            "submit",
+            pkg,
+            "--keychain-profile",
+            profile,
+            "--wait",
+        )
         run("xcrun", "stapler", "staple", pkg)
         run("xcrun", "stapler", "validate", pkg)
         run("pkgutil", "--check-signature", pkg)
@@ -124,7 +163,15 @@ def macos(binary, out, staging, version, stem):
     zip_path = out / (stem + ".zip")
     run("ditto", "-c", "-k", "--keepParent", app, zip_path)
     if profile := os.environ.get("CALENDAR_MAC_NOTARY_PROFILE"):
-        run("xcrun", "notarytool", "submit", zip_path, "--keychain-profile", profile, "--wait")
+        run(
+            "xcrun",
+            "notarytool",
+            "submit",
+            zip_path,
+            "--keychain-profile",
+            profile,
+            "--wait",
+        )
         run("xcrun", "stapler", "staple", app)
         run("xcrun", "stapler", "validate", app)
         zip_path.unlink()
@@ -136,25 +183,66 @@ def windows(binary, out, staging, version, stem):
     bundled = staging / "binaries"
     include_binaries(binary, bundled, ".exe")
     signer = os.environ.get("CALENDAR_WINDOWS_CERTIFICATE_SHA1")
-    if signer:
+    dlib = os.environ.get("CALENDAR_WINDOWS_SIGNING_DLIB")
+    metadata = os.environ.get("CALENDAR_WINDOWS_SIGNING_METADATA")
+    flags = []
+    if dlib or metadata:
+        if not (dlib and metadata):
+            raise ValueError(
+                "Artifact Signing requires its client and account metadata"
+            )
+        flags = [
+            "/dlib",
+            dlib,
+            "/dmdf",
+            metadata,
+            "/tr",
+            "http://timestamp.acs.microsoft.com",
+        ]
+    elif signer:
+        flags = ["/sha1", signer, "/tr", "http://timestamp.digicert.com"]
+    if flags:
         for name in [CLI, GUI]:
-            run("signtool", "sign", "/sha1", signer, "/fd", "SHA256", "/td", "SHA256",
-                "/tr", "http://timestamp.digicert.com", bundled / (name + ".exe"))
+            run(
+                "signtool",
+                "sign",
+                "/fd",
+                "SHA256",
+                "/td",
+                "SHA256",
+                *flags,
+                bundled / (name + ".exe"),
+            )
     portable = out / (stem + ".zip")
     with zipfile.ZipFile(portable, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name in [CLI, GUI]:
             archive.write(bundled / (name + ".exe"), name + ".exe")
         archive.write(ROOT / "LICENSE", "LICENSE.txt")
-    program = shutil.which("ISCC.exe") or Path(os.environ.get("ProgramFiles(x86)", "")) / "Inno Setup 6/ISCC.exe"
+    program = (
+        shutil.which("ISCC.exe")
+        or Path(os.environ.get("ProgramFiles(x86)", "")) / "Inno Setup 6/ISCC.exe"
+    )
     png = icon(256)
     ico = staging / "calendar.ico"
-    ico.write_bytes(struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png), 22) + png)
-    run(program, "/Qp", f"/DProductVersion={version}", f"/DBin={bundled}", f"/DOut={out}",
-        f"/DStem={stem}", f"/DLicenseFile={ROOT / 'LICENSE'}", f"/DIconFile={ico}", HERE / "windows.iss")
+    ico.write_bytes(
+        struct.pack("<HHH", 0, 1, 1)
+        + struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png), 22)
+        + png
+    )
+    run(
+        program,
+        "/Qp",
+        f"/DProductVersion={version}",
+        f"/DBin={bundled}",
+        f"/DOut={out}",
+        f"/DStem={stem}",
+        f"/DLicenseFile={ROOT / 'LICENSE'}",
+        f"/DIconFile={ico}",
+        HERE / "windows.iss",
+    )
     setup = out / (stem + "-setup.exe")
-    if signer:
-        run("signtool", "sign", "/sha1", signer, "/fd", "SHA256", "/td", "SHA256",
-            "/tr", "http://timestamp.digicert.com", setup)
+    if flags:
+        run("signtool", "sign", "/fd", "SHA256", "/td", "SHA256", *flags, setup)
         for executable in [setup, bundled / (CLI + ".exe"), bundled / (GUI + ".exe")]:
             run("signtool", "verify", "/pa", executable)
     return [setup, portable]
@@ -175,17 +263,24 @@ def linux(binary, out, staging, version, stem, target):
     root = staging / "debian"
     include_binaries(binary, root / "usr/bin")
     for source, relative in [
-        (payload / "calendar-sync.png", f"usr/share/icons/hicolor/256x256/apps/{APP_ID}.png"),
+        (
+            payload / "calendar-sync.png",
+            f"usr/share/icons/hicolor/256x256/apps/{APP_ID}.png",
+        ),
         (payload / "calendar-sync.desktop", f"usr/share/applications/{APP_ID}.desktop"),
         (payload / "LICENSE", f"usr/share/doc/{CLI}/copyright"),
     ]:
         dest = root / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, dest)
-    arch = {"x86_64-unknown-linux-gnu": "amd64", "aarch64-unknown-linux-gnu": "arm64"}[target]
+    arch = {"x86_64-unknown-linux-gnu": "amd64", "aarch64-unknown-linux-gnu": "arm64"}[
+        target
+    ]
     versions = set()
     for name in [CLI, GUI]:
-        info = run("readelf", "--version-info", binary / name, capture_output=True, text=True).stdout
+        info = run(
+            "readelf", "--version-info", binary / name, capture_output=True, text=True
+        ).stdout
         versions.update(re.findall(r"\bGLIBC_(\d+(?:\.\d+)+)\b", info))
     if not versions:
         raise RuntimeError("Could not determine this build's required glibc version")
@@ -194,10 +289,11 @@ def linux(binary, out, staging, version, stem, target):
     (root / "DEBIAN/control").write_text(
         f"Package: {CLI}\nVersion: {version}\nArchitecture: {arch}\n"
         "Maintainer: Synthesis Engineering <synthesisengineering@users.noreply.github.com>\nSection: utils\nPriority: optional\n"
-        f"Depends: libc6 (>= {glibc}), libgcc-s1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libgl1, libwayland-client0, libdbus-1-3\n"
-        "Recommends: gnome-keyring | keepassxc\n"
+        f"Depends: libc6 (>= {glibc}), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, libwayland-client0, libwayland-egl1, libdbus-1-3\n"
+        "Recommends: gnome-keyring | keepassxc, libgl1-mesa-dri\n"
         "Homepage: https://synthesiswork.org/calendar-sync/\nDescription: Local-first cross-calendar availability\n"
-        " Includes the native desktop app and command-line client.\n")
+        " Includes the native desktop app and command-line client.\n"
+    )
     deb = out / (stem + ".deb")
     run("dpkg-deb", "--root-owner-group", "--build", root, deb)
     return [deb, tar_path]
@@ -209,7 +305,9 @@ def main():
     parser.add_argument("--target", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"][
+        "version"
+    ]
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?", version):
         raise SystemExit("Unexpected workspace version")
     targets = {

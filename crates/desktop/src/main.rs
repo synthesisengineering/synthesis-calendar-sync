@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agenda;
 mod app;
 mod client;
 mod view;
@@ -14,10 +15,13 @@ fn run() -> Result<(), String> {
     let check = opts.smoke_test || opts.screenshot.is_some();
     let verdict = Outcome::default();
     let worker_verdict = verdict.clone();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/calendar-sync.png"))
+        .map_err(|error| error.to_string())?;
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Synthesis Calendar Sync")
             .with_app_id("org.synthesiswork.CalendarSync")
+            .with_icon(icon)
             .with_inner_size([980., 740.])
             .with_min_inner_size([540., 440.]),
         ..Default::default()

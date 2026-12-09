@@ -1,5 +1,50 @@
 use serde_json::Value;
 use std::process::Command;
+#[test]
+fn calendar_collapses_only_verified_copies_and_preserves_overlaps() {
+    let result = invoke(&[
+        "--json",
+        "agenda",
+        "--sample",
+        "--from",
+        "2027-03-15",
+        "--days",
+        "7",
+    ]);
+    let rows = result["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 9);
+    let count = rows
+        .iter()
+        .map(|r| r["copies"].as_array().unwrap().len())
+        .sum::<usize>();
+    assert_eq!(count, 18);
+    let family = rows
+        .iter()
+        .find(|r| r["title"] == "School band instrument fitting")
+        .unwrap();
+    assert!(
+        family["copies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["title"] == "Family commitment — please ask before booking")
+    );
+    assert!(rows.iter().any(|r| r["all_day"] == true));
+    assert!(
+        rows.iter()
+            .any(|r| r["title"] == "Draw the gallery floor plan")
+    );
+    let empty = invoke(&[
+        "--json",
+        "agenda",
+        "--sample",
+        "--from",
+        "2027-02-01",
+        "--days",
+        "1",
+    ]);
+    assert!(empty["items"].as_array().unwrap().is_empty());
+}
 fn invoke(args: &[&str]) -> Value {
     let result = Command::new(env!("CARGO_BIN_EXE_synthesis-calendar-sync"))
         .args(args)

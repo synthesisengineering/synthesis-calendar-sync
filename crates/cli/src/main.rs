@@ -1,3 +1,4 @@
+mod agenda;
 mod engine;
 mod service;
 mod store;
@@ -35,6 +36,26 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Owner's calendar with verified availability copies grouped under their originals.
+    Agenda {
+        #[arg(long)]
+        from: Option<chrono::NaiveDate>,
+        #[arg(long,default_value_t=7,value_parser=clap::value_parser!(u64).range(1..=93))]
+        days: u64,
+        #[arg(long)]
+        sample: bool,
+    },
+    /// Rename one writable original. Supply the new title on standard input.
+    EditTitle {
+        #[arg(long)]
+        calendar: String,
+        #[arg(long)]
+        event: String,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Explore invented calendars without connecting accounts.
     Demo {
         #[arg(long, default_value = "normal")]
@@ -62,6 +83,13 @@ enum Command {
         username: Option<String>,
         #[arg(long)]
         secret_stdin: bool,
+        /// Microsoft work/school only. Request permission to verify individually named title readers.
+        #[arg(long)]
+        verify_readers: bool,
+    },
+    /// Authorize named-reader verification on an existing Microsoft work/school account.
+    AuthorizeReaders {
+        account: String,
     },
     /// Remove stored credentials after removing this account's routes.
     Disconnect {
@@ -225,6 +253,10 @@ fn secret(stdin: bool, required: bool) -> Result<Option<String>> {
     ensure!(!required || !input.is_empty(), "A credential is required");
     Ok(if input.is_empty() { None } else { Some(input) })
 }
+fn open_auth_browser(url: &str) -> Result<()> {
+    webbrowser::open(url).context("Could not open the system browser for authorization")?;
+    Ok(())
+}
 fn connect(
     s: &Store,
     kind: Kind,
@@ -232,6 +264,7 @@ fn connect(
     client: Option<String>,
     user: Option<String>,
     stdin: bool,
+    verify_readers: bool,
 ) -> Result<Value> {
     ensure!(
         !name.is_empty()
@@ -251,6 +284,10 @@ fn connect(
         Kind::Icloud => ProviderKind::Icloud,
     };
     let account = Account { id: name, provider };
+    ensure!(
+        !verify_readers || provider == ProviderKind::Outlook,
+        "Reader verification is an optional Microsoft work/school permission"
+    );
     let vault = s.vault(&account)?;
     match provider {
         ProviderKind::Icloud => {
@@ -272,11 +309,8 @@ fn connect(
                     .as_deref()
                     .or(option_env!("SCS_GOOGLE_DESKTOP_SECRET")
                         .filter(|_| provider == ProviderKind::Google)),
-                |url| {
-                    webbrowser::open(url)
-                        .context("Could not open the system browser for authorization")?;
-                    Ok(())
-                },
+                verify_readers,
+                open_auth_browser,
             )?;
         }
     }
@@ -400,6 +434,16 @@ fn valid_source_ref(value: &str) -> Result<()> {
 }
 fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     match command {
+        Command::Agenda {
+            from,
+            days,
+            sample: true,
+        } => {
+            return agenda::invented(
+                from.unwrap_or(chrono::NaiveDate::from_ymd_opt(2027, 3, 16).unwrap()),
+                days,
+            );
+        }
         Command::Demo { scenario, fresh } => return demo(&scenario, fresh),
         Command::Model { command } => {
             if let ModelCommand::Setup { model } = command {
@@ -427,6 +471,17 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         Command::Accounts => {
             Ok(json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>()}))
         }
+        Command::Agenda { from, days, .. } => agenda::read(
+            &s,
+            from.unwrap_or_else(|| chrono::Local::now().date_naive()),
+            days,
+        ),
+        Command::EditTitle {
+            calendar,
+            event,
+            revision,
+            confirm,
+        } => agenda::edit_title(&s, &calendar, &event, &revision, confirm),
         Command::Calendars { account } => {
             Ok(json!({"calendars":Provider::open(&s.provider_account(&account)?)?.calendars()?}))
         }
@@ -436,9 +491,26 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             client_id,
             username,
             secret_stdin,
+            verify_readers,
         } => {
             let _lock = s.lock()?;
-            connect(&s, provider, name, client_id, username, secret_stdin)
+            connect(
+                &s,
+                provider,
+                name,
+                client_id,
+                username,
+                secret_stdin,
+                verify_readers,
+            )
+        }
+        Command::AuthorizeReaders { account } => {
+            let _lock = s.lock()?;
+            calendar_sync_providers::authorize_readers(
+                &s.provider_account(&account)?,
+                open_auth_browser,
+            )?;
+            Ok(json!({"account":account,"reader_verification":true}))
         }
         Command::Disconnect { account } => {
             let _lock = s.lock()?;
@@ -514,7 +586,9 @@ fn main() {
             } else {
                 print_human(&value);
             }
-            if value["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+            if value["synced"].is_array()
+                && value["errors"].as_array().is_some_and(|e| !e.is_empty())
+            {
                 std::process::exit(1);
             }
         }

@@ -12,6 +12,79 @@ pub fn demo(scenario: &str, fresh: bool) -> Result<Value> {
         "Choose normal, outage, wider, move or override"
     );
     let time = |h, m| Utc.with_ymd_and_hms(2027, 3, 16, h, m, 0).unwrap();
+    let readers = BTreeSet::from(["assistant".to_owned()]);
+    let policy = Policy {
+        guidance: true,
+        reason_readers: readers.clone(),
+        guidance_readers: readers.clone(),
+        book_over_focus: true,
+    };
+    let mut model = if fresh {
+        Some(Model::discover()?)
+    } else {
+        None
+    };
+    let window = Window {
+        start: time(0, 0),
+        end: time(23, 59),
+    };
+    let mut all = Vec::new();
+    for (source, event, category) in source_events(scenario) {
+        let id = event.id.as_str();
+        let decision = if scenario == "outage" {
+            Decision::unknown("Local model unavailable")
+        } else if let Some(model) = model.as_mut() {
+            model.classify(&event)
+        } else {
+            Decision {
+                category,
+                status: if category == Category::Unknown {
+                    "Uncertain sample"
+                } else {
+                    "Illustrative sample"
+                }
+                .into(),
+            }
+        };
+        for destination in [
+            "outlook/scheduling-desk",
+            "google/shared-planning",
+            "icloud/home-availability",
+        ] {
+            let mut route = Route::new(
+                Endpoint::parse(source)?,
+                Endpoint::parse(destination)?,
+                policy.clone(),
+            )?;
+            let audience = if destination.starts_with("outlook/") && scenario != "wider" {
+                Audience::Readers(vec!["assistant".into()])
+            } else {
+                Audience::Unknown
+            };
+            if id == "maps" && scenario != "override" {
+                route.overrides.insert(route.source_ref(id), Category::Firm);
+            }
+            let changes = reconcile(
+                &route,
+                &audience,
+                std::slice::from_ref(&event),
+                &[],
+                &BTreeMap::new(),
+                &window,
+                |_| decision.clone(),
+            )?;
+            all.extend(rows(&route, &changes));
+        }
+    }
+    all.sort_by(|a, b| (&a.start, &a.destination).cmp(&(&b.start, &b.destination)));
+    Ok(
+        json!({"scenario":scenario,"invented":true,"classification":if fresh {"local inference"} else {"illustrative sample"},
+            "model":model.and_then(|m|m.name),"rows":all,"timezone":"UTC"}),
+    )
+}
+
+pub fn source_events(scenario: &str) -> Vec<(&'static str, Event, Category)> {
+    let time = |h, m| Utc.with_ymd_and_hms(2027, 3, 16, h, m, 0).unwrap();
     let mut examples = vec![
         (
             "icloud/home",
@@ -87,86 +160,28 @@ pub fn demo(scenario: &str, fresh: bool) -> Result<Value> {
         family.7 = 16;
         family.8 = 30;
     }
-    let readers = BTreeSet::from(["assistant".to_owned()]);
-    let policy = Policy {
-        guidance: true,
-        reason_readers: readers.clone(),
-        guidance_readers: readers.clone(),
-        book_over_focus: true,
-    };
-    let mut model = if fresh {
-        Some(Model::discover()?)
-    } else {
-        None
-    };
-    let window = Window {
-        start: time(0, 0),
-        end: time(23, 59),
-    };
-    let mut all = Vec::new();
-    for (source, id, subject, notes, category, sh, sm, eh, em) in examples {
-        let event = Event {
-            id: id.into(),
-            remote_id: id.into(),
-            title: subject.into(),
-            notes: notes.into(),
-            span: Span::Timed {
-                start: time(sh, sm),
-                end: time(eh, em),
-            },
-            free: false,
-            declined: false,
-            mirror_key: None,
-            etag: None,
-        };
-        let decision = if scenario == "outage" {
-            Decision::unknown("Local model unavailable")
-        } else if let Some(model) = model.as_mut() {
-            model.classify(&event)
-        } else {
-            Decision {
-                category,
-                status: if category == Category::Unknown {
-                    "Uncertain sample"
-                } else {
-                    "Illustrative sample"
-                }
-                .into(),
-            }
-        };
-        for destination in [
-            "outlook/scheduling-desk",
-            "google/shared-planning",
-            "icloud/home-availability",
-        ] {
-            let mut route = Route::new(
-                Endpoint::parse(source)?,
-                Endpoint::parse(destination)?,
-                policy.clone(),
-            )?;
-            let audience = if destination.starts_with("outlook/") && scenario != "wider" {
-                Audience::Readers(vec!["assistant".into()])
-            } else {
-                Audience::Unknown
+    examples
+        .into_iter()
+        .map(|(source, id, subject, notes, category, sh, sm, eh, em)| {
+            let event = Event {
+                id: id.into(),
+                remote_id: id.into(),
+                ical_uid: None,
+                mobile_link: None,
+                open_url: None,
+                can_rename: false,
+                title: subject.into(),
+                notes: notes.into(),
+                span: Span::Timed {
+                    start: time(sh, sm),
+                    end: time(eh, em),
+                },
+                free: false,
+                declined: false,
+                mirror_key: None,
+                etag: None,
             };
-            if id == "maps" && scenario != "override" {
-                route.overrides.insert(route.source_ref(id), Category::Firm);
-            }
-            let changes = reconcile(
-                &route,
-                &audience,
-                std::slice::from_ref(&event),
-                &[],
-                &BTreeMap::new(),
-                &window,
-                |_| decision.clone(),
-            )?;
-            all.extend(rows(&route, &changes));
-        }
-    }
-    all.sort_by(|a, b| (&a.start, &a.destination).cmp(&(&b.start, &b.destination)));
-    Ok(
-        json!({"scenario":scenario,"invented":true,"classification":if fresh {"local inference"} else {"illustrative sample"},
-            "model":model.and_then(|m|m.name),"rows":all,"timezone":"UTC"}),
-    )
+            (source, event, category)
+        })
+        .collect()
 }

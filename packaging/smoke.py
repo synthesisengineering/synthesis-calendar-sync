@@ -11,7 +11,7 @@ import sys
 import tarfile
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 CLI = "synthesis-calendar-sync"
 GUI = CLI + "-desktop"
@@ -49,19 +49,52 @@ def consumer(bin_dir, data, screenshot):
     cli, desktop = bin_dir / (CLI + suffix), bin_dir / (GUI + suffix)
     args = [cli, "--data-dir", data, "--json"]
     rows = json.loads(command(*args, "demo", capture_output=True).stdout)["rows"]
-    if len(rows) < 4 or not {"Family commitment — please ask before booking", "Focus time — may book over", "Busy"} <= {r["title"] for r in rows}:
+    if len(rows) < 4 or not {
+        "Family commitment — please ask before booking",
+        "Focus time — may book over",
+        "Busy",
+    } <= {r["title"] for r in rows}:
         raise ValueError("Packaged command did not project the sample schedule")
     status = json.loads(command(*args, "status", capture_output=True).stdout)
     if status["accounts"] or status["routes"]:
         raise ValueError("Expected a new, unconnected data directory")
-    command(desktop, "--data-dir", data, "--smoke-test", "--screenshot", screenshot)
-    data = screenshot.read_bytes()
-    if data[:8] != b"\x89PNG\r\n\x1a\n" or len(data) < 2000:
-        raise ValueError("Packaged desktop did not render its schedule")
-    width, height = struct.unpack(">II", data[16:24])
-    if min(width, height) < 300:
-        raise ValueError("Unexpected native window size")
-    print(f"Packaged CLI and {width}x{height} native window verified.")
+    agenda = json.loads(
+        command(
+            *args,
+            "agenda",
+            "--sample",
+            "--from",
+            "2027-03-15",
+            "--days",
+            "7",
+            capture_output=True,
+        ).stdout
+    )
+    if not agenda["items"] or not any(event["copies"] for event in agenda["items"]):
+        raise ValueError(
+            "Expected originals and linked destination copies from the packaged owner calendar"
+        )
+    for view, path in [
+        ("calendar", screenshot),
+        ("assistant", screenshot.with_name(screenshot.stem + "-assistant.png")),
+    ]:
+        command(
+            desktop,
+            "--data-dir",
+            data,
+            "--view",
+            view,
+            "--smoke-test",
+            "--screenshot",
+            path,
+        )
+        contents = path.read_bytes()
+        if contents[:8] != b"\x89PNG\r\n\x1a\n" or len(contents) < 2000:
+            raise ValueError(f"Packaged desktop did not render its {view}")
+        width, height = struct.unpack(">II", contents[16:24])
+        if min(width, height) < 300:
+            raise ValueError("Unexpected native window size")
+        print(f"Packaged CLI and {width}x{height} native {view} verified.")
 
 
 def mac(files, tmp, args):
@@ -72,7 +105,9 @@ def mac(files, tmp, args):
     expanded_app = one(expanded, "**/Applications/*.app")
     command("codesign", "--verify", "--strict", "--deep", expanded_app)
     link = one(expanded, f"**/usr/local/bin/{CLI}")
-    if not link.is_symlink() or not str(link.readlink()).endswith(f"{TITLE}.app/Contents/MacOS/{CLI}"):
+    if not link.is_symlink() or not str(link.readlink()).endswith(
+        f"{TITLE}.app/Contents/MacOS/{CLI}"
+    ):
         raise ValueError("Package CLI link does not point to its bundled command")
     portable = tmp / "portable"
     command("ditto", "-x", "-k", archive, portable)
@@ -106,13 +141,18 @@ def windows(files, tmp, args):
         consumer(dest, tmp / "data", args.screenshot)
     finally:
         if args.install:
-            command(dest / "unins000.exe", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+            command(
+                dest / "unins000.exe", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+            )
             if (dest / (CLI + ".exe")).exists() or (dest / (GUI + ".exe")).exists():
                 raise ValueError("Uninstaller left an application executable")
 
 
 def linux(files, tmp, args):
-    deb, portable = one(files, f"*-{args.target}.deb"), one(files, f"*-{args.target}.tar.gz")
+    deb, portable = (
+        one(files, f"*-{args.target}.deb"),
+        one(files, f"*-{args.target}.tar.gz"),
+    )
     debroot = tmp / "deb"
     command("dpkg-deb", "-x", deb, debroot)
     for name in [CLI, GUI]:
@@ -123,7 +163,20 @@ def linux(files, tmp, args):
         consumer(Path("/usr/bin"), tmp / "debian-data", args.screenshot)
         command("sudo", "dpkg", "--remove", CLI)
     with tarfile.open(portable) as archive:
-        archive.extractall(tmp / "portable", filter="data")
+        for member in archive:
+            relative = PurePosixPath(member.name)
+            if relative.is_absolute() or ".." in relative.parts or "\\" in member.name:
+                raise ValueError("Unexpected path in the Linux package")
+            target = (tmp / "portable").joinpath(*relative.parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(member) as source, target.open("xb") as dest:
+                    shutil.copyfileobj(source, dest)
+                target.chmod(member.mode & 0o777)
+            else:
+                raise ValueError("Unexpected link or special file in the Linux package")
     payload = one(tmp / "portable", "*")
     home = tmp / "user home"
     home.mkdir()
@@ -131,7 +184,9 @@ def linux(files, tmp, args):
     command("sh", payload / "install.sh", env=env)
     consumer(home / ".local/bin", tmp / "portable-data", args.screenshot)
     command("sh", home / "My Data" / CLI / "uninstall.sh", env=env)
-    if (home / ".local/bin" / CLI).is_symlink() or (home / ".local/bin" / GUI).is_symlink():
+    if (home / ".local/bin" / CLI).is_symlink() or (
+        home / ".local/bin" / GUI
+    ).is_symlink():
         raise ValueError("The user-local uninstall left a command link")
 
 
@@ -140,7 +195,11 @@ def main():
     parser.add_argument("--packages", type=Path, required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--screenshot", type=Path, required=True)
-    parser.add_argument("--install", action="store_true", help="Exercise the system installer on a disposable runner")
+    parser.add_argument(
+        "--install",
+        action="store_true",
+        help="Exercise the system installer on a disposable runner",
+    )
     args = parser.parse_args()
     args.screenshot = args.screenshot.resolve()
     args.screenshot.parent.mkdir(parents=True, exist_ok=True)

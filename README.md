@@ -26,11 +26,15 @@ To stop a route, pause it. Pausing keeps the existing blocks. To remove its owne
 
 ## Command line
 
+The native owner calendar shows Day, Week or Agenda. Open an original to see its owned copies, including the exact title on each destination. Overlapping originals remain separate. Use the desktop reader to rename a writable, non-recurring appointment without guests, or open a supported provider editor. The [iPhone and iPad app](ios/README.md) uses device calendars and Apple's event editor. A desktop computer handles background cross-provider writes.
+
 Commands accept `--json` for scripts. Account names below are examples. Replace the calendar IDs and event references with values from your own local output.
 
 ```sh
 synthesis-calendar-sync demo
 synthesis-calendar-sync demo --fresh
+synthesis-calendar-sync --json agenda --sample --from 2027-03-15 --days 7
+synthesis-calendar-sync agenda
 synthesis-calendar-sync model status
 synthesis-calendar-sync model setup --model qwen2.5:1.5b
 synthesis-calendar-sync connect google --name studio
@@ -66,7 +70,7 @@ Install a current stable Rust toolchain with Cargo. Linux also needs a native C 
 cargo build --locked --release --workspace
 cargo test --locked --workspace
 cargo run --locked -p synthesis-calendar-sync -- demo
-cargo run --locked -p synthesis-calendar-sync-desktop
+cargo run --locked -p calendar-sync-desktop
 ```
 
 Calendar Sync is part of the [synthesis work system](https://synthesiswork.org/). [Apache License 2.0](LICENSE).

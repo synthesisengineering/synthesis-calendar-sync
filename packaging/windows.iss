@@ -10,7 +10,7 @@ DefaultGroupName={#Product}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-UninstallDisplayIcon={app}\synthesis-calendar-sync-desktop.exe
+UninstallDisplayIcon={app}\CalendarSync.ico
 SetupIconFile={#IconFile}
 Compression=lzma2
 SolidCompression=yes
@@ -24,9 +24,10 @@ DisableProgramGroupPage=yes
 Source: "{#Bin}\synthesis-calendar-sync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\synthesis-calendar-sync-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#LicenseFile}"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "{#IconFile}"; DestDir: "{app}"; DestName: "CalendarSync.ico"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\{#Product}"; Filename: "{app}\synthesis-calendar-sync-desktop.exe"
+Name: "{userprograms}\{#Product}"; Filename: "{app}\synthesis-calendar-sync-desktop.exe"; IconFilename: "{app}\CalendarSync.ico"
 
 [Run]
 Filename: "{app}\synthesis-calendar-sync-desktop.exe"; Description: "Open {#Product}"; Flags: postinstall nowait skipifsilent unchecked

@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod verification;
+
 use crate::{Viewer, route_value, store::Store};
 use anyhow::{Context, Result, ensure};
 use calendar_sync_core::{
@@ -228,6 +232,7 @@ fn redact(store: &Store, route: &Route, api: &Provider, dest: &mut Vec<Event>) -
                 etag: event.etag.clone().context("Missing destination revision")?,
             };
             let mirror = Mirror {
+                mobile_link: event.mobile_link.clone(),
                 key: key.clone(),
                 title: "Busy".into(),
                 span: event.span.clone(),
