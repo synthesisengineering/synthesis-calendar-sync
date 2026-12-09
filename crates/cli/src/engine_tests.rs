@@ -1,0 +1,150 @@
+use super::*;
+#[test]
+fn wider_readers_require_review_even_if_sharing_later_returns_to_the_old_list() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(temp.path())?;
+    let mut original = route()?;
+    original.policy.guidance = true;
+    original.enabled = true;
+    original.approved =
+        Some(original.approval(&Audience::Readers(vec!["desk@example.test".into()]))?);
+    store.save_route(&original)?;
+    let mut effective = original.clone();
+    suspend_rich_titles(&store, &mut effective)?;
+    let next = store.route(&original.id)?;
+    assert!(next.enabled && next.policy.guidance);
+    assert!(next.approved.is_none());
+    assert!(!effective.policy.guidance);
+    Ok(())
+}
+use calendar_sync_core::{Category, Endpoint};
+use calendar_sync_providers::ProviderKind;
+use std::cell::Cell;
+fn route() -> Result<Route> {
+    Route::new(
+        Endpoint::parse("home/main")?,
+        Endpoint::parse("office/work")?,
+        Policy::default(),
+    )
+}
+struct Interrupted {
+    calls: Cell<usize>,
+}
+impl Writer for Interrupted {
+    fn write(&self, _: &str, m: &Mirror, _: Option<&Receipt>) -> Result<Receipt> {
+        let n = self.calls.get();
+        self.calls.set(n + 1);
+        ensure!(n != 1, "Simulated network interruption");
+        Ok(Receipt {
+            id: m.key.clone(),
+            etag: format!("revision-{n}"),
+        })
+    }
+    fn delete(&self, _: &str, _: &str, _: &Receipt) -> Result<()> {
+        Ok(())
+    }
+}
+#[test]
+fn retry_after_partial_writes_keeps_saved_identity() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(temp.path())?;
+    let route = route()?;
+    store.save_route(&route)?;
+    let source: Vec<_> = calendar_sync_core::sample::source_events("normal")
+        .into_iter()
+        .take(2)
+        .map(|(_, e, _)| e)
+        .collect();
+    let w = Window {
+        start: "2027-03-16T00:00:00Z".parse()?,
+        end: "2027-03-17T00:00:00Z".parse()?,
+    };
+    let classify = |_: &Event| Decision::unknown("Local model unavailable");
+    let work = reconcile(
+        &route,
+        &Audience::Unknown,
+        &source,
+        &[],
+        &BTreeMap::new(),
+        &w,
+        classify,
+    )?;
+    let writer = Interrupted {
+        calls: Cell::new(0),
+    };
+    assert!(apply(&store, &route, &writer, &work).is_err());
+    let mut tracked = store.tracked(&route.id)?;
+    assert_eq!(tracked.len(), 1);
+    let saved = tracked.remove(&work[0].mirror.key).unwrap();
+    let mut on_server = source[0].clone();
+    on_server.id = saved.receipt.id.clone();
+    on_server.remote_id = saved.receipt.id;
+    on_server.mirror_key = Some(saved.mirror.key);
+    on_server.mobile_link = saved.mirror.mobile_link;
+    on_server.title = "Busy".into();
+    on_server.etag = Some(saved.receipt.etag);
+    drop(store);
+    let reopened = Store::open(temp.path())?;
+    let next = reconcile(
+        &route,
+        &Audience::Unknown,
+        &source,
+        &[on_server],
+        &reopened.tracked(&route.id)?,
+        &w,
+        classify,
+    )?;
+    assert_eq!(next[0].action, Action::Keep);
+    assert_eq!(next[1].action, Action::Create);
+    apply(&reopened, &route, &writer, &next)?;
+    assert_eq!(reopened.tracked(&route.id)?.len(), 2);
+    Ok(())
+}
+#[test]
+fn approval_binds_route_and_audience_once_and_vaults_are_separate() -> Result<()> {
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let s = Store::open(first.path())?;
+    let mut r = route()?;
+    s.save_route(&r)?;
+    let audience = Audience::Readers(vec!["desk@example.test".into()]);
+    let digest = r.approval(&audience)?;
+    let token = s.preview_receipt(&r.id, &digest)?;
+    let changed = r.approval(&Audience::Unknown)?;
+    assert!(s.consume_approval(&mut r, &token, &changed).is_err());
+    s.consume_approval(&mut r, &token, &digest)?;
+    assert!(r.enabled);
+    assert!(s.consume_approval(&mut r, &token, &digest).is_err());
+    let a = calendar_sync_providers::Account {
+        id: "office".into(),
+        provider: ProviderKind::Outlook,
+    };
+    assert_ne!(s.vault(&a)?.id, Store::open(second.path())?.vault(&a)?.id);
+    let key = "illustrative-fingerprint";
+    let original = Decision {
+        category: Category::Focus,
+        status: "Local model".into(),
+    };
+    s.cache(key, &original)?;
+    assert_eq!(s.decision(key)?.unwrap().category, Category::Focus);
+    let held = s.lock()?;
+    assert!(Store::open(first.path())?.lock().is_err());
+    drop(held);
+    Ok(())
+}
+#[test]
+fn migration_preview_names_unowned_intervals_without_exposing_subjects() -> Result<()> {
+    let r = route()?;
+    let src = calendar_sync_core::sample::source_events("normal")
+        .remove(0)
+        .1;
+    let dest = Event {
+        title: "private title from an independent calendar".into(),
+        ..src.clone()
+    };
+    let rows = existing_blocks(&r, &[src], &[dest.clone(), dest]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["candidate_count"], 2);
+    assert!(!rows[0].to_string().contains("private title"));
+    Ok(())
+}

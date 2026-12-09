@@ -1,0 +1,123 @@
+name: iPhone calendar
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-checks-${{ github.event.pull_request.number || github.run_id }}
+  # Complete the running simulator suite while the latest revision waits its turn.
+  cancel-in-progress: false
+
+jobs:
+  calendar:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test calendar identity and duplicate handling
+        run: swift test --package-path ios
+      - name: Create a disposable iPhone
+        run: |
+          DEVICE=$(python3 - <<'PY'
+          import json, os, subprocess
+          simctl = ["xcrun", "simctl"]
+          runtimes = json.loads(subprocess.check_output(simctl + ["list", "devices", "available", "-j"]))["devices"]
+          for runtime, devices in runtimes.items():
+              if ".iOS-" not in runtime:
+                  continue
+              template = next((d for d in devices if d["name"].startswith("iPhone")), None)
+              if template:
+                  name = "Calendar Sync CI " + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+                  print(subprocess.check_output(simctl + ["create", name, template["deviceTypeIdentifier"], runtime], text=True).strip())
+                  break
+          else:
+              raise SystemExit("No installed iPhone simulator runtime is available")
+          PY
+          )
+          echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
+          xcrun simctl boot "$DEVICE"
+          xcrun simctl bootstatus "$DEVICE" -b
+      - name: Test the denied and authorized EventKit reader
+        run: |
+          bundle=org.synthesiswork.calendar-sync.mobile
+          build="$RUNNER_TEMP/calendar-build"
+          options=(-project ios/CalendarSync.xcodeproj -scheme CalendarSync -destination "platform=iOS Simulator,id=$DEVICE"
+                   -derivedDataPath "$build" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO)
+          xcodebuild "${options[@]}" build-for-testing
+          xcrun simctl install "$DEVICE" "$build/Build/Products/Debug-iphonesimulator/CalendarSync.app"
+          denied=CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable
+          xcrun simctl privacy "$DEVICE" revoke calendar "$bundle"
+          xcodebuild "${options[@]}" -only-testing:"$denied" -resultBundlePath iPhonePermission.xcresult test-without-building
+          xcrun simctl privacy "$DEVICE" grant calendar "$bundle"
+          xcodebuild "${options[@]}" -skip-testing:"$denied" -resultBundlePath iPhone.xcresult test-without-building
+          python3 - <<'PY'
+          import json, subprocess
+          for path, minimum in [("iPhonePermission.xcresult", 1), ("iPhone.xcresult", 2)]:
+              result = json.loads(subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", path]))
+              if result["skippedTests"] or result["passedTests"] < minimum:
+                  raise SystemExit(f"{path}: expected at least {minimum} passing tests with no skips, got {result}")
+          PY
+      - name: Export the overview verified by the UI test
+        run: |
+          xcrun xcresulttool export attachments --path iPhone.xcresult --output-path "$RUNNER_TEMP/calendar-attachments"
+          python3 - <<'PY'
+          import json, os, pathlib, shutil
+          root = pathlib.Path(os.environ["RUNNER_TEMP"], "calendar-attachments")
+          manifest = json.loads((root / "manifest.json").read_text())
+          images = [root / a["exportedFileName"] for test in manifest for a in test["attachments"]
+                    if a["suggestedHumanReadableName"].startswith("calendar-overview")]
+          if len(images) != 1 or images[0].read_bytes()[:8] != bytes.fromhex("89504e470d0a1a0a"):
+              raise SystemExit("Expected one PNG overview from the verified calendar screen")
+          shutil.copyfile(images[0], "iPhone.png")
+          PY
+      - name: Build and verify the standalone simulator download
+        run: |
+          release="$RUNNER_TEMP/calendar-release"
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -configuration Release \
+            -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$release" CODE_SIGNING_ALLOWED=NO build
+          built="$release/Build/Products/Release-iphonesimulator/CalendarSync.app"
+          ditto -c -k --sequesterRsrc --keepParent "$built" CalendarSync-iOS-Simulator.zip
+          extracted="$RUNNER_TEMP/calendar-download"
+          ditto -x -k CalendarSync-iOS-Simulator.zip "$extracted"
+          app="$extracted/CalendarSync.app"
+          test -x "$app/CalendarSync"
+          if [ -n "$(find "$app" \( -name '*.xctest' -o -name 'XCTest*.framework' -o -name '*.debug.dylib' \) -print -quit)" ]; then
+            echo "Unexpected test or debug payload inside the Release simulator application" >&2
+            exit 1
+          fi
+          bundle=org.synthesiswork.calendar-sync.mobile
+          xcrun simctl uninstall "$DEVICE" "$bundle"
+          xcrun simctl install "$DEVICE" "$app"
+          installed=$(xcrun simctl get_app_container "$DEVICE" "$bundle" app)
+          cmp "$app/CalendarSync" "$installed/CalendarSync"
+          xcrun simctl launch "$DEVICE" "$bundle" -use-device-calendars NO
+          test -s iPhone.png
+          shasum -a 256 CalendarSync-iOS-Simulator.zip iPhone.png > Simulator-SHA256SUMS
+          shasum -a 256 -c Simulator-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CalendarSync-iOS-Simulator
+          if-no-files-found: error
+          path: |
+            CalendarSync-iOS-Simulator.zip
+            iPhone.png
+            Simulator-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iPhone-calendar-verification
+          path: |
+            iPhone.xcresult
+            iPhonePermission.xcresult
+            iPhone.png
+      - name: Remove the disposable iPhone
+        if: always() && env.DEVICE != ''
+        run: |
+          xcrun simctl shutdown "$DEVICE" || true
+          xcrun simctl delete "$DEVICE"

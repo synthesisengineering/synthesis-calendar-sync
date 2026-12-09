@@ -1,0 +1,187 @@
+//! An offline, invented first-run walkthrough. Live routes always use local inference.
+use crate::{Category, Decision, Endpoint, Policy, Route, model::Model, reconcile, rows};
+use anyhow::{Result, ensure};
+use calendar_sync_providers::{Audience, Event, Span, Window};
+use chrono::{TimeZone, Utc};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub fn demo(scenario: &str, fresh: bool) -> Result<Value> {
+    ensure!(
+        ["normal", "outage", "wider", "move", "override"].contains(&scenario),
+        "Choose normal, outage, wider, move or override"
+    );
+    let time = |h, m| Utc.with_ymd_and_hms(2027, 3, 16, h, m, 0).unwrap();
+    let readers = BTreeSet::from(["assistant".to_owned()]);
+    let policy = Policy {
+        guidance: true,
+        reason_readers: readers.clone(),
+        guidance_readers: readers.clone(),
+        book_over_focus: true,
+    };
+    let mut model = if fresh {
+        Some(Model::discover()?)
+    } else {
+        None
+    };
+    let window = Window {
+        start: time(0, 0),
+        end: time(23, 59),
+    };
+    let mut all = Vec::new();
+    for (source, event, category) in source_events(scenario) {
+        let id = event.id.as_str();
+        let decision = if scenario == "outage" {
+            Decision::unknown("Local model unavailable")
+        } else if let Some(model) = model.as_mut() {
+            model.classify(&event)
+        } else {
+            Decision {
+                category,
+                status: if category == Category::Unknown {
+                    "Uncertain sample"
+                } else {
+                    "Illustrative sample"
+                }
+                .into(),
+            }
+        };
+        for destination in [
+            "outlook/scheduling-desk",
+            "google/shared-planning",
+            "icloud/home-availability",
+        ] {
+            let mut route = Route::new(
+                Endpoint::parse(source)?,
+                Endpoint::parse(destination)?,
+                policy.clone(),
+            )?;
+            let audience = if destination.starts_with("outlook/") && scenario != "wider" {
+                Audience::Readers(vec!["assistant".into()])
+            } else {
+                Audience::Unknown
+            };
+            if id == "maps" && scenario != "override" {
+                route.overrides.insert(route.source_ref(id), Category::Firm);
+            }
+            let changes = reconcile(
+                &route,
+                &audience,
+                std::slice::from_ref(&event),
+                &[],
+                &BTreeMap::new(),
+                &window,
+                |_| decision.clone(),
+            )?;
+            all.extend(rows(&route, &changes));
+        }
+    }
+    all.sort_by(|a, b| (&a.start, &a.destination).cmp(&(&b.start, &b.destination)));
+    Ok(
+        json!({"scenario":scenario,"invented":true,"classification":if fresh {"local inference"} else {"illustrative sample"},
+            "model":model.and_then(|m|m.name),"rows":all,"timezone":"UTC"}),
+    )
+}
+
+pub fn source_events(scenario: &str) -> Vec<(&'static str, Event, Category)> {
+    let time = |h, m| Utc.with_ymd_and_hms(2027, 3, 16, h, m, 0).unwrap();
+    let mut examples = vec![
+        (
+            "icloud/home",
+            "band-fitting",
+            "School band instrument fitting",
+            "Take my child to an appointment to fit a school band instrument.",
+            Category::Family,
+            13,
+            0,
+            13,
+            45,
+        ),
+        (
+            "google/studio",
+            "write",
+            "Write the coast trail handbook",
+            "A solo heads-down writing block; there are no attendees.",
+            Category::Focus,
+            14,
+            0,
+            15,
+            30,
+        ),
+        (
+            "icloud/home",
+            "pickup",
+            "Collect the exhibition signs",
+            "A movable pickup window; I can rearrange it if someone needs the time. Ask first.",
+            Category::Flexible,
+            16,
+            30,
+            17,
+            0,
+        ),
+        (
+            "outlook/work",
+            "review",
+            "Approve the specimen catalogue",
+            "A fixed review meeting with the publisher.",
+            Category::Firm,
+            17,
+            30,
+            18,
+            0,
+        ),
+        (
+            "google/studio",
+            "maps",
+            "Draw the gallery floor plan",
+            "Solitary focus time for drawing.",
+            Category::Focus,
+            17,
+            45,
+            18,
+            15,
+        ),
+        (
+            "icloud/home",
+            "hold",
+            "Hold",
+            "",
+            Category::Unknown,
+            19,
+            0,
+            19,
+            30,
+        ),
+    ];
+    if scenario == "move" {
+        let family = &mut examples[0];
+        family.5 = 15;
+        family.6 = 45;
+        family.7 = 16;
+        family.8 = 30;
+    }
+    examples
+        .into_iter()
+        .map(|(source, id, subject, notes, category, sh, sm, eh, em)| {
+            let event = Event {
+                id: id.into(),
+                remote_id: id.into(),
+                ical_uid: None,
+                mobile_link: None,
+                open_url: None,
+                can_rename: false,
+                title: subject.into(),
+                notes: notes.into(),
+                span: Span::Timed {
+                    start: time(sh, sm),
+                    end: time(eh, em),
+                },
+                free: false,
+                declined: false,
+                mirror_key: None,
+                etag: None,
+            };
+            (source, event, category)
+        })
+        .collect()
+}

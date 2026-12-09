@@ -1,0 +1,19 @@
+name: Product checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-checks-${{ github.event.pull_request.number || github.run_id }}
+  # Finish installing the current packages on all hosts and keep the newest revision pending.
+  cancel-in-progress: false
+
+jobs:
+  desktop:
+    uses: ./.github/workflows/native.yml

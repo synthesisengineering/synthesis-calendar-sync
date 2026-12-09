@@ -1,0 +1,208 @@
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use zeroize::Zeroizing;
+
+#[derive(Clone)]
+pub struct Client {
+    binary: PathBuf,
+    pub data_dir: Option<PathBuf>,
+}
+
+impl Client {
+    pub fn installed(data_dir: Option<PathBuf>) -> Result<Self, String> {
+        let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut binary = executable;
+        binary.set_file_name(format!(
+            "synthesis-calendar-sync{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        if !binary.is_file() {
+            return Err("The Calendar Sync command is missing from this installation. Reinstall the package that contains both applications.".into());
+        }
+        Ok(Self { binary, data_dir })
+    }
+
+    pub fn execute(
+        &self,
+        args: Vec<String>,
+        secret: Option<Zeroizing<String>>,
+    ) -> Result<Value, String> {
+        let mut command = Command::new(&self.binary);
+        command.arg("--json");
+        if let Some(dir) = &self.data_dir {
+            command.arg("--data-dir").arg(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        command
+            .args(args)
+            .stdin(if secret.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("Could not open the Calendar Sync command: {error}"))?;
+        if let Some(secret) = secret {
+            let mut pipe = child
+                .stdin
+                .take()
+                .ok_or("The private input pipe could not be opened.")?;
+            pipe.write_all(secret.as_bytes())
+                .and_then(|()| pipe.write_all(b"\n"))
+                .map_err(|error| {
+                    format!("Could not pass private input to Calendar Sync: {error}")
+                })?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| error.to_string())?;
+        let json = serde_json::from_slice::<Value>(&output.stdout);
+        if !output.status.success() {
+            let message = json
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("error"))
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("message").and_then(Value::as_str))
+                })
+                .unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = if message.is_empty() {
+                stderr.trim()
+            } else {
+                message
+            };
+            return Err(if message.is_empty() {
+                format!("Calendar Sync exited with {}.", output.status)
+            } else {
+                message.chars().take(1500).collect()
+            });
+        }
+        json.map_err(|_| "The installed command returned an unreadable response. Install matching command and desktop versions.".into())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Job {
+    Agenda(String),
+    Rename,
+    Demo,
+    Status,
+    Model,
+    SetupModel,
+    Service,
+    Connect,
+    AuthorizeReaders(String),
+    Calendars(String),
+    AddRoute,
+    Mesh,
+    Preview(String),
+    Enable(String),
+    Pause(String),
+    Sync(String),
+    EditEvent(String),
+    SetPolicy(String),
+    Remove(String),
+    Disconnect(String),
+    SetService(bool),
+}
+
+pub struct Reply {
+    pub job: Job,
+    pub value: Result<Value, String>,
+}
+
+pub struct Worker {
+    pub client: Result<Client, String>,
+    tx: Sender<Reply>,
+    rx: Receiver<Reply>,
+    pub pending: BTreeMap<Job, String>,
+}
+
+impl Worker {
+    pub fn new(data_dir: Option<PathBuf>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            client: Client::installed(data_dir),
+            tx,
+            rx,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        job: Job,
+        label: &str,
+        args: Vec<String>,
+        secret: Option<Zeroizing<String>>,
+    ) {
+        if self.pending.contains_key(&job) {
+            return;
+        }
+        self.pending.insert(job.clone(), label.to_string());
+        let tx = self.tx.clone();
+        let client = self.client.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let value = client.and_then(|c| c.execute(args, secret));
+            let _ = tx.send(Reply { job, value });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn completed(&mut self) -> Vec<Reply> {
+        let results: Vec<_> = self.rx.try_iter().collect();
+        for reply in &results {
+            self.pending.remove(&reply.job);
+        }
+        results
+    }
+}
+
+pub fn words(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[derive(Default)]
+pub struct Options {
+    pub data_dir: Option<PathBuf>,
+    pub screenshot: Option<PathBuf>,
+    pub smoke_test: bool,
+    pub assistant: bool,
+}
+
+impl Options {
+    pub fn parse(input: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut args = input.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--data-dir") => options.data_dir = Some(args.next().ok_or("--data-dir needs a directory")?.into()),
+                Some("--screenshot") => options.screenshot = Some(args.next().ok_or("--screenshot needs a PNG path")?.into()),
+                Some("--smoke-test") => options.smoke_test = true,
+                Some("--view") => match args.next().and_then(|arg| arg.into_string().ok()).as_deref() {
+                    Some("assistant") => options.assistant = true,
+                    Some("calendar") => options.assistant = false,
+                    _ => return Err("--view accepts calendar or assistant".into()),
+                },
+                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant] [--smoke-test] [--screenshot PNG]".into()),
+            }
+        }
+        Ok(options)
+    }
+}

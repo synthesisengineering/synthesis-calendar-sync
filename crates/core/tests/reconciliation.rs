@@ -1,0 +1,260 @@
+use anyhow::Result;
+use calendar_sync_core::*;
+use calendar_sync_providers::{Audience, Event, Receipt, Span, TITLES, Window};
+use chrono::{TimeZone, Utc};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn instant(hour: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2027, 3, 16, hour, 0, 0).unwrap()
+}
+fn window() -> Window {
+    Window {
+        start: instant(0),
+        end: instant(23),
+    }
+}
+fn event(id: &str, start: u32) -> Event {
+    Event {
+        id: id.into(),
+        remote_id: id.into(),
+        ical_uid: None,
+        mobile_link: None,
+        open_url: None,
+        can_rename: false,
+        title: "Original private text".into(),
+        notes: "Original private notes".into(),
+        span: Span::Timed {
+            start: instant(start),
+            end: instant(start + 1),
+        },
+        free: false,
+        declined: false,
+        mirror_key: None,
+        etag: None,
+    }
+}
+fn classify(_: &Event) -> Decision {
+    Decision {
+        category: Category::Focus,
+        status: "Local model".into(),
+    }
+}
+fn route() -> Route {
+    let readers = BTreeSet::from(["coordinator".into()]);
+    Route::new(
+        Endpoint::parse("source/first").unwrap(),
+        Endpoint::parse("destination/second").unwrap(),
+        Policy {
+            guidance: true,
+            reason_readers: readers.clone(),
+            guidance_readers: readers,
+            book_over_focus: true,
+        },
+    )
+    .unwrap()
+}
+fn observed(c: &Change, id: &str) -> Event {
+    Event {
+        title: c.mirror.title.clone(),
+        span: c.mirror.span.clone(),
+        remote_id: id.into(),
+        mirror_key: Some(c.mirror.key.clone()),
+        etag: Some("revision-1".into()),
+        ..event(id, 9)
+    }
+}
+fn audience() -> Audience {
+    Audience::Readers(vec!["coordinator".into()])
+}
+
+#[test]
+fn owned_identity_survives_moves_and_restarts_independent_of_overlaps() -> Result<()> {
+    let r = route();
+    let ts = [event("series/a", 9), event("independent/a", 9)];
+    let empty = BTreeMap::new();
+    let initial = reconcile(&r, &audience(), &ts, &[], &empty, &window(), classify)?;
+    assert_eq!(initial.len(), 2);
+    assert_ne!(initial[0].mirror.key, initial[1].mirror.key);
+    let dest = [
+        observed(&initial[0], "remote-1"),
+        observed(&initial[1], "remote-2"),
+    ];
+    let retry = reconcile(&r, &audience(), &ts, &dest, &empty, &window(), classify)?;
+    assert!(retry.iter().all(|c| c.action == Action::Keep));
+    let next = reconcile(
+        &r,
+        &audience(),
+        &[event("series/a", 11)],
+        &dest,
+        &empty,
+        &window(),
+        classify,
+    )?;
+    assert_eq!(next[0].action, Action::Update);
+    assert_eq!(next[0].mirror.key, initial[0].mirror.key);
+    assert_eq!(next[1].action, Action::Remove);
+    assert_eq!(next[1].previous.as_ref().unwrap().id, "remote-2");
+    Ok(())
+}
+#[test]
+fn unrelated_mirrors_declines_free_time_and_confirmed_legacy_holds_are_excluded() -> Result<()> {
+    let mut r = route();
+    r.excluded.insert(r.source_ref("legacy"));
+    let src = [
+        Event {
+            free: true,
+            ..event("free", 8)
+        },
+        Event {
+            declined: true,
+            ..event("no", 9)
+        },
+        Event {
+            mirror_key: Some("other-route".into()),
+            ..event("clone", 10)
+        },
+        event("legacy", 11),
+        event("real-busy", 12),
+    ];
+    let dest = [
+        Event {
+            mirror_key: Some("other-route".into()),
+            ..event("unrelated", 11)
+        },
+        event("actual", 10),
+    ];
+    let changes = reconcile(
+        &r,
+        &audience(),
+        &src,
+        &dest,
+        &BTreeMap::new(),
+        &window(),
+        classify,
+    )?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].source_ref.as_deref(),
+        Some(r.source_ref("real-busy").as_str())
+    );
+    Ok(())
+}
+#[test]
+fn audience_and_model_failure_cannot_upgrade_a_title() -> Result<()> {
+    let mut r = route();
+    let all = [
+        Category::Family,
+        Category::Focus,
+        Category::Flexible,
+        Category::Firm,
+        Category::Unknown,
+    ];
+    for c in all {
+        assert_eq!(r.policy.title(c, &Audience::Unknown), "Busy");
+        assert_eq!(
+            r.policy.title(c, &Audience::Readers(vec!["other".into()])),
+            "Busy"
+        );
+        assert!(TITLES.contains(&r.policy.title(c, &audience())));
+    }
+    r.policy.reason_readers.clear();
+    assert_eq!(
+        r.policy.title(Category::Family, &audience()),
+        "Please ask before booking"
+    );
+    r.policy.book_over_focus = false;
+    assert_eq!(r.policy.title(Category::Focus, &audience()), "Busy");
+    r.overrides.insert(r.source_ref("a"), Category::Focus);
+    let c = reconcile(
+        &r,
+        &audience(),
+        &[event("a", 8)],
+        &[],
+        &BTreeMap::new(),
+        &window(),
+        |_| Decision::unknown("Model unavailable"),
+    )?;
+    assert_eq!(c[0].mirror.title, "Busy");
+    Ok(())
+}
+#[test]
+fn duplicates_fail_closed_and_old_out_of_window_receipts_survive() -> Result<()> {
+    let r = route();
+    let initial = reconcile(
+        &r,
+        &audience(),
+        &[event("a", 8)],
+        &[],
+        &BTreeMap::new(),
+        &window(),
+        classify,
+    )?;
+    let a = observed(&initial[0], "remote");
+    assert!(
+        reconcile(
+            &r,
+            &audience(),
+            &[],
+            &[a.clone(), a],
+            &BTreeMap::new(),
+            &window(),
+            classify
+        )
+        .is_err()
+    );
+    let remembered = Tracked {
+        mirror: initial[0].mirror.clone(),
+        receipt: Receipt {
+            id: "r".into(),
+            etag: "e".into(),
+        },
+    };
+    let tracked = BTreeMap::from([(remembered.mirror.key.clone(), remembered)]);
+    let later = Window {
+        start: instant(18),
+        end: instant(23),
+    };
+    assert!(reconcile(&r, &audience(), &[], &[], &tracked, &later, classify)?.is_empty());
+    Ok(())
+}
+#[test]
+fn all_day_dates_and_dst_offsets_preserve_their_semantics() -> Result<()> {
+    let r = route();
+    let date = chrono::NaiveDate::from_ymd_opt(2027, 3, 14).unwrap();
+    let source = [
+        Event {
+            span: Span::AllDay {
+                start: date,
+                end: date.succ_opt().unwrap(),
+            },
+            ..event("all", 12)
+        },
+        Event {
+            span: Span::Timed {
+                start: "2027-03-14T01:30:00-05:00".parse()?,
+                end: "2027-03-14T03:30:00-04:00".parse()?,
+            },
+            ..event("dst", 15)
+        },
+    ];
+    let w = Window {
+        start: "2027-03-13T00:00:00Z".parse()?,
+        end: "2027-03-17T00:00:00Z".parse()?,
+    };
+    let c = reconcile(
+        &r,
+        &audience(),
+        &source,
+        &[],
+        &BTreeMap::new(),
+        &w,
+        classify,
+    )?;
+    assert_eq!(c[0].mirror.span, source[0].span);
+    if let Span::Timed { start, end } = c[1].mirror.span {
+        assert_eq!((end - start).num_minutes(), 60);
+    } else {
+        panic!("expected timed event")
+    }
+    Ok(())
+}
