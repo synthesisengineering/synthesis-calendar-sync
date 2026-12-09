@@ -180,6 +180,26 @@ jobs:
           $tool.DirectoryName >> $env:GITHUB_PATH
       - name: Assemble native installer and portable archive
         run: python packaging/package.py --bin-dir target/release --target ${{ matrix.target }} --output artifacts
+      - name: Check out the ecosystem installer's verified source for the integration test
+        if: runner.os != 'macOS' && !inputs.signing
+        uses: actions/checkout@v4
+        with:
+          repository: synthesisengineering/synthesis-skills
+          ref: b3d9688a93d960acd8ba4dd38461a693bf530ae4
+          path: ecosystem-fixture
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /skills/synthesis-onboarding/scripts/calendar_sync_install.py
+          persist-credentials: false
+      - name: Exercise the ecosystem installer, offline reinstall and desktop menu (Linux)
+        if: runner.os == 'Linux' && !inputs.signing
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          sudo apt-get -qq install -y libgtk-3-bin x11-utils
+          xvfb-run -a dbus-run-session -- python packaging/ecosystem_smoke.py --installer ecosystem-fixture/skills/synthesis-onboarding/scripts/calendar_sync_install.py --packages artifacts --target ${{ matrix.target }} --screenshot captures/ecosystem.png
+      - name: Exercise the ecosystem installer, offline reinstall and Start menu (Windows)
+        if: runner.os == 'Windows' && !inputs.signing
+        run: python packaging/ecosystem_smoke.py --installer ecosystem-fixture/skills/synthesis-onboarding/scripts/calendar_sync_install.py --packages artifacts --target ${{ matrix.target }} --screenshot captures/ecosystem.png
       - name: Exercise installed CLI and GUI (Linux display)
         if: runner.os == 'Linux'
         env:
