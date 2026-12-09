@@ -25,7 +25,7 @@ Substitute the Rust target matching the machine. The smoke check renders the own
 
 ## Release configuration
 
-The **Release native downloads** workflow accepts an existing tag matching the workspace version, such as `v0.1.0`. It builds and tests five native targets. A developer preview is labelled as a prerelease and can use organization-provided OAuth registrations. The stable release needs both public desktop OAuth registrations and verified platform signatures.
+The **Release native downloads** workflow accepts an existing tag matching the workspace version. Use a prerelease version such as `0.1.0-preview.1` with tag `v0.1.0-preview.1` for a developer preview. Reserve `v0.1.0` for the stable release that ecosystem onboarding installs. The workflow checks this pairing before it builds and tests five native targets. Stable builds require both desktop OAuth registrations and verified platform signatures.
 
 | Purpose | GitHub Actions configuration |
 | --- | --- |

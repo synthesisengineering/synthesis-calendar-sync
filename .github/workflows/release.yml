@@ -28,6 +28,7 @@ jobs:
       - name: Validate exact tagged source
         env:
           TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           python - <<'PY'
           import os, subprocess, tomllib
@@ -36,6 +37,9 @@ jobs:
           version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
           if tag != "v" + version:
               raise SystemExit("The tag must match the workspace version.")
+          preview_version = "-" in version.split("+", 1)[0]
+          if preview_version != (os.environ["PRERELEASE"] == "true"):
+              raise SystemExit("Use a prerelease version and tag for a developer preview, and a stable version for a public release.")
           commit = subprocess.check_output(["git", "rev-parse", "refs/tags/" + tag + "^{commit}"], text=True).strip()
           if commit != os.environ["GITHUB_SHA"]:
               raise SystemExit("Run the release workflow at the exact version tag or its commit.")
@@ -74,7 +78,7 @@ jobs:
           set -euo pipefail
           files=( *.sha256 )
           test "${#files[@]}" -eq 5
-          cat "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
+          LC_ALL=C awk '{sub(/\r$/, ""); print}' "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
           sha256sum --check SHA256SUMS
           flags=()
           title="Synthesis Calendar Sync ${TAG#v}"

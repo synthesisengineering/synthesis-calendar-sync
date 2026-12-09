@@ -8,7 +8,7 @@ A scheduling assistant might see **Family commitment — please ask before booki
 
 Open **Synthesis Calendar Sync** to explore an invented day. Switch between the scheduling desk and the shared calendars. The sample runs without an account, network connection or model. The command-line equivalent is `synthesis-calendar-sync demo`.
 
-The [GitHub releases](https://github.com/synthesisengineering/synthesis-calendar-sync/releases) carry the standalone desktop app and CLI together. Select the release for your processor. Developer previews are labeled on their release page. The stable release installer supports Apple silicon and Intel Macs, Windows x64, and Linux x64 and ARM64. Linux also has a portable archive with a per-user installer and uninstaller. The standalone product needs no coding agent.
+You can [build from source](#build-from-source) today. Desktop packages contain the native app and CLI together. Builds support Apple silicon and Intel Macs, Windows x64, and Linux x64 and ARM64. Linux also has a portable archive with a per-user installer and uninstaller. Published installers and their checksums appear on [GitHub Releases](https://github.com/synthesisengineering/synthesis-calendar-sync/releases). The standalone product needs no coding agent.
 
 ## Set up your calendars
 

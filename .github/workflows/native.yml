@@ -42,6 +42,7 @@ jobs:
         run: |
           sudo apt-get -qq update
           sudo apt-get install -y libgl1-mesa-dri libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libdbus-1-dev libsecret-1-dev xvfb dbus-x11
+          sudo systemctl start "user@$(id -u).service"
       - name: Set up a software display driver on the Windows runner
         if: runner.os == 'Windows'
         shell: pwsh

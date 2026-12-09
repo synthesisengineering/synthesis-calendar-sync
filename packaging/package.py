@@ -335,7 +335,9 @@ def main():
             sha = hashlib.file_digest(file, "sha256").hexdigest()
         checksums.append(f"{sha}  {package.name}")
         print(package.name)
-    (out / (stem + ".sha256")).write_text("\n".join(checksums) + "\n")
+    (out / (stem + ".sha256")).write_text(
+        "\n".join(checksums) + "\n", encoding="utf-8", newline="\n"
+    )
 
 
 if __name__ == "__main__":

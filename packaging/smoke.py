@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -31,8 +32,11 @@ def one(folder, pattern):
 
 def verify(files, target):
     manifest = one(files, f"*-{target}.sha256")
+    data = manifest.read_bytes()
+    if b"\r" in data or not data.endswith(b"\n"):
+        raise ValueError("Release checksum manifests must use portable LF line endings")
     seen = set()
-    for line in manifest.read_text().splitlines():
+    for line in data.decode("utf-8").splitlines():
         wanted, name = line.split("  ", 1)
         if Path(name).name != name or name in seen:
             raise ValueError("Unexpected artifact name in the checksum list")
@@ -42,6 +46,75 @@ def verify(files, target):
                 raise ValueError(f"Checksum mismatch for {name}")
     if len(seen) != 2:
         raise ValueError("Expected the native installer and portable archive")
+
+
+def background_worker(bin_dir, data):
+    """Exercise actual OS registration only on the disposable --install runner."""
+    cli = bin_dir / (CLI + (".exe" if os.name == "nt" else ""))
+    env = os.environ.copy()
+    if sys.platform.startswith("linux"):
+        # The display has a private D-Bus. The OS user service has its own bus.
+        runtime = Path("/run/user") / str(os.getuid())
+        env.update(
+            XDG_RUNTIME_DIR=str(runtime),
+            DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus",
+        )
+
+    def service(*args):
+        result = command(
+            cli,
+            "--data-dir",
+            data,
+            "--json",
+            "service",
+            *args,
+            env=env,
+            capture_output=True,
+        )
+        return json.loads(result.stdout)
+
+    initial = service("status")
+    if initial["installed"] or initial["registered"]:
+        raise ValueError(
+            "Background smoke tests need a fresh user with no existing worker"
+        )
+    try:
+        service("install")
+        service("install")
+        status = service("status")
+        if not status["registered"] or not Path(status["path"]).is_file():
+            raise ValueError("The OS did not register the background worker")
+        probe = (
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_Process -Filter \"Name='synthesis-calendar-sync.exe'\").CommandLine",
+            ]
+            if os.name == "nt"
+            else ["ps", "-ax", "-o", "command="]
+        )
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            processes = command(
+                *probe, capture_output=True, text=True
+            ).stdout.splitlines()
+            if any(
+                str(data) in row and CLI in row and "watch" in row for row in processes
+            ):
+                break
+            time.sleep(1)
+        else:
+            raise ValueError(
+                "The OS registered the worker but did not start it with the test data directory"
+            )
+    finally:
+        service("uninstall")
+    if service("status")["registered"] or Path(initial["path"]).exists():
+        raise ValueError("Removing background startup left an OS registration")
+    print(
+        "Verified OS startup, repeat installation, the running watch process and removal."
+    )
 
 
 def consumer(bin_dir, data, screenshot):
@@ -119,6 +192,7 @@ def mac(files, tmp, args):
         if linked.resolve() != (live / CLI).resolve():
             raise ValueError("System installer left an invalid command-line link")
         consumer(live, tmp / "data", args.screenshot)
+        background_worker(live, tmp / "data")
     else:
         consumer(expanded_app / "Contents/MacOS", tmp / "data", args.screenshot)
 
@@ -139,6 +213,8 @@ def windows(files, tmp, args):
             shutil.copy2(library, dest)
     try:
         consumer(dest, tmp / "data", args.screenshot)
+        if args.install:
+            background_worker(dest, tmp / "data")
     finally:
         if args.install:
             command(
@@ -161,6 +237,7 @@ def linux(files, tmp, args):
     if args.install:
         command("sudo", "apt-get", "install", "-y", "--no-install-recommends", deb)
         consumer(Path("/usr/bin"), tmp / "debian-data", args.screenshot)
+        background_worker(Path("/usr/bin"), tmp / "debian-data")
         command("sudo", "dpkg", "--remove", CLI)
     with tarfile.open(portable) as archive:
         for member in archive:
