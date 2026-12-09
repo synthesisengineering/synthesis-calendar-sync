@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: ios-checks-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Complete the running simulator suite while the latest revision waits its turn.
+  cancel-in-progress: false
 
 jobs:
   calendar:

@@ -61,16 +61,22 @@ def background_worker(bin_dir, data):
         )
 
     def service(*args):
-        result = command(
-            cli,
-            "--data-dir",
-            data,
-            "--json",
-            "service",
-            *args,
-            env=env,
-            capture_output=True,
-        )
+        try:
+            result = command(
+                cli,
+                "--data-dir",
+                data,
+                "--json",
+                "service",
+                *args,
+                env=env,
+                capture_output=True,
+            )
+        except subprocess.CalledProcessError as error:
+            detail = (error.stdout + error.stderr).decode(errors="replace").strip()
+            raise RuntimeError(
+                f"Background service {' '.join(args)} failed: {detail}"
+            ) from error
         return json.loads(result.stdout)
 
     initial = service("status")
