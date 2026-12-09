@@ -4,7 +4,8 @@ use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Timelike};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,8 @@ enum Mode {
 
 #[derive(Clone, Deserialize)]
 struct CopyBlock {
+    id: String,
+    endpoint: String,
     calendar: String,
     title: String,
     start: String,
@@ -50,6 +53,36 @@ struct Page {
     items: Vec<Event>,
     #[serde(default)]
     errors: Vec<Value>,
+}
+
+fn calendar_view<'a>(items: &'a [Event], selected: Option<&str>) -> Vec<Cow<'a, Event>> {
+    let Some(calendar) = selected else {
+        return items.iter().map(Cow::Borrowed).collect();
+    };
+    let mut rows = Vec::new();
+    for event in items {
+        if event.endpoint.as_deref() == Some(calendar) {
+            rows.push(Cow::Borrowed(event));
+        }
+        for copy in event.copies.iter().filter(|copy| copy.endpoint == calendar) {
+            rows.push(Cow::Owned(Event {
+                id: copy.id.clone(),
+                calendar: copy.calendar.clone(),
+                title: copy.title.clone(),
+                start: copy.start.clone(),
+                end: copy.end.clone(),
+                all_day: copy.all_day,
+                copies: Vec::new(),
+                standalone_copy: true,
+                editable: false,
+                endpoint: Some(copy.endpoint.clone()),
+                open_url: None,
+                remote_id: None,
+                revision: None,
+            }));
+        }
+    }
+    rows
 }
 
 pub struct Agenda {
@@ -253,28 +286,44 @@ impl Agenda {
                 format!("{calendar} {message}").trim(),
             );
         }
-        let calendars: BTreeSet<_> = self
-            .page
-            .items
-            .iter()
-            .flat_map(|e| std::iter::once(&e.calendar).chain(e.copies.iter().map(|c| &c.calendar)))
-            .cloned()
-            .collect();
+        let calendars: BTreeMap<_, _> =
+            self.page
+                .items
+                .iter()
+                .flat_map(|event| {
+                    event
+                        .endpoint
+                        .iter()
+                        .map(|id| (id.clone(), view::calendar_name(&event.calendar)))
+                        .chain(event.copies.iter().map(|copy| {
+                            (copy.endpoint.clone(), view::calendar_name(&copy.calendar))
+                        }))
+                })
+                .collect();
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_label("Calendar filter")
                 .selected_text(
                     self.filter
-                        .as_deref()
-                        .map(view::calendar_name)
+                        .as_ref()
+                        .and_then(|id| calendars.get(id).cloned())
                         .unwrap_or_else(|| "All calendars".into()),
                 )
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.filter, None, "All calendars");
-                    for calendar in calendars {
+                    for (id, label) in &calendars {
+                        let duplicate = calendars
+                            .values()
+                            .filter(|name| *name == label)
+                            .nth(1)
+                            .is_some();
                         ui.selectable_value(
                             &mut self.filter,
-                            Some(calendar.clone()),
-                            view::calendar_name(&calendar),
+                            Some(id.clone()),
+                            if duplicate {
+                                format!("{label} ({id})")
+                            } else {
+                                label.clone()
+                            },
                         );
                     }
                 });
@@ -295,16 +344,8 @@ impl Agenda {
         if !self.loaded || self.error.is_some() {
             return;
         }
-        let visible: Vec<_> = self
-            .page
-            .items
-            .iter()
-            .filter(|event| {
-                self.filter.as_ref().is_none_or(|key| {
-                    event.calendar == *key || event.copies.iter().any(|c| c.calendar == *key)
-                })
-            })
-            .collect();
+        let rows = calendar_view(&self.page.items, self.filter.as_deref());
+        let visible: Vec<_> = rows.iter().map(Cow::as_ref).collect();
         let (first, count) = self.range();
         let dates: Vec<_> = (0..count).map(|n| first + Days::new(n)).collect();
         ui.add_space(6.);
@@ -331,7 +372,9 @@ impl Agenda {
                                 self.selection = Some((event.calendar.clone(), event.id.clone()));
                             }
                             muted(ui, view::calendar_name(&event.calendar));
-                            if !event.copies.is_empty() {
+                            if event.standalone_copy {
+                                muted(ui, "Synced block");
+                            } else if !event.copies.is_empty() {
                                 ui.label(format!("{} synced", event.copies.len()));
                             }
                         });
@@ -579,7 +622,12 @@ fn timetable(
                     let id = ui.make_persistent_id((day, &event.calendar, &event.id));
                     let hit = ui.interact(rect, id, Sense::click());
                     let accessible = format!(
-                        "{} · {} · {}",
+                        "{}{} · {} · {}",
+                        if event.standalone_copy {
+                            "Synced block · "
+                        } else {
+                            ""
+                        },
                         event.title,
                         view::calendar_name(&event.calendar),
                         range_label(&event.start, &event.end, event.all_day)
@@ -590,7 +638,14 @@ fn timetable(
                     if hit.clicked() {
                         selected = Some((event.calendar.clone(), event.id.clone()));
                     }
-                    let colors = event_colors(&event.calendar);
+                    let colors = if event.standalone_copy {
+                        (
+                            Color32::from_rgb(242, 244, 244),
+                            Color32::from_rgb(79, 94, 92),
+                        )
+                    } else {
+                        event_colors(&event.calendar)
+                    };
                     painter.rect_filled(rect, 4., colors.0);
                     painter.rect_filled(
                         Rect::from_min_size(rect.min, Vec2::new(3., rect.height())),
@@ -676,6 +731,43 @@ mod tests {
 
     fn event() -> Event {
         serde_json::from_value(json!({"id":"invented","calendar":"Example","title":"Open house","start":"2027-03-16","end":"2027-03-17","all_day":true})).unwrap()
+    }
+
+    #[test]
+    fn receiving_calendar_uses_its_own_label_time_and_edit_permissions() {
+        let source: Event = serde_json::from_value(json!({
+            "id":"original", "endpoint":"home/source", "calendar":"Home / Appointments",
+            "title":"Family appointment", "start":"2027-03-16", "end":"2027-03-17",
+            "all_day":true, "editable":true, "remote_id":"original", "revision":"r1",
+            "open_url":"https://example.org/original",
+            "copies":[
+                {"id":"private","endpoint":"work/1","calendar":"Work / Shared",
+                 "title":"Busy","start":"2027-03-16T14:00:00Z","end":"2027-03-16T14:45:00Z"},
+                {"id":"guided","endpoint":"work/2","calendar":"Work / Shared",
+                 "title":"Family commitment — please ask before booking","start":"2027-03-16","end":"2027-03-17","all_day":true}
+            ]
+        })).unwrap();
+        let items = [source];
+        assert_eq!(calendar_view(&items, None).len(), 1);
+        assert_eq!(
+            calendar_view(&items, Some("home/source"))[0].copies.len(),
+            2
+        );
+        let only = calendar_view(&items, Some("work/1"));
+        assert_eq!(only.len(), 1);
+        let block = &only[0];
+        assert_eq!(block.title, "Busy");
+        assert_eq!(block.start, "2027-03-16T14:00:00Z");
+        assert!(!block.all_day && !block.editable && block.standalone_copy);
+        assert!(block.copies.is_empty() && block.open_url.is_none() && block.remote_id.is_none());
+        let guided = calendar_view(&items, Some("work/2"));
+        assert_eq!(guided[0].id, "guided");
+        assert!(guided[0].all_day);
+        assert_eq!(
+            guided[0].title,
+            "Family commitment — please ask before booking"
+        );
+        assert!(calendar_view(&items, Some("unknown")).is_empty());
     }
 
     #[test]

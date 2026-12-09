@@ -14,6 +14,8 @@ pub struct Located {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct CopyView {
+    pub id: String,
+    pub endpoint: String,
     pub calendar: String,
     pub title: String,
     pub start: String,
@@ -39,7 +41,10 @@ pub struct Item {
 impl Located {
     fn detail(&self) -> CopyView {
         let (start, end, all_day) = bounds(&self.event.span);
+        let endpoint = self.endpoint.label();
         CopyView {
+            id: fingerprint(&[&endpoint, &self.event.id]),
+            endpoint,
             calendar: self.name.clone(),
             title: if self.event.title.is_empty() {
                 "Busy".into()
@@ -53,11 +58,10 @@ impl Located {
     }
     fn item(&self) -> Item {
         let d = self.detail();
-        let ep = self.endpoint.label();
         let owned = self.event.mirror_key.is_some();
         Item {
-            id: fingerprint(&[&ep, &self.event.id]),
-            endpoint: ep,
+            id: d.id,
+            endpoint: d.endpoint,
             calendar: d.calendar,
             title: d.title,
             start: d.start,
