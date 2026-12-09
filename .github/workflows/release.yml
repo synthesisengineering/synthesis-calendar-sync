@@ -1,0 +1,92 @@
+name: Release native downloads
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release, for example v0.1.0
+        type: string
+        required: true
+      prerelease:
+        description: Mark this as a prerelease
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate exact tagged source
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
+          tag = os.environ["TAG"]
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          if tag != "v" + version:
+              raise SystemExit("The tag must match the workspace version.")
+          commit = subprocess.check_output(["git", "rev-parse", "refs/tags/" + tag + "^{commit}"], text=True).strip()
+          if commit != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Run the release workflow at the exact version tag or its commit.")
+          PY
+  build:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      signing: true
+      stable: ${{ !inputs.prerelease }}
+    secrets: inherit
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: downloads
+          merge-multiple: true
+      - name: Verify release files and publish
+        working-directory: downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          files=( *.sha256 )
+          test "${#files[@]}" -eq 5
+          cat "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          flags=()
+          title="Synthesis Calendar Sync ${TAG#v}"
+          if [[ "$PRERELEASE" == true ]]; then
+            flags+=(--prerelease --latest=false)
+            title="$title developer preview"
+          else
+            version="${TAG#v}"
+            installers=( *.pkg *-setup.exe *.deb )
+            test "${#installers[@]}" -eq 5
+            for installer in "${installers[@]}"; do
+              alias="${installer/synthesis-calendar-sync-$version-/synthesis-calendar-sync-}"
+              test "$alias" != "$installer"
+              cp "$installer" "$alias"
+              sha256sum "$alias" >> SHA256SUMS
+            done
+            LC_ALL=C sort -k2 -o SHA256SUMS SHA256SUMS
+            sha256sum --check SHA256SUMS
+            flags+=(--latest)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$title" "${flags[@]}" ./*

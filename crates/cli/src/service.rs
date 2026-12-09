@@ -1,0 +1,261 @@
+//! Per-user background runner. The installer never connects or enables a route.
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Subcommand)]
+pub enum ServiceCommand {
+    Install {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Status,
+    Uninstall,
+}
+const MARK: &str = "Synthesis Calendar Sync managed background worker";
+
+fn command(program: &str, args: &[&str]) -> Result<std::process::Output> {
+    Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("Could not run {program}"))
+}
+fn required(program: &str, args: &[&str]) -> Result<()> {
+    let result = command(program, args)?;
+    ensure!(
+        result.status.success(),
+        "{program} failed: {}",
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    Ok(())
+}
+fn text(p: &Path) -> Result<&str> {
+    p.to_str()
+        .context("The installation path must be valid Unicode")
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    const ID: &str = "org.synthesiswork.calendar-sync";
+    pub fn file(_: &Path) -> Result<PathBuf> {
+        Ok(directories::BaseDirs::new()
+            .context("No home directory")?
+            .home_dir()
+            .join("Library/LaunchAgents")
+            .join(format!("{ID}.plist")))
+    }
+    pub fn definition(exe: &Path, dir: &Path) -> Result<String> {
+        Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>{ID}</string><key>Description</key><string>{MARK}</string>
+<key>ProgramArguments</key><array><string>{}</string><string>--data-dir</string><string>{}</string><string>watch</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>30</integer></dict></plist>
+"#,
+            xml(text(exe)?),
+            xml(text(dir)?)
+        ))
+    }
+    fn domain() -> Result<String> {
+        let uid = command("/usr/bin/id", &["-u"])?;
+        ensure!(uid.status.success(), "Could not determine current user");
+        Ok(format!(
+            "gui/{}",
+            String::from_utf8(uid.stdout)?.trim().parse::<u32>()?
+        ))
+    }
+    pub fn active() -> Result<bool> {
+        Ok(
+            command("/bin/launchctl", &["print", &format!("{}/{ID}", domain()?)])?
+                .status
+                .success(),
+        )
+    }
+    pub fn stop(_: &Path) -> Result<()> {
+        if active()? {
+            required(
+                "/bin/launchctl",
+                &["bootout", &format!("{}/{ID}", domain()?)],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn start(path: &Path) -> Result<()> {
+        required("/bin/launchctl", &["bootstrap", &domain()?, text(path)?])
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    const UNIT: &str = "synthesis-calendar-sync.service";
+    pub fn file(_: &Path) -> Result<PathBuf> {
+        Ok(directories::BaseDirs::new()
+            .context("No user config directory")?
+            .config_dir()
+            .join("systemd/user")
+            .join(UNIT))
+    }
+    fn quote(s: &str) -> Result<String> {
+        ensure!(
+            !s.contains(['\n', '\r', '\0']),
+            "Unsupported character in service path"
+        );
+        Ok(format!(
+            "\"{}\"",
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%")
+                .replace('$', "$$")
+        ))
+    }
+    pub fn definition(exe: &Path, dir: &Path) -> Result<String> {
+        Ok(format!(
+            "[Unit]\nDescription={MARK}\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} --data-dir {} watch\nRestart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n",
+            quote(text(exe)?)?,
+            quote(text(dir)?)?
+        ))
+    }
+    pub fn active() -> Result<bool> {
+        Ok(
+            command("systemctl", &["--user", "is-active", "--quiet", UNIT])?
+                .status
+                .success(),
+        )
+    }
+    pub fn stop(_: &Path) -> Result<()> {
+        required("systemctl", &["--user", "disable", "--now", UNIT])
+    }
+    pub fn start(_: &Path) -> Result<()> {
+        required("systemctl", &["--user", "daemon-reload"])?;
+        required("systemctl", &["--user", "enable", "--now", UNIT])
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    const TASK: &str = "Synthesis Calendar Sync";
+    pub fn file(dir: &Path) -> Result<PathBuf> {
+        Ok(dir.join("background-task.xml"))
+    }
+    pub fn definition(exe: &Path, dir: &Path) -> Result<String> {
+        let owner = command("whoami", &["/user", "/fo", "csv", "/nh"])?;
+        ensure!(owner.status.success(), "Could not identify Windows login");
+        let output = String::from_utf8_lossy(&owner.stdout);
+        let sid = output
+            .trim()
+            .rsplit(',')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        ensure!(
+            sid.starts_with("S-1-")
+                && sid
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-'),
+            "Could not identify Windows login SID"
+        );
+        let dir = text(dir)?;
+        ensure!(!dir.contains('"'), "Invalid data directory");
+        // A trailing path separator before a closing quote must be doubled for CommandLineToArgvW.
+        let trailing = dir.chars().rev().take_while(|c| *c == '\\').count();
+        let args = format!("--data-dir \"{dir}{}\" watch", "\\".repeat(trailing));
+        Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>{MARK}</Description></RegistrationInfo>
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
+<Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
+<Actions Context="Author"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions></Task>"#,
+            xml(text(exe)?),
+            xml(&args)
+        ))
+    }
+    fn registered() -> Result<bool> {
+        let out = command("schtasks", &["/Query", "/TN", TASK, "/XML"])?;
+        if !out.status.success() {
+            return Ok(false);
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).replace('\0', "");
+        ensure!(
+            raw.contains(MARK),
+            "A different task already uses this name"
+        );
+        Ok(true)
+    }
+    pub fn active() -> Result<bool> {
+        registered()
+    }
+    pub fn stop(_: &Path) -> Result<()> {
+        if registered()? {
+            let _ = command("schtasks", &["/End", "/TN", TASK]);
+            required("schtasks", &["/Delete", "/TN", TASK, "/F"])?;
+        }
+        Ok(())
+    }
+    pub fn start(path: &Path) -> Result<()> {
+        let _ = registered()?;
+        required(
+            "schtasks",
+            &["/Create", "/TN", TASK, "/XML", text(path)?, "/F"],
+        )?;
+        required("schtasks", &["/Run", "/TN", TASK])
+    }
+}
+
+pub fn run(dir: &Path, action: ServiceCommand) -> Result<Value> {
+    let path = platform::file(dir)?;
+    let existed = path.try_exists()?;
+    if existed {
+        ensure!(
+            fs::read_to_string(&path)?.contains(MARK),
+            "A different service owns the existing definition"
+        );
+    }
+    match action {
+        ServiceCommand::Status => {
+            Ok(json!({"installed":existed,"registered":platform::active()?,"path":path}))
+        }
+        ServiceCommand::Uninstall => {
+            if existed {
+                platform::stop(&path)?;
+                fs::remove_file(&path)?;
+            }
+            Ok(json!({"installed":false}))
+        }
+        ServiceCommand::Install { dry_run } => {
+            let exe = std::env::current_exe()?.canonicalize()?;
+            let dir = dir.canonicalize()?;
+            let definition = platform::definition(&exe, &dir)?;
+            if dry_run {
+                return Ok(json!({"dry_run":true,"path":path,"definition":definition}));
+            }
+            if existed && fs::read_to_string(&path)? == definition && platform::active()? {
+                return Ok(json!({"installed":true,"path":path}));
+            }
+            if existed {
+                platform::stop(&path)?;
+            }
+            fs::create_dir_all(path.parent().context("Invalid service definition path")?)?;
+            fs::write(&path, definition)?;
+            platform::start(&path)?;
+            Ok(json!({"installed":true,"path":path}))
+        }
+    }
+}

@@ -1,0 +1,228 @@
+use anyhow::{Context, Result, ensure};
+use calendar_sync_core::{Route, Tracked};
+use calendar_sync_providers::Account;
+use fs2::FileExt;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub struct Store {
+    db: Connection,
+    pub dir: PathBuf,
+}
+impl Store {
+    pub fn open(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Set permissions on newly created data files without modifying the caller's directory.
+            let path = dir.join("state.sqlite");
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            use std::os::unix::fs::OpenOptionsExt;
+            match opts.mode(0o600).open(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            ensure!(
+                fs::metadata(&path)?.permissions().mode() & 0o077 == 0,
+                "The state database must be private to your user"
+            );
+        }
+        let db = Connection::open(dir.join("state.sqlite"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
+         CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS routes(id TEXT PRIMARY KEY,value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS tracked(route TEXT NOT NULL REFERENCES routes(id) ON DELETE CASCADE,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(route,key));
+         CREATE TABLE IF NOT EXISTS health(route TEXT PRIMARY KEY REFERENCES routes(id) ON DELETE CASCADE,value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS previews(route TEXT PRIMARY KEY REFERENCES routes(id) ON DELETE CASCADE,token TEXT NOT NULL,digest TEXT NOT NULL,expires INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         INSERT OR IGNORE INTO settings VALUES('vault_namespace',lower(hex(randomblob(16))));
+         CREATE TABLE IF NOT EXISTS classifications(key TEXT PRIMARY KEY,value TEXT NOT NULL,seen INTEGER NOT NULL);")?;
+        Ok(Self {
+            db,
+            dir: dir.to_path_buf(),
+        })
+    }
+    pub fn lock(&self) -> Result<File> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("sync.lock"))?;
+        FileExt::try_lock_exclusive(&f)
+            .context("Another update is running. Retry when it finishes.")?;
+        Ok(f)
+    }
+    fn list<T: DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+        let mut statement = self.db.prepare(sql)?;
+        statement
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|v| Ok(serde_json::from_str(&v?)?))
+            .collect()
+    }
+    pub fn accounts(&self) -> Result<Vec<Account>> {
+        self.list("SELECT value FROM accounts ORDER BY id")
+    }
+    pub fn routes(&self) -> Result<Vec<Route>> {
+        self.list("SELECT value FROM routes ORDER BY id")
+    }
+    pub fn account(&self, id: &str) -> Result<Account> {
+        self.accounts()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .context("Account not found. Connect it first.")
+    }
+    pub fn vault(&self, a: &Account) -> Result<Account> {
+        let namespace: String = self.db.query_row(
+            "SELECT value FROM settings WHERE key='vault_namespace'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(Account {
+            id: calendar_sync_core::fingerprint(&["vault-v1", &namespace, &a.id]),
+            provider: a.provider,
+        })
+    }
+    pub fn provider_account(&self, id: &str) -> Result<Account> {
+        self.vault(&self.account(id)?)
+    }
+    pub fn decision(&self, key: &str) -> Result<Option<calendar_sync_core::Decision>> {
+        let v: Option<String> = self
+            .db
+            .query_row(
+                "SELECT value FROM classifications WHERE key=?1 AND seen>=unixepoch()-7776000",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        v.map(|text| serde_json::from_str(&text).map_err(Into::into))
+            .transpose()
+    }
+    pub fn cache(&self, key: &str, value: &calendar_sync_core::Decision) -> Result<()> {
+        self.db.execute("INSERT INTO classifications VALUES(?1,?2,unixepoch()) ON CONFLICT(key) DO UPDATE SET value=excluded.value,seen=excluded.seen",params![key,serde_json::to_string(value)?])?;
+        Ok(())
+    }
+    pub fn prune_cache(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM classifications WHERE seen<unixepoch()-7776000",
+            [],
+        )?;
+        Ok(())
+    }
+    pub fn route(&self, id: &str) -> Result<Route> {
+        self.routes()?
+            .into_iter()
+            .find(|r| r.id == id)
+            .context("Route not found")
+    }
+    pub fn add_account(&self, a: &Account) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO accounts(id,value) VALUES(?1,?2)",
+            params![a.id, serde_json::to_string(a)?],
+        )?;
+        Ok(())
+    }
+    pub fn forget_account(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM accounts WHERE id=?1", [id])?;
+        Ok(())
+    }
+    pub fn save_route(&self, r: &Route) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO routes VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+            params![r.id, serde_json::to_string(r)?],
+        )?;
+        Ok(())
+    }
+    pub fn add_missing_routes(&self, routes: &[Route]) -> Result<usize> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut added = 0;
+        for route in routes {
+            added += tx.execute(
+                "INSERT INTO routes(id,value) VALUES(?1,?2) ON CONFLICT(id) DO NOTHING",
+                params![route.id, serde_json::to_string(route)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+    pub fn forget_route(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM routes WHERE id=?1", [id])?;
+        Ok(())
+    }
+    pub fn tracked(&self, route: &str) -> Result<BTreeMap<String, Tracked>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT key,value FROM tracked WHERE route=?1")?;
+        stmt.query_map([route], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .map(|v| {
+            let (k, s) = v?;
+            Ok((k, serde_json::from_str(&s)?))
+        })
+        .collect()
+    }
+    pub fn remember(&self, route: &str, t: &Tracked) -> Result<()> {
+        self.db.execute("INSERT INTO tracked VALUES(?1,?2,?3) ON CONFLICT(route,key) DO UPDATE SET value=excluded.value",
+             params![route,t.mirror.key,serde_json::to_string(t)?])?;
+        Ok(())
+    }
+    pub fn forget(&self, route: &str, key: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM tracked WHERE route=?1 AND key=?2",
+            params![route, key],
+        )?;
+        Ok(())
+    }
+    pub fn report(&self, id: &str, state: &str, message: impl Serialize) -> Result<()> {
+        let value = json!({"at":chrono::Utc::now(),"state":state,"message":message});
+        self.db.execute("INSERT INTO health VALUES(?1,?2) ON CONFLICT(route) DO UPDATE SET value=excluded.value",params![id,value.to_string()])?;
+        Ok(())
+    }
+    pub fn health(&self, id: &str) -> Result<Value> {
+        let s: Option<String> = self
+            .db
+            .query_row("SELECT value FROM health WHERE route=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(match s {
+            Some(s) => serde_json::from_str(&s)?,
+            None => json!({"state":"never_synced"}),
+        })
+    }
+    pub fn preview_receipt(&self, route: &str, digest: &str) -> Result<String> {
+        let token: String = self
+            .db
+            .query_row("SELECT lower(hex(randomblob(24)))", [], |r| r.get(0))?;
+        self.db.execute("INSERT INTO previews VALUES(?1,?2,?3,unixepoch()+1800) ON CONFLICT(route) DO UPDATE SET token=excluded.token,digest=excluded.digest,expires=excluded.expires",params![route,token,digest])?;
+        Ok(token)
+    }
+    pub fn consume_approval(&self, route: &mut Route, token: &str, digest: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let count=tx.execute("DELETE FROM previews WHERE route=?1 AND token=?2 AND digest=?3 AND expires>=unixepoch()",params![route.id,token,digest])?;
+        ensure!(
+            count == 1,
+            "The preview expired or the route or audience changed. Preview again."
+        );
+        route.enabled = true;
+        route.approved = Some(digest.into());
+        tx.execute(
+            "UPDATE routes SET value=?2 WHERE id=?1",
+            params![route.id, serde_json::to_string(route)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}

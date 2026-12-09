@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Synthesis Calendar Sync
+Comment=Keep availability in sync across calendars
+Exec=synthesis-calendar-sync-desktop
+Icon=org.synthesiswork.CalendarSync
+Categories=Office;Calendar;
+Keywords=calendar;availability;scheduling;
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.synthesiswork.CalendarSync

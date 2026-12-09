@@ -1,0 +1,530 @@
+mod engine;
+mod service;
+mod store;
+
+use anyhow::{Context, Result, ensure};
+use calendar_sync_core::{
+    Category, Endpoint, Policy, Route,
+    model::{MODELS, Model},
+    sample::demo,
+};
+use calendar_sync_providers::{Account, Provider, ProviderKind};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    io::{self, Read},
+    path::PathBuf,
+    time::Duration,
+};
+use store::Store;
+
+#[derive(Parser)]
+#[command(
+    name = "synthesis-calendar-sync",
+    version,
+    about = "See your availability on every calendar. Start with 'demo'."
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    json: bool,
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Explore invented calendars without connecting accounts.
+    Demo {
+        #[arg(long, default_value = "normal")]
+        scenario: String,
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Show the local model status.
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+    /// Show connected accounts, routes and last synchronization.
+    Status,
+    Accounts,
+    /// Connect a Google, Outlook or iCloud account and store credentials in the OS vault.
+    Connect {
+        #[arg(value_enum)]
+        provider: Kind,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// Remove stored credentials after removing this account's routes.
+    Disconnect {
+        account: String,
+    },
+    Calendars {
+        account: String,
+    },
+    Route {
+        #[command(subcommand)]
+        command: Routes,
+    },
+    /// Read a complete calendar window and show proposed changes.
+    Preview {
+        route: Option<String>,
+        #[arg(long, value_enum)]
+        viewer: Option<Viewer>,
+    },
+    /// Approve this exact route and title audience after preview.
+    Enable {
+        route: String,
+        #[arg(long)]
+        approval: String,
+    },
+    /// Pause future writes on this route.
+    Pause {
+        route: String,
+    },
+    /// Synchronize enabled routes and persist individual write receipts.
+    Sync {
+        route: Option<String>,
+    },
+    /// Run catch-up sync repeatedly. Stopping the process stops this watch.
+    Watch {
+        #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(15..=86400))]
+        interval: u64,
+    },
+    /// Manage background synchronization in your OS login session.
+    Service {
+        #[command(subcommand)]
+        command: service::ServiceCommand,
+    },
+}
+#[derive(Subcommand)]
+enum ModelCommand {
+    Status,
+    /// Download a supported local model using the Ollama service on this computer.
+    Setup {
+        #[arg(long, default_value = "qwen2.5:1.5b")]
+        model: String,
+    },
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Kind {
+    Google,
+    Outlook,
+    Icloud,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Viewer {
+    Titles,
+    Availability,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum PolicyName {
+    Busy,
+    Guidance,
+}
+#[derive(Args)]
+struct Rules {
+    #[arg(long, value_enum, default_value = "busy")]
+    policy: PolicyName,
+    #[arg(long)]
+    reason_reader: Vec<String>,
+    #[arg(long)]
+    guidance_reader: Vec<String>,
+    #[arg(long)]
+    book_over_focus: bool,
+}
+impl Rules {
+    fn make(self) -> Policy {
+        fn names(v: Vec<String>) -> BTreeSet<String> {
+            v.into_iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        }
+        Policy {
+            guidance: matches!(self.policy, PolicyName::Guidance),
+            reason_readers: names(self.reason_reader),
+            guidance_readers: names(self.guidance_reader),
+            book_over_focus: self.book_over_focus,
+        }
+    }
+}
+#[derive(Subcommand)]
+enum Routes {
+    List,
+    Add {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[command(flatten)]
+        rules: Rules,
+    },
+    /// Plan both directions between every selected calendar. New routes start paused and Busy-only.
+    Mesh {
+        #[arg(long = "calendar", required = true)]
+        calendars: Vec<String>,
+    },
+    /// Change display policy. Preview and approve the new audience before resuming rich titles.
+    Policy {
+        route: String,
+        #[command(flatten)]
+        rules: Rules,
+    },
+    /// Set an owner correction for a source reference in the preview; use 'clear' to remove it.
+    Override {
+        route: String,
+        source_ref: String,
+        category: String,
+    },
+    /// Exclude a legacy block by its preview reference, or restore it with --undo.
+    Exclude {
+        route: String,
+        source_ref: String,
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Remove owned mirrors for a paused route before disconnecting an account.
+    Remove {
+        route: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+fn account_value(a: &Account) -> Value {
+    json!({"id":a.id,"name":a.id,"provider":a.provider})
+}
+fn route_value(s: &Store, r: &Route) -> Result<Value> {
+    Ok(json!({"id":r.id,"from":r.from.label(),"to":r.to.label(),
+    "policy":if r.policy.guidance{"guidance"}else{"busy"},"enabled":r.enabled,"reviewed":r.approved.is_some(),"excluded":r.excluded,"rules":r.policy,"health":s.health(&r.id)?}))
+}
+fn route_list(s: &Store) -> Result<Vec<Value>> {
+    s.routes()?.iter().map(|r| route_value(s, r)).collect()
+}
+fn secret(stdin: bool, required: bool) -> Result<Option<String>> {
+    if !stdin && !required {
+        return Ok(None);
+    }
+    let input = if stdin {
+        let mut data = String::new();
+        io::stdin().take(8193).read_to_string(&mut data)?;
+        ensure!(data.len() <= 8192, "Credential is too long");
+        data.trim_end_matches(['\n', '\r']).to_owned()
+    } else {
+        rpassword::prompt_password("App-specific password: ")?
+    };
+    ensure!(!required || !input.is_empty(), "A credential is required");
+    Ok(if input.is_empty() { None } else { Some(input) })
+}
+fn connect(
+    s: &Store,
+    kind: Kind,
+    name: String,
+    client: Option<String>,
+    user: Option<String>,
+    stdin: bool,
+) -> Result<Value> {
+    ensure!(
+        !name.is_empty()
+            && name.trim() == name
+            && name.chars().count() <= 80
+            && !name.contains('/')
+            && !name.chars().any(char::is_control),
+        "Use a name up to 80 characters, without slashes, control characters or surrounding spaces"
+    );
+    ensure!(
+        !s.accounts()?.iter().any(|a| a.id == name),
+        "This account name is already connected"
+    );
+    let provider = match kind {
+        Kind::Google => ProviderKind::Google,
+        Kind::Outlook => ProviderKind::Outlook,
+        Kind::Icloud => ProviderKind::Icloud,
+    };
+    let account = Account { id: name, provider };
+    let vault = s.vault(&account)?;
+    match provider {
+        ProviderKind::Icloud => {
+            let apple = user.context("Enter the Apple account email with --username")?;
+            let pass = secret(stdin, true)?.context("An app-specific password is required")?;
+            calendar_sync_providers::connect_icloud(&vault, &apple, &pass)?;
+        }
+        _ => {
+            let default_id = match provider {
+                ProviderKind::Google => option_env!("SCS_GOOGLE_CLIENT_ID"),
+                _ => option_env!("SCS_MICROSOFT_CLIENT_ID"),
+            };
+            let id=client.as_deref().or(default_id).filter(|s|!s.is_empty()).context("This build needs a desktop OAuth client ID. Supply --client-id from your organization's app registration.")?;
+            let private = secret(stdin, false)?;
+            calendar_sync_providers::connect_oauth(
+                &vault,
+                id,
+                private
+                    .as_deref()
+                    .or(option_env!("SCS_GOOGLE_DESKTOP_SECRET")
+                        .filter(|_| provider == ProviderKind::Google)),
+                |url| {
+                    webbrowser::open(url)
+                        .context("Could not open the system browser for authorization")?;
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    if let Err(e) = s.add_account(&account) {
+        let _ = calendar_sync_providers::disconnect(&vault);
+        return Err(e);
+    }
+    Ok(json!({"account":account_value(&account)}))
+}
+fn config(s: &Store, command: Routes) -> Result<Value> {
+    if let Routes::List = command {
+        return Ok(json!({"routes":route_list(s)?}));
+    }
+    let _lock = s.lock()?;
+    let route = match command {
+        Routes::Mesh { calendars } => {
+            ensure!(
+                calendars.len() >= 2,
+                "Select two or more distinct calendars"
+            );
+            let mut endpoints = Vec::new();
+            let mut physical = BTreeSet::new();
+            for value in calendars {
+                let ep = Endpoint::parse(&value)?;
+                let account = s.account(&ep.account)?;
+                ensure!(
+                    physical.insert((format!("{:?}", account.provider), ep.calendar.clone())),
+                    "Select each physical calendar once"
+                );
+                endpoints.push(ep);
+            }
+            let mut routes = Vec::new();
+            for from in &endpoints {
+                for to in &endpoints {
+                    if from != to {
+                        routes.push(Route::new(from.clone(), to.clone(), Policy::default())?);
+                    }
+                }
+            }
+            let created = s.add_missing_routes(&routes)?;
+            return Ok(
+                json!({"created":created,"existing":routes.len()-created,"routes":route_list(s)?}),
+            );
+        }
+        Routes::Add { from, to, rules } => {
+            let from = Endpoint::parse(&from)?;
+            let to = Endpoint::parse(&to)?;
+            let a = s.account(&from.account)?;
+            let b = s.account(&to.account)?;
+            ensure!(
+                a.provider != b.provider || from.calendar != to.calendar,
+                "Select different physical calendars"
+            );
+            let r = Route::new(from, to, rules.make())?;
+            ensure!(
+                !s.routes()?.iter().any(|x| x.id == r.id),
+                "This route already exists"
+            );
+            r
+        }
+        Routes::Policy { route, rules } => {
+            let mut r = s.route(&route)?;
+            r.policy = rules.make();
+            r.approved = None;
+            r
+        }
+        Routes::Override {
+            route,
+            source_ref,
+            category,
+        } => {
+            let source_ref = source_ref.to_ascii_lowercase();
+            valid_source_ref(&source_ref)?;
+            let mut r = s.route(&route)?;
+            if category == "clear" {
+                r.overrides.remove(&source_ref);
+            } else {
+                r.overrides
+                    .insert(source_ref, category.parse::<Category>()?);
+            }
+            r.approved = None;
+            r
+        }
+        Routes::Exclude {
+            route,
+            source_ref,
+            undo,
+        } => {
+            let source_ref = source_ref.to_ascii_lowercase();
+            valid_source_ref(&source_ref)?;
+            let mut r = s.route(&route)?;
+            if undo {
+                r.excluded.remove(&source_ref);
+            } else {
+                r.excluded.insert(source_ref);
+            }
+            r.approved = None;
+            r
+        }
+        Routes::Remove { route, confirm } => {
+            let r = s.route(&route)?;
+            ensure!(
+                !r.enabled && confirm,
+                "Pause the route first and confirm removal with --confirm"
+            );
+            engine::retire(s, &r)?;
+            s.forget_route(&r.id)?;
+            return Ok(json!({"removed":r.id}));
+        }
+        Routes::List => unreachable!(),
+    };
+    s.save_route(&route)?;
+    route_value(s, &route)
+}
+fn valid_source_ref(value: &str) -> Result<()> {
+    ensure!(
+        value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Use the source reference from preview"
+    );
+    Ok(())
+}
+fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
+    match command {
+        Command::Demo { scenario, fresh } => return demo(&scenario, fresh),
+        Command::Model { command } => {
+            if let ModelCommand::Setup { model } = command {
+                Model::setup(&model)?;
+            }
+            let m = Model::discover()?;
+            return Ok(
+                json!({"available":m.name.is_some(),"model":m.name,"digest":m.digest,"supported":MODELS,"inference":"local"}),
+            );
+        }
+        _ => {}
+    }
+    let dir = match dir {
+        Some(d) => d,
+        None => directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
+            .context("Could not locate the user data directory")?
+            .data_local_dir()
+            .to_path_buf(),
+    };
+    let s = Store::open(&dir)?;
+    match command {
+        Command::Status => Ok(
+            json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?}),
+        ),
+        Command::Accounts => {
+            Ok(json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>()}))
+        }
+        Command::Calendars { account } => {
+            Ok(json!({"calendars":Provider::open(&s.provider_account(&account)?)?.calendars()?}))
+        }
+        Command::Connect {
+            provider,
+            name,
+            client_id,
+            username,
+            secret_stdin,
+        } => {
+            let _lock = s.lock()?;
+            connect(&s, provider, name, client_id, username, secret_stdin)
+        }
+        Command::Disconnect { account } => {
+            let _lock = s.lock()?;
+            ensure!(
+                !s.routes()?
+                    .iter()
+                    .any(|r| r.from.account == account || r.to.account == account),
+                "Remove this account's routes first"
+            );
+            calendar_sync_providers::disconnect(&s.provider_account(&account)?)?;
+            s.forget_account(&account)?;
+            Ok(json!({"disconnected":account}))
+        }
+        Command::Route { command } => config(&s, command),
+        Command::Preview { route, viewer } => engine::preview(&s, route.as_deref(), viewer),
+        Command::Enable { route, approval } => {
+            let _lock = s.lock()?;
+            engine::enable(&s, &s.route(&route)?, &approval)
+        }
+        Command::Pause { route } => {
+            let _lock = s.lock()?;
+            let mut r = s.route(&route)?;
+            r.enabled = false;
+            s.save_route(&r)?;
+            route_value(&s, &r)
+        }
+        Command::Sync { route } => engine::sync(&s, route.as_deref()),
+        Command::Watch { interval } => loop {
+            match engine::sync(&s, None) {
+                Ok(value) => println!("{value}"),
+                Err(_) => eprintln!("Sync could not complete. See route status for details."),
+            }
+            std::thread::sleep(Duration::from_secs(interval));
+        },
+        Command::Service { command } => service::run(&s.dir, command),
+        _ => unreachable!(),
+    }
+}
+fn print_human(value: &Value) {
+    if let Some(rows) = value["rows"].as_array() {
+        if value["invented"] == true {
+            println!(
+                "Invented calendars · {}\n",
+                value["classification"].as_str().unwrap_or("sample")
+            );
+        }
+        for row in rows {
+            let dest = row["destination"].as_str().unwrap_or("");
+            println!(
+                "{} – {}  {:<24} {}",
+                row["start"].as_str().unwrap_or(""),
+                row["end"].as_str().unwrap_or(""),
+                dest,
+                row["title"].as_str().unwrap_or("")
+            );
+        }
+        if let Some(token) = value["approval"].as_str() {
+            println!("\nRoute approval: {token}");
+        }
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(value).expect("JSON value")
+        );
+    }
+}
+fn main() {
+    let cli = Cli::parse();
+    match run(cli.command, cli.data_dir) {
+        Ok(value) => {
+            if cli.json {
+                println!("{value}");
+            } else {
+                print_human(&value);
+            }
+            if value["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            if cli.json {
+                eprintln!("{}", json!({"error":e.to_string()}));
+            } else {
+                eprintln!("Calendar Sync: {e}");
+            }
+            std::process::exit(1);
+        }
+    }
+}

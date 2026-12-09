@@ -1,0 +1,27 @@
+# Account setup and provider permissions
+
+## Google Calendar
+
+The normal desktop flow opens a Google authorization screen and receives the result on a temporary loopback port using PKCE. Calendar Sync requests calendar event read/write access for your chosen routes, read access to the calendar list, and read access to sharing rules. A Google Workspace administrator may restrict the app. Without evidence for every title reader, a destination uses Busy. [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) · [Calendar permissions](https://developers.google.com/workspace/calendar/api/auth)
+
+For an independently built copy, enable the Calendar API in the project that owns your app, configure its consent screen and create a **Desktop app** OAuth client. Pass the client ID in the native dialog. If Google requires its desktop client parameter, enter it in the credential field. The CLI accepts the parameter through standard input with `--secret-stdin`. Personal refresh tokens belong in the operating system credential vault.
+
+## Microsoft Outlook and Microsoft 365
+
+The desktop flow requests delegated `User.Read`, `Calendars.ReadWrite`, `Calendars.ReadWrite.Shared` and `offline_access`. Graph supplies calendar views for bounded time windows. If a destination shares titles with an unresolved user, a group or an organization-wide audience, the app writes Busy. [Desktop app registration](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration) · [Calendar permissions](https://learn.microsoft.com/en-us/graph/api/calendar-list-calendarpermissions?view=graph-rest-1.0)
+
+For an independently built copy, register a public native client in Microsoft Entra. Select the work, school and personal account types you intend to support. Configure the application's loopback redirect according to Microsoft's desktop guidance and the URI used by this client. Enter its application ID in the dialog or use `--client-id`. Organization policy may require an administrator’s consent.
+
+## Apple iCloud
+
+Use an Apple Account with two-factor authentication, generate an app-specific password and enter it in the native dialog. The CLI prompts without echoing it. Calendar Sync discovers calendars with CalDAV and checks destination write privileges. An iCloud destination receives Busy because a complete list of title readers is unavailable. Revoke an app-specific password in your Apple Account settings. [Apple app-specific passwords](https://support.apple.com/en-us/102654)
+
+## Operating systems and local models
+
+On Linux, unlock a Secret Service keyring in your desktop session. On all platforms, leave Ollama accessible on its default loopback address, 127.0.0.1 port 11434. Calendar Sync only chooses an installed, supported GGUF model. The owner can download one by name in the model controls. A shared computer should use separate operating system logins for different people. [Ollama downloads](https://ollama.com/download)
+
+## Distributing a build
+
+Release builds get the publisher’s registered IDs from the `SCS_GOOGLE_CLIENT_ID` and `SCS_MICROSOFT_CLIENT_ID` GitHub Actions variables and the Google installed-app parameter from `SCS_GOOGLE_DESKTOP_SECRET`. A native client cannot keep a shared parameter secret from its installer recipients. PKCE protects each individual sign-in. Never embed a user's credentials, refresh token, web-server client secret or service account in a release.
+
+Publisher signing identities are kept in the release workflow's GitHub Actions secrets. macOS uses Developer ID application and installer identities plus Apple notarization. Windows uses Authenticode. The release contains per-architecture packages and SHA-256 checksums. The stable release and a developer preview have different signing requirements.
