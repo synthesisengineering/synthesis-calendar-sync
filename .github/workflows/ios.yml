@@ -76,13 +76,30 @@ jobs:
               raise SystemExit("Expected one PNG overview from the verified calendar screen")
           shutil.copyfile(images[0], "iPhone.png")
           PY
-      - name: Package the tested simulator application
+      - name: Build and verify the standalone simulator download
         run: |
-          app="$RUNNER_TEMP/calendar-build/Build/Products/Debug-iphonesimulator/CalendarSync.app"
+          release="$RUNNER_TEMP/calendar-release"
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -configuration Release \
+            -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$release" CODE_SIGNING_ALLOWED=NO build
+          built="$release/Build/Products/Release-iphonesimulator/CalendarSync.app"
+          ditto -c -k --sequesterRsrc --keepParent "$built" CalendarSync-iOS-Simulator.zip
+          extracted="$RUNNER_TEMP/calendar-download"
+          ditto -x -k CalendarSync-iOS-Simulator.zip "$extracted"
+          app="$extracted/CalendarSync.app"
           test -x "$app/CalendarSync"
-          ditto -c -k --sequesterRsrc --keepParent "$app" CalendarSync-iOS-Simulator.zip
+          if [ -n "$(find "$app" \( -name '*.xctest' -o -name 'XCTest*.framework' -o -name '*.debug.dylib' \) -print -quit)" ]; then
+            echo "Unexpected test or debug payload inside the Release simulator application" >&2
+            exit 1
+          fi
+          bundle=org.synthesiswork.calendar-sync.mobile
+          xcrun simctl uninstall "$DEVICE" "$bundle"
+          xcrun simctl install "$DEVICE" "$app"
+          installed=$(xcrun simctl get_app_container "$DEVICE" "$bundle" app)
+          cmp "$app/CalendarSync" "$installed/CalendarSync"
+          xcrun simctl launch "$DEVICE" "$bundle" -use-device-calendars NO
           test -s iPhone.png
           shasum -a 256 CalendarSync-iOS-Simulator.zip iPhone.png > Simulator-SHA256SUMS
+          shasum -a 256 -c Simulator-SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: CalendarSync-iOS-Simulator

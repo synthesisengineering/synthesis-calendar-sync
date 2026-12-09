@@ -18,7 +18,7 @@ The iPhone workflow creates a disposable simulator for the EventKit integration 
 
 For device or App Store builds, use your organization's Apple Developer team. App Store and TestFlight distribution require a signed distribution build and the publisher's Apple agreements. No Apple credentials are needed for simulator tests. The generated project is committed. If the target configuration changes, regenerate it from [project.yml](project.yml) with XcodeGen.
 
-The **iPhone calendar** workflow attaches **CalendarSync-iOS-Simulator** to a successful run. It contains the tested app as a ZIP, a screenshot of the invented calendar and SHA-256 checksums. Extract the ZIP and drag **CalendarSync.app** into an open iOS Simulator to install it.
+The **iPhone calendar** workflow attaches **CalendarSync-iOS-Simulator** to a successful run. The download contains a standalone Release build for Simulator, a PNG of the invented day captured by the UI test, and SHA-256 checksums. The workflow extracts the finished ZIP, checks its app for test bundles, installs it on the disposable iPhone and launches the same executable it packaged. Extract the ZIP and drag **CalendarSync.app** into an open iOS Simulator to install it. The full test results and event-detail screenshot are in the separate **iPhone-calendar-verification** artifact.
 
 ## Signing an IPA
 
