@@ -48,6 +48,43 @@ def verify(files, target):
         raise ValueError("Expected the native installer and portable archive")
 
 
+def windows_sync_pass(data_tail):
+    query = r"""$ErrorActionPreference='Stop'
+$name='Synthesis Calendar Sync'
+$task=Get-ScheduledTask -TaskName $name -TaskPath '\'
+$info=Get-ScheduledTaskInfo -TaskName $name -TaskPath '\'
+$doc=[xml](Export-ScheduledTask -TaskName $name -TaskPath '\')
+$now=Get-Date
+[pscustomobject]@{
+ interval=[string]$doc.Task.Triggers.CalendarTrigger.Repetition.Interval
+ logon=[bool]$doc.Task.Triggers.LogonTrigger.UserId
+ arguments=[string]$doc.Task.Actions.Exec.Arguments
+ result=[long]$info.LastTaskResult
+ subsequent=$info.NextRunTime.ToString('o')
+ completed=($info.LastTaskResult -eq 0 -and $info.LastRunTime -ge $now.AddMinutes(-2) -and $task.State -eq 'Ready')
+ next=($info.NextRunTime -gt $now.AddSeconds(-2) -and $info.NextRunTime -le $now.AddMinutes(6))
+} | ConvertTo-Json -Compress"""
+    result = command(
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        query,
+        capture_output=True,
+    )
+    info = json.loads(result.stdout)
+    action = info["arguments"].replace("\\", "/").casefold()
+    passed = (
+        info["completed"]
+        and info["next"]
+        and info["logon"]
+        and info["interval"] == "PT5M"
+        and data_tail in action
+        and action.endswith(" sync")
+    )
+    return passed, info
+
+
 def background_worker(bin_dir, data):
     """Exercise actual OS registration only on the disposable --install runner."""
     cli = bin_dir / (CLI + (".exe" if os.name == "nt" else ""))
@@ -90,42 +127,38 @@ def background_worker(bin_dir, data):
         status = service("status")
         if not status["registered"] or not Path(status["path"]).is_file():
             raise ValueError("The OS did not register the background worker")
-        probe = (
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_Process -Filter \"Name='synthesis-calendar-sync.exe'\").CommandLine",
-            ]
-            if os.name == "nt"
-            else ["ps", "-ax", "-o", "command="]
-        )
         deadline = time.monotonic() + 45
         # Windows and macOS can expand a temporary directory alias in the process arguments.
         data_tail = (data.parent.name + "/" + data.name).casefold()
+        observation = None
         while time.monotonic() < deadline:
-            processes = command(
-                *probe, capture_output=True, text=True
-            ).stdout.splitlines()
-            if any(
-                data_tail in row.replace("\\", "/").casefold()
-                and CLI in row
-                and "--data-dir" in row
-                and "watch" in row
-                for row in processes
-            ):
+            if os.name == "nt":
+                running, observation = windows_sync_pass(data_tail)
+            else:
+                processes = command(
+                    "ps", "-ax", "-o", "command=", capture_output=True, text=True
+                ).stdout.splitlines()
+                running = any(
+                    data_tail in row.casefold()
+                    and CLI in row
+                    and "--data-dir" in row
+                    and "watch" in row
+                    for row in processes
+                )
+            if running:
                 break
             time.sleep(1)
         else:
             raise ValueError(
-                "The OS registered the worker but did not start it with the test data directory"
+                "The OS did not run background sync with the test data directory and its configured startup schedule"
+                + (f": {observation}" if observation else "")
             )
     finally:
         service("uninstall")
     if service("status")["registered"] or Path(initial["path"]).exists():
         raise ValueError("Removing background startup left an OS registration")
     print(
-        "Verified OS startup, repeat installation, the running watch process and removal."
+        "Verified OS startup, repeat installation, actual background synchronization and removal."
     )
 
 
@@ -227,6 +260,11 @@ def windows(files, tmp, args):
         consumer(dest, tmp / "data", args.screenshot)
         if args.install:
             background_worker(dest, tmp / "data")
+            # The real uninstaller launches from the default profile. The job it
+            # removes may have been configured with a custom data directory.
+            command(
+                dest / (CLI + ".exe"), "--data-dir", tmp / "data", "service", "install"
+            )
     finally:
         if args.install:
             command(
@@ -234,6 +272,15 @@ def windows(files, tmp, args):
             )
             if (dest / (CLI + ".exe")).exists() or (dest / (GUI + ".exe")).exists():
                 raise ValueError("Uninstaller left an application executable")
+            if (
+                subprocess.run(
+                    ["schtasks", "/Query", "/TN", TITLE],
+                    check=False,
+                    capture_output=True,
+                ).returncode
+                == 0
+            ):
+                raise ValueError("Uninstaller left the Calendar Sync scheduled task")
 
 
 def linux(files, tmp, args):

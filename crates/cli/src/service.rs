@@ -169,8 +169,13 @@ mod platform {
 mod platform {
     use super::*;
     const TASK: &str = "Synthesis Calendar Sync";
-    pub fn file(dir: &Path) -> Result<PathBuf> {
-        Ok(dir.join("background-task.xml"))
+    pub fn file(_: &Path) -> Result<PathBuf> {
+        Ok(
+            directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
+                .context("No local application data directory")?
+                .data_local_dir()
+                .join("background-task.xml"),
+        )
     }
     pub fn definition(exe: &Path, dir: &Path) -> Result<String> {
         let owner = command("whoami", &["/user", "/fo", "csv", "/nh"])?;
@@ -193,11 +198,12 @@ mod platform {
         ensure!(!dir.contains('"'), "Invalid data directory");
         // A trailing path separator before a closing quote must be doubled for CommandLineToArgvW.
         let trailing = dir.chars().rev().take_while(|c| *c == '\\').count();
-        let args = format!("--data-dir \"{dir}{}\" watch", "\\".repeat(trailing));
+        let args = format!("--data-dir \"{dir}{}\" sync", "\\".repeat(trailing));
         Ok(format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>{MARK}</Description></RegistrationInfo>
-<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
+<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger>
+<CalendarTrigger><Repetition><Interval>PT5M</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>
 <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
 <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
 <Actions Context="Author"><Exec><Command>{}</Command><Arguments>{}</Arguments></Exec></Actions></Task>"#,
@@ -222,8 +228,25 @@ mod platform {
     }
     pub fn stop(_: &Path) -> Result<()> {
         if registered()? {
-            let _ = command("schtasks", &["/End", "/TN", TASK]);
-            required("schtasks", &["/Delete", "/TN", TASK, "/F"])?;
+            // Disable future triggers first. Never unregister an in-flight catch-up
+            // until Task Scheduler confirms its instances have stopped.
+            let stop = r#"$ErrorActionPreference='Stop'
+$scheduler=New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$folder=$scheduler.GetFolder('\')
+$task=$folder.GetTask('Synthesis Calendar Sync')
+$task.Enabled=$false
+if ($task.GetInstances(0).Count -gt 0) { $task.Stop(0) }
+$deadline=[DateTime]::UtcNow.AddSeconds(30)
+while ($task.GetInstances(0).Count -gt 0) {
+  if ([DateTime]::UtcNow -ge $deadline) { throw 'Scheduled synchronization is still stopping. Retry removal.' }
+  Start-Sleep -Milliseconds 200
+}
+$folder.DeleteTask('Synthesis Calendar Sync',0)"#;
+            required(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-Command", stop],
+            )?;
         }
         Ok(())
     }
@@ -255,6 +278,12 @@ pub fn run(dir: &Path, action: ServiceCommand) -> Result<Value> {
             Ok(json!({"installed":existed,"registered":platform::active()?,"path":path}))
         }
         ServiceCommand::Uninstall => {
+            // The Windows installer can remove a verified per-user scheduled task
+            // even when an earlier installation used a custom data directory.
+            #[cfg(windows)]
+            if !existed {
+                platform::stop(&path)?;
+            }
             if existed {
                 platform::stop(&path)?;
                 fs::remove_file(&path)?;

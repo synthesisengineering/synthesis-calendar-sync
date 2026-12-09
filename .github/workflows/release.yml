@@ -63,6 +63,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        if: ${{ !inputs.prerelease }}
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: ${{ !inputs.prerelease }}
+        with:
+          python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
           pattern: package-*
@@ -87,7 +95,11 @@ jobs:
             title="$title developer preview"
           else
             version="${TAG#v}"
-            installers=( *.pkg *-setup.exe *.deb )
+            python3 ../packaging/homebrew_formula.py --version "$version" --downloads .
+            ruby -c synthesis-calendar-sync.rb
+            sha256sum synthesis-calendar-sync.rb >> SHA256SUMS
+            stem="synthesis-calendar-sync-$version-"
+            installers=( "$stem"*.pkg "$stem"*-setup.exe "$stem"*.deb )
             test "${#installers[@]}" -eq 5
             for installer in "${installers[@]}"; do
               alias="${installer/synthesis-calendar-sync-$version-/synthesis-calendar-sync-}"

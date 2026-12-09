@@ -34,4 +34,17 @@ The **Release native downloads** workflow accepts an existing tag matching the w
 | Windows publisher using Microsoft Artifact Signing | Configure an organization-owned public-trust certificate profile and a GitHub federated identity for its release tags. Grant the identity the certificate profile signer role. Set repository variables `WINDOWS_SIGNING_CLIENT_ID`, `WINDOWS_SIGNING_TENANT_ID`, `WINDOWS_SIGNING_SUBSCRIPTION_ID`, `WINDOWS_SIGNING_ENDPOINT`, `WINDOWS_SIGNING_ACCOUNT` and `WINDOWS_SIGNING_PROFILE`. The tagged release requests a short-lived token, timestamps its signatures and verifies the two binaries and installer. [Microsoft signing integrations](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations) |
 | Windows publisher using a certificate | Leave `WINDOWS_SIGNING_ENDPOINT` unset and store the base64 Authenticode PFX and its password in the `WINDOWS_AUTHENTICODE_PFX` and `WINDOWS_PFX_PASSWORD` secrets. The same signature verification applies. |
 
-Versioned downloads use `synthesis-calendar-sync-{version}-{rust-target}` with the platform extension. Each target includes SHA-256 digests for its installer and portable archive. A stable release also includes unversioned native installer names for product-page links and a combined `SHA256SUMS` covering the versioned files and installer aliases.
+Versioned downloads use `synthesis-calendar-sync-{version}-{rust-target}` with the platform extension. Each target includes SHA-256 digests for its installer and portable archive. A stable release also includes unversioned native installer names for product-page links, the Homebrew formula and a combined `SHA256SUMS` covering all three.
+
+## Updating the Homebrew tap for a stable release
+
+The stable workflow generates `synthesis-calendar-sync.rb` from the two macOS zip files and two Linux tarballs after the native builds pass. It checks each archive’s SHA-256 against the release manifest and checks that the GUI and CLI are present. The formula downloads the versioned archive for the user’s system. macOS installs the signed app bundle, and Linux installs the desktop launcher and icon alongside the two commands. Users receive the same OAuth configuration as the direct downloads.
+
+1. Download `synthesis-calendar-sync.rb` and `SHA256SUMS` from the same stable GitHub release. From their directory, verify the formula with the command below.
+
+   ```sh
+   awk '$2 == "synthesis-calendar-sync.rb" { print }' SHA256SUMS | shasum -a 256 -c -
+   ```
+
+2. Copy the verified file to `Formula/synthesis-calendar-sync.rb` in the official tap and open the usual tap pull request. Its install and test checks exercise the published archives on macOS and Linux. [Synthesis Engineering Homebrew tap](https://github.com/synthesisengineering/homebrew-tap)
+3. After the tap update lands, users can install the pair with `brew install synthesisengineering/tap/synthesis-calendar-sync` or update an existing installation with `brew upgrade synthesis-calendar-sync`. The first stable `0.1.0` formula uses Homebrew revision 1 so this also upgrades the source-built `0.1.0` preview. The CLI command is `synthesis-calendar-sync` and the GUI launcher is `synthesis-calendar-sync-desktop`.
