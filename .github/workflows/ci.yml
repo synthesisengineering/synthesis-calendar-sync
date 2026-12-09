@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: desktop-checks-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Finish installing the current packages on all hosts and keep the newest revision pending.
+  cancel-in-progress: false
 
 jobs:
   desktop:

@@ -63,10 +63,19 @@ jobs:
               if result["skippedTests"] or result["passedTests"] < minimum:
                   raise SystemExit(f"{path}: expected at least {minimum} passing tests with no skips, got {result}")
           PY
-      - name: Capture the example calendar
+      - name: Export the overview verified by the UI test
         run: |
-          xcrun simctl launch "$DEVICE" org.synthesiswork.calendar-sync.mobile -use-device-calendars NO
-          xcrun simctl io "$DEVICE" screenshot iPhone.png
+          xcrun xcresulttool export attachments --path iPhone.xcresult --output-path "$RUNNER_TEMP/calendar-attachments"
+          python3 - <<'PY'
+          import json, os, pathlib, shutil
+          root = pathlib.Path(os.environ["RUNNER_TEMP"], "calendar-attachments")
+          manifest = json.loads((root / "manifest.json").read_text())
+          images = [root / a["exportedFileName"] for test in manifest for a in test["attachments"]
+                    if a["suggestedHumanReadableName"].startswith("calendar-overview")]
+          if len(images) != 1 or images[0].read_bytes()[:8] != bytes.fromhex("89504e470d0a1a0a"):
+              raise SystemExit("Expected one PNG overview from the verified calendar screen")
+          shutil.copyfile(images[0], "iPhone.png")
+          PY
       - name: Package the tested simulator application
         run: |
           app="$RUNNER_TEMP/calendar-build/Build/Products/Debug-iphonesimulator/CalendarSync.app"

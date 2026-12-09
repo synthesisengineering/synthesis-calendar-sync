@@ -101,12 +101,18 @@ def background_worker(bin_dir, data):
             else ["ps", "-ax", "-o", "command="]
         )
         deadline = time.monotonic() + 45
+        # Windows and macOS can expand a temporary directory alias in the process arguments.
+        data_tail = (data.parent.name + "/" + data.name).casefold()
         while time.monotonic() < deadline:
             processes = command(
                 *probe, capture_output=True, text=True
             ).stdout.splitlines()
             if any(
-                str(data) in row and CLI in row and "watch" in row for row in processes
+                data_tail in row.replace("\\", "/").casefold()
+                and CLI in row
+                and "--data-dir" in row
+                and "watch" in row
+                for row in processes
             ):
                 break
             time.sleep(1)

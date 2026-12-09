@@ -19,6 +19,24 @@ pub enum ServiceCommand {
 }
 const MARK: &str = "Synthesis Calendar Sync managed background worker";
 
+#[cfg(any(windows, test))]
+fn windows_xml(text: &str) -> Vec<u8> {
+    std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+fn definition_text(bytes: Vec<u8>) -> Result<String> {
+    if let Some(encoded) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let (pairs, remainder) = encoded.as_chunks::<2>();
+        ensure!(remainder.is_empty(), "Incomplete UTF-16 service definition");
+        let words: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+        return Ok(String::from_utf16(&words)?);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 fn command(program: &str, args: &[&str]) -> Result<std::process::Output> {
     Command::new(program)
         .args(args)
@@ -177,7 +195,7 @@ mod platform {
         let trailing = dir.chars().rev().take_while(|c| *c == '\\').count();
         let args = format!("--data-dir \"{dir}{}\" watch", "\\".repeat(trailing));
         Ok(format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+            r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>{MARK}</Description></RegistrationInfo>
 <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
 <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
@@ -222,12 +240,16 @@ mod platform {
 pub fn run(dir: &Path, action: ServiceCommand) -> Result<Value> {
     let path = platform::file(dir)?;
     let existed = path.try_exists()?;
-    if existed {
+    let saved = if existed {
+        let saved = definition_text(fs::read(&path)?)?;
         ensure!(
-            fs::read_to_string(&path)?.contains(MARK),
+            saved.contains(MARK),
             "A different service owns the existing definition"
         );
-    }
+        Some(saved)
+    } else {
+        None
+    };
     match action {
         ServiceCommand::Status => {
             Ok(json!({"installed":existed,"registered":platform::active()?,"path":path}))
@@ -246,16 +268,35 @@ pub fn run(dir: &Path, action: ServiceCommand) -> Result<Value> {
             if dry_run {
                 return Ok(json!({"dry_run":true,"path":path,"definition":definition}));
             }
-            if existed && fs::read_to_string(&path)? == definition && platform::active()? {
+            if saved.as_deref() == Some(definition.as_str()) && platform::active()? {
                 return Ok(json!({"installed":true,"path":path}));
             }
             if existed {
                 platform::stop(&path)?;
             }
             fs::create_dir_all(path.parent().context("Invalid service definition path")?)?;
-            fs::write(&path, definition)?;
+            #[cfg(windows)]
+            let encoded = windows_xml(&definition);
+            #[cfg(not(windows))]
+            let encoded = definition.as_bytes();
+            fs::write(&path, encoded)?;
             platform::start(&path)?;
             Ok(json!({"installed":true,"path":path}))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_scheduler_xml_round_trips_unicode_and_can_recover_a_previous_definition() {
+        let task = r#"<?xml version="1.0" encoding="UTF-16"?><Task>印刷 🎺</Task>"#;
+        let encoded = windows_xml(task);
+        assert_eq!(&encoded[..6], &[0xff, 0xfe, b'<', 0, b'?', 0]);
+        assert_eq!(definition_text(encoded.clone()).unwrap(), task);
+        assert!(definition_text(encoded[..encoded.len() - 1].to_vec()).is_err());
+        assert_eq!(definition_text(MARK.as_bytes().to_vec()).unwrap(), MARK);
     }
 }
