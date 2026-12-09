@@ -383,6 +383,9 @@ pub fn sync(store: &Store, id: Option<&str>) -> Result<Value> {
         Some(id) => vec![store.route(id)?],
         None => store.routes()?.into_iter().filter(|r| r.enabled).collect(),
     };
+    if routes.is_empty() {
+        return Ok(json!({"synced": [], "errors": []}));
+    }
     let mut model = Model::discover()?;
     let mut complete = Vec::new();
     let mut sources = SourceSnapshots::new();

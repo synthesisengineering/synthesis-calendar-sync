@@ -32,9 +32,6 @@ Name: "{userprograms}\{#Product}"; Filename: "{app}\synthesis-calendar-sync-desk
 [Run]
 Filename: "{app}\synthesis-calendar-sync-desktop.exe"; Description: "Open {#Product}"; Flags: postinstall nowait skipifsilent unchecked
 
-[UninstallRun]
-Filename: "{app}\synthesis-calendar-sync.exe"; Parameters: "service uninstall"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "StopCalendarSync"
-
 [Code]
 const Marker = 'Software\Synthesis Work\Calendar Sync\Installer';
 function WithoutApp(const Value, App: string; var Found: Boolean): string;
@@ -55,6 +52,43 @@ begin
     end;
   end;
 end;
+
+function ProgramIsIdle(const Filename: string): Boolean;
+var Probe: TFileStream;
+begin
+  Result := True;
+  if not FileExists(Filename) then Exit;
+  try
+    Probe := TFileStream.Create(Filename, fmOpenReadWrite or fmShareExclusive);
+    Probe.Free;
+  except
+    Result := False;
+  end;
+end;
+
+procedure PrepareProgramRemoval(const App: string);
+var Cli, Gui: string; ExitCode, Attempt: Integer;
+begin
+  Cli := AddBackslash(App) + 'synthesis-calendar-sync.exe';
+  Gui := AddBackslash(App) + 'synthesis-calendar-sync-desktop.exe';
+  if FileExists(Cli) then begin
+    if not Exec(Cli, 'service uninstall', App, SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
+      Log('Could not stop calendar synchronization. Exit code ' + IntToStr(ExitCode));
+      SuppressibleMsgBox('Calendar Sync could not stop its background job. Try uninstalling again.', mbError, MB_OK, IDOK);
+      Abort;
+    end;
+  end;
+  repeat
+    for Attempt := 1 to 150 do begin
+      if ProgramIsIdle(Cli) and ProgramIsIdle(Gui) then Exit;
+      Sleep(200);
+    end;
+    Log('A program still holds one of the installed executables.');
+    if SuppressibleMsgBox('Close the Calendar Sync app and any running Calendar Sync commands, then choose Retry.',
+         mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then Abort;
+  until False;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var Old, App: string; Found: Boolean;
 begin
@@ -74,6 +108,7 @@ var Old, App, Owned, NewPath: string; Found: Boolean;
 begin
   if CurUninstallStep = usUninstall then begin
     App := ExpandConstant('{app}');
+    PrepareProgramRemoval(App);
     if RegQueryStringValue(HKCU, Marker, 'PathAdded', Owned) and (CompareText(App, Owned) = 0) then begin
       if RegQueryStringValue(HKCU, 'Environment', 'Path', Old) then begin
         NewPath := WithoutApp(Old, App, Found);
