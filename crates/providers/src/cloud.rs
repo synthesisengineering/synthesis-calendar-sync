@@ -335,13 +335,24 @@ fn note(v: &Value, google: bool) -> String {
         .and_then(|o| lower[o..].find('>').map(|n| o + n + 1))
         .unwrap_or(0);
     let mut text = String::new();
-    let mut rest=&body[content..];
-    while let Some((prefix, tag))=rest.split_once('<') {
+    let mut rest = &body[content..];
+    while let Some((prefix, tag)) = rest.split_once('<') {
         text.push_str(prefix);
-        let Some((tag, tail))=tag.split_once('>') else {return String::new()};
-        let name=tag.trim_start_matches('/').split(|c:char|c.is_ascii_whitespace()||c=='/').next().unwrap_or("");
-        if ["body","div","p","br","li","tr","table"].iter().any(|n|name.eq_ignore_ascii_case(n)){text.push(' ');}
-        rest=tail;
+        let Some((tag, tail)) = tag.split_once('>') else {
+            return String::new();
+        };
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if ["body", "div", "p", "br", "li", "tr", "table"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
+        {
+            text.push(' ');
+        }
+        rest = tail;
     }
     text.push_str(rest);
     text.replace("&nbsp;", " ")
@@ -394,7 +405,9 @@ fn safe_original(v: &Value, google: bool) -> bool {
                 && v.get("eventType").is_none_or(|t| t == "default")
                 && v["status"] != "cancelled"
         } else {
-            v["isOrganizer"] == true && v["type"] == "singleInstance" && v["isCancelled"] != true
+            v["isOrganizer"] == true
+                && v["type"] == "singleInstance"
+                && v["isCancelled"] != true
                 && v["attendees"].as_array().is_some_and(Vec::is_empty)
         }
 }

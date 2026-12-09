@@ -7,7 +7,7 @@ lib="$prefix/synthesis-calendar-sync"
 bin="$HOME/.local/bin"
 mkdir -p "$lib" "$bin" "$prefix/applications" "$prefix/icons/hicolor/256x256/apps"
 for program in synthesis-calendar-sync synthesis-calendar-sync-desktop; do
-    if [ -e "$bin/$program" ] && [ "$(readlink "$bin/$program" || true)" != "$lib/$program" ]; then
+    if { [ -e "$bin/$program" ] || [ -L "$bin/$program" ]; } && [ "$(readlink "$bin/$program" || true)" != "$lib/$program" ]; then
         echo "An existing command at $bin/$program belongs to another installation." >&2
         exit 1
     fi

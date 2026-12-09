@@ -203,59 +203,100 @@ pub fn connect_oauth(
     open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     if verify_readers {
-        ensure!(account.provider == ProviderKind::Outlook, "Individual reader verification is for Microsoft work or school accounts");
-        let prior = manifest(account)?.map(|_|load(account)).transpose()?;
-        return reader_grant(account,client_id,prior.as_ref(),open_browser);
+        ensure!(
+            account.provider == ProviderKind::Outlook,
+            "Individual reader verification is for Microsoft work or school accounts"
+        );
+        let prior = manifest(account)?.map(|_| load(account)).transpose()?;
+        return reader_grant(account, client_id, prior.as_ref(), open_browser);
     }
     let s = service(account.provider)?;
-    let (authorized,_) = grant(account.provider,&s,client_id,google_client_secret,open_browser)?;
-    save(account,&authorized)
+    let (authorized, _) = grant(
+        account.provider,
+        &s,
+        client_id,
+        google_client_secret,
+        open_browser,
+    )?;
+    save(account, &authorized)
 }
 
-pub fn authorize_readers(account:&Account, open_browser:impl FnOnce(&str)->Result<()>) -> Result<()> {
-    ensure!(account.provider==ProviderKind::Outlook,"Individual reader verification is for Microsoft work or school accounts");
-    let existing=load(account)?;
-    let Credentials::OAuth {client_id,..} = &existing else {bail!("The saved account does not use Microsoft sign-in")};
-    reader_grant(account,client_id,Some(&existing),open_browser)
+pub fn authorize_readers(
+    account: &Account,
+    open_browser: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        account.provider == ProviderKind::Outlook,
+        "Individual reader verification is for Microsoft work or school accounts"
+    );
+    let existing = load(account)?;
+    let Credentials::OAuth { client_id, .. } = &existing else {
+        bail!("The saved account does not use Microsoft sign-in")
+    };
+    reader_grant(account, client_id, Some(&existing), open_browser)
 }
 
 fn work_directory() -> Service<'static> {
     Service {
-        authorize:"https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
-        token:"https://login.microsoftonline.com/organizations/oauth2/v2.0/token",
-        scope:"offline_access User.Read Calendars.ReadWrite Calendars.ReadWrite.Shared User.ReadBasic.All",
-        root:"https://graph.microsoft.com/v1.0/",
+        authorize: "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
+        token: "https://login.microsoftonline.com/organizations/oauth2/v2.0/token",
+        scope: "offline_access User.Read Calendars.ReadWrite Calendars.ReadWrite.Shared User.ReadBasic.All",
+        root: "https://graph.microsoft.com/v1.0/",
     }
 }
 
-fn identity(api:&Api)->Result<String> {
-    let mut url=api.endpoint(&["me"])?;
-    url.query_pairs_mut().append_pair("$select","id");
-    Ok(crate::http::field(&send(api.request(reqwest::Method::GET,url)?)?.json()?,"id")?.to_owned())
+fn identity(api: &Api) -> Result<String> {
+    let mut url = api.endpoint(&["me"])?;
+    url.query_pairs_mut().append_pair("$select", "id");
+    Ok(crate::http::field(
+        &send(api.request(reqwest::Method::GET, url)?)?.json()?,
+        "id",
+    )?
+    .to_owned())
 }
 
-fn reader_grant(account:&Account,client_id:&str,previous:Option<&Credentials>,launch:impl FnOnce(&str)->Result<()>)->Result<()> {
-    let service=work_directory();
-    let (authorized,access)=grant(account.provider,&service,client_id,None,launch)?;
-    let active=Api{client:client()?,root:Url::parse(service.root)?,kind:account.provider,
-        auth:Auth::Bearer(access.context("The provider did not return an access token")?)};
-    let new_id=identity(&active)?;
-    if let Some(prior)=previous {
-        let old=from_credentials(account,prior,false)?;
-        verify_identity(&old.api,&new_id)?;
+fn reader_grant(
+    account: &Account,
+    client_id: &str,
+    previous: Option<&Credentials>,
+    launch: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let service = work_directory();
+    let (authorized, access) = grant(account.provider, &service, client_id, None, launch)?;
+    let active = Api {
+        client: client()?,
+        root: Url::parse(service.root)?,
+        kind: account.provider,
+        auth: Auth::Bearer(access.context("The provider did not return an access token")?),
+    };
+    let new_id = identity(&active)?;
+    if let Some(prior) = previous {
+        let old = from_credentials(account, prior, false)?;
+        verify_identity(&old.api, &new_id)?;
     }
-    save(account,&authorized)
+    save(account, &authorized)
 }
 
-fn verify_identity(old:&Api,new_id:&str)->Result<()> {
-    ensure!(identity(old)?==new_id,"The browser authorized a different Microsoft account. Your saved connection was kept");
+fn verify_identity(old: &Api, new_id: &str) -> Result<()> {
+    ensure!(
+        identity(old)? == new_id,
+        "The browser authorized a different Microsoft account. Your saved connection was kept"
+    );
     Ok(())
 }
 
-fn scopes_granted(tokens:&serde_json::Value,expected:&str)->bool {
-    let granted=tokens["scope"].as_str().unwrap_or("");
-    expected.split_ascii_whitespace().filter(|s|*s!="offline_access").all(|wanted|
-        granted.split_ascii_whitespace().any(|s|s.strip_prefix("https://graph.microsoft.com/").unwrap_or(s).eq_ignore_ascii_case(wanted)))
+fn scopes_granted(tokens: &serde_json::Value, expected: &str) -> bool {
+    let granted = tokens["scope"].as_str().unwrap_or("");
+    expected
+        .split_ascii_whitespace()
+        .filter(|s| *s != "offline_access")
+        .all(|wanted| {
+            granted.split_ascii_whitespace().any(|s| {
+                s.strip_prefix("https://graph.microsoft.com/")
+                    .unwrap_or(s)
+                    .eq_ignore_ascii_case(wanted)
+            })
+        })
 }
 
 fn grant(
@@ -264,7 +305,7 @@ fn grant(
     client_id: &str,
     google_client_secret: Option<&str>,
     open_browser: impl FnOnce(&str) -> Result<()>,
-) -> Result<(Credentials,Option<String>)> {
+) -> Result<(Credentials, Option<String>)> {
     ensure!(
         !client_id.trim().is_empty(),
         "An OAuth application client ID is required"
@@ -328,15 +369,24 @@ fn grant(
         fields.push(("client_secret", secret));
     }
     let tokens = send(client()?.post(s.token).form(&fields))?.json()?;
-    if s.scope.split_ascii_whitespace().any(|s|s=="User.ReadBasic.All") {
-        ensure!(scopes_granted(&tokens,s.scope),"Microsoft did not grant the requested calendar and individual reader permissions. Your saved connection was kept");
+    if s.scope
+        .split_ascii_whitespace()
+        .any(|s| s == "User.ReadBasic.All")
+    {
+        ensure!(
+            scopes_granted(&tokens, s.scope),
+            "Microsoft did not grant the requested calendar and individual reader permissions. Your saved connection was kept"
+        );
     }
     let refresh = crate::http::field(&tokens, "refresh_token")?.to_owned();
-    Ok((Credentials::OAuth {
-        client_id: client_id.into(),
-        client_secret: secret.map(str::to_owned),
-        refresh,
-    }, tokens["access_token"].as_str().map(str::to_owned)))
+    Ok((
+        Credentials::OAuth {
+            client_id: client_id.into(),
+            client_secret: secret.map(str::to_owned),
+            refresh,
+        },
+        tokens["access_token"].as_str().map(str::to_owned),
+    ))
 }
 
 pub fn connect_icloud(account: &Account, apple_id: &str, app_password: &str) -> Result<()> {
@@ -352,15 +402,19 @@ pub fn connect_icloud(account: &Account, apple_id: &str, app_password: &str) -> 
         user: apple_id.into(),
         password: app_password.into(),
     };
-    from_credentials(account, &credentials,true)?.calendars()?;
+    from_credentials(account, &credentials, true)?.calendars()?;
     save(account, &credentials)
 }
 
 pub(super) fn open(account: &Account) -> Result<Provider> {
-    from_credentials(account, &load(account)?,true)
+    from_credentials(account, &load(account)?, true)
 }
 
-fn from_credentials(account: &Account, credentials: &Credentials, store_rotated:bool) -> Result<Provider> {
+fn from_credentials(
+    account: &Account,
+    credentials: &Credentials,
+    store_rotated: bool,
+) -> Result<Provider> {
     let client = client()?;
     let (root, auth) = match credentials {
         Credentials::Apple { user, password } => {
@@ -389,7 +443,9 @@ fn from_credentials(account: &Account, credentials: &Credentials, store_rotated:
             }
             let value = send(client.post(s.token).form(&fields))?.json()?;
             let token = crate::http::field(&value, "access_token")?.to_owned();
-            if store_rotated && let Some(rotated) = value["refresh_token"].as_str().filter(|v| *v != refresh) {
+            if store_rotated
+                && let Some(rotated) = value["refresh_token"].as_str().filter(|v| *v != refresh)
+            {
                 save(
                     account,
                     &Credentials::OAuth {
@@ -552,21 +608,32 @@ mod tests {
 
     #[test]
     fn directory_consent_requires_all_delegated_scopes_and_the_same_account() {
-        let work=work_directory();
+        let work = work_directory();
         assert!(work.authorize.contains("/organizations/"));
-        let default=service(ProviderKind::Outlook).unwrap();
-        assert!(default.authorize.contains("/common/") && !default.scope.contains("User.ReadBasic.All"));
-        let scopes="https://graph.microsoft.com/Calendars.ReadWrite.Shared Calendars.ReadWrite User.ReadBasic.All User.Read";
-        assert!(scopes_granted(&json!({"scope":scopes}),work.scope));
-        for missing in ["User.ReadBasic.All","Calendars.ReadWrite.Shared","User.Read"] {
-            let reduced=scopes.split_ascii_whitespace().filter(|s|!s.ends_with(missing)).collect::<Vec<_>>().join(" ");
-            assert!(!scopes_granted(&json!({"scope":reduced}),work.scope));
+        let default = service(ProviderKind::Outlook).unwrap();
+        assert!(
+            default.authorize.contains("/common/") && !default.scope.contains("User.ReadBasic.All")
+        );
+        let scopes = "https://graph.microsoft.com/Calendars.ReadWrite.Shared Calendars.ReadWrite User.ReadBasic.All User.Read";
+        assert!(scopes_granted(&json!({"scope":scopes}), work.scope));
+        for missing in [
+            "User.ReadBasic.All",
+            "Calendars.ReadWrite.Shared",
+            "User.Read",
+        ] {
+            let reduced = scopes
+                .split_ascii_whitespace()
+                .filter(|s| !s.ends_with(missing))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(!scopes_granted(&json!({"scope":reduced}), work.scope));
         }
-        assert!(!scopes_granted(&json!({}),work.scope));
-        for (id, expected) in [("same",true),("different",false)] {
-            let s=Mock::new(ProviderKind::Outlook,vec![json(json!({"id":"same"}))]);
-            assert_eq!(verify_identity(&s.provider.api,id).is_ok(),expected);
-            let req=s.done(); assert!(req[0].path.starts_with("/me?"));
+        assert!(!scopes_granted(&json!({}), work.scope));
+        for (id, expected) in [("same", true), ("different", false)] {
+            let s = Mock::new(ProviderKind::Outlook, vec![json(json!({"id":"same"}))]);
+            assert_eq!(verify_identity(&s.provider.api, id).is_ok(), expected);
+            let req = s.done();
+            assert!(req[0].path.starts_with("/me?"));
         }
     }
 }
