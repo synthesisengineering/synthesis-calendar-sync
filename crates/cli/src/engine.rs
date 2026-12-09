@@ -11,6 +11,7 @@ use calendar_sync_providers::{Audience, Event, Mirror, Provider, Receipt, Window
 use chrono::{Days, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 fn window() -> Window {
     let today = Utc::now().date_naive();
@@ -35,8 +36,31 @@ fn destination(store: &Store, route: &Route) -> Result<(Provider, Audience)> {
     ensure!(cal.writable, "Destination calendar is read-only");
     Ok((api, cal.audience))
 }
-fn read_source(store: &Store, route: &Route, w: &Window) -> Result<Vec<Event>> {
-    Provider::open(&store.provider_account(&route.from.account)?)?.events(&route.from.calendar, w)
+struct SourceSnapshots {
+    window: Window,
+    read: BTreeMap<String, Rc<Vec<Event>>>,
+}
+impl SourceSnapshots {
+    fn new() -> Self {
+        Self {
+            window: window(),
+            read: BTreeMap::new(),
+        }
+    }
+    fn source(&mut self, store: &Store, route: &Route) -> Result<Rc<Vec<Event>>> {
+        let endpoint = route.from.label();
+        if let Some(existing) = self.read.get(&endpoint) {
+            return Ok(Rc::clone(existing));
+        }
+        // Every destination of a source sees the same completed snapshot during this pass.
+        // A failed page never becomes a cached empty calendar.
+        let events = Rc::new(
+            Provider::open(&store.provider_account(&route.from.account)?)?
+                .events(&route.from.calendar, &self.window)?,
+        );
+        self.read.insert(endpoint, Rc::clone(&events));
+        Ok(events)
+    }
 }
 fn projection(
     store: &Store,
@@ -86,10 +110,11 @@ fn read_preview(
     route: &Route,
     model: &mut Model,
     viewer: Option<Viewer>,
+    sources: &mut SourceSnapshots,
 ) -> Result<Value> {
-    let w = window();
+    let w = sources.window.clone();
     let (api, audience) = destination(store, route)?;
-    let source = read_source(store, route, &w)?;
+    let source = sources.source(store, route)?;
     let dest = api.events(&route.to.calendar, &w)?;
     let changes = projection(store, route, &audience, &source, &dest, &w, model)?;
     if let Some(viewer) = viewer {
@@ -156,12 +181,19 @@ fn viewer_projection(changes: &[Change], viewer: Viewer) -> Value {
 }
 pub fn preview(store: &Store, id: Option<&str>, viewer: Option<Viewer>) -> Result<Value> {
     let mut model = Model::discover()?;
+    let mut sources = SourceSnapshots::new();
     if let Some(id) = id {
-        return read_preview(store, &store.route(id)?, &mut model, viewer);
+        return read_preview(store, &store.route(id)?, &mut model, viewer, &mut sources);
     }
     let mut reports = Vec::new();
     for route in store.routes()? {
-        reports.push(read_preview(store, &route, &mut model, viewer)?);
+        reports.push(read_preview(
+            store,
+            &route,
+            &mut model,
+            viewer,
+            &mut sources,
+        )?);
     }
     Ok(json!({"routes":reports}))
 }
@@ -270,21 +302,34 @@ fn redact(store: &Store, route: &Route, api: &Provider, dest: &mut Vec<Event>) -
     }
     Ok(())
 }
-fn sync_one(store: &Store, route: &Route, model: &mut Model) -> Result<Value> {
+fn suspend_rich_titles(store: &Store, route: &mut Route) -> Result<()> {
+    if route.approved.take().is_some() {
+        store.save_route(route)?;
+    }
+    // This only narrows this pass. The owner’s configured policy still appears in the next preview.
+    route.policy = Policy::default();
+    Ok(())
+}
+fn sync_one(
+    store: &Store,
+    route: &Route,
+    model: &mut Model,
+    sources: &mut SourceSnapshots,
+) -> Result<Value> {
     ensure!(
         route.enabled,
         "This route is paused. Preview and enable it before syncing."
     );
-    let w = window();
+    let w = sources.window.clone();
     let (dest_api, audience) = destination(store, route)?;
     let mut dest = dest_api.events(&route.to.calendar, &w)?;
     let mut effective = route.clone();
     let mut approval_changed = route.approved.as_deref() != Some(&route.approval(&audience)?);
     if approval_changed {
+        suspend_rich_titles(store, &mut effective)?;
         redact(store, route, &dest_api, &mut dest)?;
-        effective.policy = Policy::default();
     }
-    let source = read_source(store, route, &w)?;
+    let source = sources.source(store, route)?;
     let mut changes = projection(store, &effective, &audience, &source, &dest, &w, model)?;
     // Inference can take minutes on a laptop. Re-read the title audience
     // after that work, before publishing a descriptive label.
@@ -296,8 +341,8 @@ fn sync_one(store: &Store, route: &Route, model: &mut Model) -> Result<Value> {
         let (_, current) = destination(store, route)?;
         if route.approved.as_deref() != Some(&route.approval(&current)?) {
             approval_changed = true;
+            suspend_rich_titles(store, &mut effective)?;
             redact(store, route, &dest_api, &mut dest)?;
-            effective.policy = Policy::default();
             changes = projection(store, &effective, &current, &source, &dest, &w, model)?;
         }
     }
@@ -340,9 +385,10 @@ pub fn sync(store: &Store, id: Option<&str>) -> Result<Value> {
     };
     let mut model = Model::discover()?;
     let mut complete = Vec::new();
+    let mut sources = SourceSnapshots::new();
     let mut errors = Vec::new();
     for route in routes {
-        match sync_one(store, &route, &mut model) {
+        match sync_one(store, &route, &mut model, &mut sources) {
             Ok(v) => complete.push(v),
             Err(e) => {
                 let last = e.to_string();

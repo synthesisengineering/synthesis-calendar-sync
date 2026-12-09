@@ -1,4 +1,22 @@
 use super::*;
+#[test]
+fn wider_readers_require_review_even_if_sharing_later_returns_to_the_old_list() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(temp.path())?;
+    let mut original = route()?;
+    original.policy.guidance = true;
+    original.enabled = true;
+    original.approved =
+        Some(original.approval(&Audience::Readers(vec!["desk@example.test".into()]))?);
+    store.save_route(&original)?;
+    let mut effective = original.clone();
+    suspend_rich_titles(&store, &mut effective)?;
+    let next = store.route(&original.id)?;
+    assert!(next.enabled && next.policy.guidance);
+    assert!(next.approved.is_none());
+    assert!(!effective.policy.guidance);
+    Ok(())
+}
 use calendar_sync_core::{Category, Endpoint};
 use calendar_sync_providers::ProviderKind;
 use std::cell::Cell;

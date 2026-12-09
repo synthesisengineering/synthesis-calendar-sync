@@ -550,6 +550,38 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     }
 }
 fn print_human(value: &Value) {
+    if let Some(items) = value["items"].as_array() {
+        for event in items {
+            println!(
+                "{} – {}   {}  [{}]",
+                event["start"].as_str().unwrap_or(""),
+                event["end"].as_str().unwrap_or(""),
+                event["title"].as_str().unwrap_or("Busy"),
+                event["calendar"].as_str().unwrap_or("")
+            );
+            if let Some(copies) = event["copies"].as_array() {
+                for copy in copies {
+                    println!(
+                        "    {}  ·  {}",
+                        copy["calendar"].as_str().unwrap_or(""),
+                        copy["title"].as_str().unwrap_or("Busy")
+                    );
+                }
+            }
+        }
+        if let Some(errors) = value["errors"].as_array() {
+            for error in errors {
+                eprintln!(
+                    "Calendar unavailable: {}",
+                    error["error"].as_str().unwrap_or("Read failed")
+                );
+            }
+        }
+        if items.is_empty() {
+            println!("No events visible in this interval.");
+        }
+        return;
+    }
     if let Some(rows) = value["rows"].as_array() {
         if value["invented"] == true {
             println!(

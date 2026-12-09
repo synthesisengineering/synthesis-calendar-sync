@@ -1,0 +1,159 @@
+name: Sign iOS build or deliver to TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing product version tag selected for this run
+        type: string
+        required: true
+      build:
+        description: New Apple bundle build number
+        type: string
+        required: true
+      upload_to_testflight:
+        description: Upload this signed build to the organization's TestFlight app
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-release-${{ inputs.tag }}-${{ inputs.build }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify the exact tag and requested build
+        env:
+          TAG: ${{ inputs.tag }}
+          BUILD: ${{ inputs.build }}
+        run: python packaging/ios_release.py tag
+
+  simulator:
+    needs: version
+    uses: ./.github/workflows/ios.yml
+
+  ipa:
+    needs: simulator
+    environment: ios-signing
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      TAG: ${{ inputs.tag }}
+      BUILD: ${{ inputs.build }}
+      IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Import and check the distribution profile and signing identity
+        id: signer
+        env:
+          CERTIFICATE: ${{ secrets.IOS_DISTRIBUTION_P12 }}
+          PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_APPSTORE_PROFILE }}
+        run: |
+          set -euo pipefail
+          : "${IOS_TEAM_ID:?}" "${IOS_BUNDLE_ID:?}" "${CERTIFICATE:?}" "${PASSWORD:?}" "${PROFILE:?}"
+          umask 077
+          keychain="$RUNNER_TEMP/calendar-ios.keychain-db"
+          key_pass="$(openssl rand -hex 24)"
+          security create-keychain -p "$key_pass" "$keychain"
+          security unlock-keychain -p "$key_pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          printf '%s' "$CERTIFICATE" | base64 -D > "$RUNNER_TEMP/distribution.p12"
+          printf '%s' "$PROFILE" | base64 -D > "$RUNNER_TEMP/distribution.mobileprovision"
+          security import "$RUNNER_TEMP/distribution.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$key_pass" "$keychain" >/dev/null
+          security cms -D -i "$RUNNER_TEMP/distribution.mobileprovision" > "$RUNNER_TEMP/distribution.plist"
+          python packaging/ios_release.py profile "$RUNNER_TEMP/distribution.plist" "$keychain" "$RUNNER_TEMP/ExportOptions.plist"
+      - name: Archive, export and verify the device application
+        env:
+          PROFILE_ID: ${{ steps.signer.outputs.profile }}
+          CERT_ID: ${{ steps.signer.outputs.certificate }}
+        run: |
+          set -euo pipefail
+          for base in "$HOME/Library/Developer/Xcode/UserData" "$HOME/Library/MobileDevice"; do
+            dest="$base/Provisioning Profiles"
+            mkdir -p "$dest"
+            cp "$RUNNER_TEMP/distribution.mobileprovision" "$dest/$PROFILE_ID.mobileprovision"
+          done
+          xcodebuild -version
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          test "${sdk%%.*}" -ge 26
+          archive="$RUNNER_TEMP/CalendarSync.xcarchive"
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -configuration Release \
+            -destination generic/platform=iOS -archivePath "$archive" \
+            CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$IOS_TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER="$IOS_BUNDLE_ID" \
+            CODE_SIGN_IDENTITY="$CERT_ID" PROVISIONING_PROFILE_SPECIFIER="$PROFILE_ID" \
+            CURRENT_PROJECT_VERSION="$BUILD" MARKETING_VERSION="${TAG#v}" archive
+          xcodebuild -exportArchive -archivePath "$archive" -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+          mkdir outputs
+          ipa="CalendarSync-iOS-${TAG#v}-${BUILD}.ipa"
+          cp "$RUNNER_TEMP/export/CalendarSync.ipa" "outputs/$ipa"
+          python packaging/ios_release.py ipa "outputs/$ipa"
+          ditto -x -k "outputs/$ipa" "$RUNNER_TEMP/verified-ipa"
+          app="$RUNNER_TEMP/verified-ipa/Payload/CalendarSync.app"
+          codesign --verify --deep --strict "$app"
+          codesign -dvv "$app" 2>&1 | grep -Fx "TeamIdentifier=$IOS_TEAM_ID"
+          (cd outputs && shasum -a 256 "$ipa" > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iOS-signed-${{ inputs.tag }}-${{ inputs.build }}
+          path: outputs/
+          if-no-files-found: error
+
+  testflight:
+    if: inputs.upload_to_testflight
+    needs: ipa
+    environment: ios-testflight
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag }}
+      BUILD: ${{ inputs.build }}
+      IOS_APP_STORE_ID: ${{ vars.IOS_APP_STORE_ID }}
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+      ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
+      ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: iOS-signed-${{ inputs.tag }}-${{ inputs.build }}
+          path: outputs
+      - name: Verify the signed artifact and deliver it to the selected app record
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          : "${IOS_APP_STORE_ID:?}" "${IOS_BUNDLE_ID:?}" "${ASC_ISSUER_ID:?}" "${ASC_KEY_ID:?}" "${ASC_PRIVATE_KEY:?}"
+          [[ "$ASC_KEY_ID" =~ ^[A-Z0-9]+$ ]]
+          ipa="outputs/CalendarSync-iOS-${TAG#v}-${BUILD}.ipa"
+          (cd outputs && shasum -a 256 -c SHA256SUMS)
+          python packaging/ios_release.py ipa "$ipa"
+          umask 077
+          keys="$HOME/.appstoreconnect/private_keys"
+          mkdir -p "$keys"
+          key="$keys/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_PRIVATE_KEY" | base64 -D > "$key"
+          ruby packaging/ios_app_record.rb "$key"
+          xcrun altool --validate-app -f "$ipa" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          xcrun altool --upload-app -f "$ipa" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"

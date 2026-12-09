@@ -24,6 +24,8 @@ targets:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: Calendar Sync
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSCalendarsFullAccessUsageDescription: Show your calendars together, identify availability copies and allow edits you choose in the original calendar.
         UILaunchScreen: {}
         UIApplicationSceneManifest:

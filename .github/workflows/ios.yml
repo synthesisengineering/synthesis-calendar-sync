@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ios-checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   calendar:
     runs-on: macos-15
@@ -35,6 +39,21 @@ jobs:
           xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/calendar-build" -resultBundlePath iPhone.xcresult -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
           xcrun simctl launch "$DEVICE" org.synthesiswork.calendar-sync.mobile -use-device-calendars NO
           xcrun simctl io "$DEVICE" screenshot iPhone.png
+      - name: Package the tested simulator application
+        run: |
+          app="$RUNNER_TEMP/calendar-build/Build/Products/Debug-iphonesimulator/CalendarSync.app"
+          test -x "$app/CalendarSync"
+          ditto -c -k --sequesterRsrc --keepParent "$app" CalendarSync-iOS-Simulator.zip
+          test -s iPhone.png
+          shasum -a 256 CalendarSync-iOS-Simulator.zip iPhone.png > Simulator-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CalendarSync-iOS-Simulator
+          if-no-files-found: error
+          path: |
+            CalendarSync-iOS-Simulator.zip
+            iPhone.png
+            Simulator-SHA256SUMS
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -15,3 +15,29 @@ The mobile app refreshes from EventKit when you open it or iOS reports a change.
 Open [CalendarSync.xcodeproj](CalendarSync.xcodeproj) in Xcode. Choose the CalendarSync scheme and an iOS 17 or newer iPhone or iPad simulator. The project includes the calendar-index and UI tests. The UI test opens a synthetic family appointment and checks the differently labeled copies without requesting a real calendar.
 
 For device or App Store builds, use your organization's Apple Developer team. App Store and TestFlight distribution require a signed distribution build and the publisher's Apple agreements. No Apple credentials are needed for simulator tests. The generated project is committed. If the target configuration changes, regenerate it from [project.yml](project.yml) with XcodeGen.
+
+The **iPhone calendar** workflow attaches **CalendarSync-iOS-Simulator** to a successful run. It contains the tested app as a ZIP, a screenshot of the invented calendar and SHA-256 checksums. Extract the ZIP and drag **CalendarSync.app** into an open iOS Simulator to install it.
+
+## Signing an IPA
+
+**Sign iOS build or deliver to TestFlight** is a separate manual GitHub Actions workflow. Select the existing product tag and enter the same tag in the form, together with a new Apple build number. The checked-out commit, workspace version, simulator tests, signing identity and exported app must all match. The workflow builds an iOS device archive with the App Store distribution method and attaches the signed IPA and its checksum to the run. Apple’s supported upload tools and minimum SDK requirements are published in its upload guide. [Apple build uploads](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds)
+
+Prepare the organization’s Apple Developer Program membership, accepted agreements, explicit App ID and matching iOS app record in App Store Connect. The project’s default bundle ID is `org.synthesiswork.calendar-sync.mobile`. Register the intended identifier under the organization’s team. Create an **Apple Distribution** certificate with its private key and an unexpired **App Store Connect** iOS provisioning profile containing that certificate for the exact bundle ID. [Apple provisioning profiles](https://developer.apple.com/help/account/provisioning-profiles/create-an-app-store-provisioning-profile)
+
+Create two GitHub environments, **ios-signing** and **ios-testflight**, with required reviewers and deployment rules admitting only protected release tags. Give each environment only its listed credentials. The numeric app ID identifies the App Store Connect app record. The team ID identifies the Apple Developer organization.
+
+| Environment | Type | Name | Value |
+| --- | --- | --- | --- |
+| ios-signing | Variable | `IOS_TEAM_ID` | Organization’s ten-character Apple Developer team ID |
+| ios-signing | Variable | `IOS_BUNDLE_ID` | Explicit registered iOS bundle ID |
+| ios-signing | Secret | `IOS_DISTRIBUTION_P12` | Base64 PKCS#12 export of the Apple Distribution certificate and private key |
+| ios-signing | Secret | `IOS_P12_PASSWORD` | Password for that PKCS#12 export |
+| ios-signing | Secret | `IOS_APPSTORE_PROFILE` | Base64 contents of the matching App Store distribution mobileprovision file |
+| ios-testflight | Variable | `IOS_BUNDLE_ID` | Same bundle ID as the signed application |
+| ios-testflight | Variable | `IOS_APP_STORE_ID` | Numeric Apple ID from the app’s App Information page |
+| ios-testflight | Variables | `ASC_ISSUER_ID`, `ASC_KEY_ID` | Organization’s App Store Connect team-key issuer UUID and key ID |
+| ios-testflight | Secret | `ASC_PRIVATE_KEY_P8` | Base64 contents of the matching App Store Connect API private key |
+
+Create a team API key authorized to read the intended app record and upload builds, with the organization’s least-privileged eligible role. Keep the signing key material in **ios-signing** and the upload key in **ios-testflight**. Use a fresh build number for each delivery of a given version. [Apple API key management](https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api), [Apple upload permissions](https://developer.apple.com/help/app-store-connect/manage-builds/upload-builds)
+
+**Upload to TestFlight** defaults to off. When selected and approved in **ios-testflight**, the workflow retrieves the exact signed artifact, verifies its checksum and bundle identity, checks the numeric app record and bundle ID against App Store Connect, and submits the binary. Apple processes an accepted upload before it appears in TestFlight. Manage tester groups and App Store review separately in App Store Connect.
