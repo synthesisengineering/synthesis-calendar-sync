@@ -6,7 +6,7 @@ use crate::store::Store;
 use anyhow::{Result, ensure};
 use calendar_sync_core::{Endpoint, Policy, Route, bounds, fingerprint, sample};
 use calendar_sync_providers::{Event, Span, Window};
-use chrono::{DateTime, Duration, Local, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,7 +131,14 @@ pub(super) fn analyze(
     decisions: &[Relation],
     sample: bool,
 ) -> Result<Analysis> {
-    analyze_in(route, source, destination, decisions, sample, &Local)
+    analyze_in(
+        route,
+        source,
+        destination,
+        decisions,
+        sample,
+        &super::calendar_zone(sample)?,
+    )
 }
 
 pub(super) fn analyze_in(

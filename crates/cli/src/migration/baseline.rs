@@ -76,22 +76,8 @@ struct SavedWindow {
 
 impl SavedWindow {
     fn new(direction: &Direction, days: u32) -> Result<Self> {
-        let zone = if direction.sample {
-            chrono_tz::UTC
-        } else {
-            std::env::var("TZ").ok().and_then(|name| name.trim_start_matches(':').parse::<Tz>().ok())
-                .or_else(|| iana_time_zone::get_timezone().ok()?.parse().ok())
-                .context("Could not identify the system time zone for the baseline. Check the date and time settings.")?
-        };
-        let range = if direction.sample {
-            direction.window(days)?
-        } else {
-            crate::agenda::date_window_in(
-                Utc::now().with_timezone(&zone).date_naive(),
-                u64::from(days),
-                &zone,
-            )?
-        };
+        let zone = super::calendar_zone(direction.sample)?;
+        let range = direction.window(days, &zone)?;
         Ok(Self {
             range,
             timezone: zone.name().into(),

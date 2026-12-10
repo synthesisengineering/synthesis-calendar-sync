@@ -8,10 +8,11 @@ mod suggestions;
 mod tests;
 
 use crate::store::Store;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use calendar_sync_core::{Endpoint, Route, agenda, fingerprint};
 use calendar_sync_providers::{Event, Provider, Window};
-use chrono::{Days, Local, NaiveDate};
+use chrono::{NaiveDate, Utc};
+use chrono_tz::Tz;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,6 +141,17 @@ pub struct Direction {
     sample: bool,
 }
 
+fn calendar_zone(sample: bool) -> Result<Tz> {
+    if sample {
+        return Ok(chrono_tz::UTC);
+    }
+    std::env::var("TZ")
+        .ok()
+        .and_then(|name| name.trim_start_matches(':').parse().ok())
+        .or_else(|| iana_time_zone::get_timezone().ok()?.parse().ok())
+        .context("Could not identify the time zone. Check this computer’s date and time settings.")
+}
+
 impl Direction {
     fn route(&self, store: &Store) -> Result<Route> {
         if self.sample {
@@ -153,19 +165,13 @@ impl Direction {
         }
     }
 
-    fn window(&self, days: u32) -> Result<Window> {
-        if self.sample {
-            let start = NaiveDate::from_ymd_opt(2027, 3, 16)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc();
-            return Ok(Window {
-                start,
-                end: start + Days::new(u64::from(days)),
-            });
-        }
-        crate::agenda::date_window(Local::now().date_naive(), u64::from(days))
+    fn window(&self, days: u32, zone: &Tz) -> Result<Window> {
+        let date = if self.sample {
+            NaiveDate::from_ymd_opt(2027, 3, 16).unwrap()
+        } else {
+            Utc::now().with_timezone(zone).date_naive()
+        };
+        crate::agenda::date_window_in(date, u64::from(days), zone)
     }
 
     fn events(
@@ -294,7 +300,8 @@ pub fn run(store: &Store, cmd: Command) -> Result<Value> {
             suggest,
         } => {
             let route = direction.route(store)?;
-            let window = direction.window(days)?;
+            let zone = calendar_zone(direction.sample)?;
+            let window = direction.window(days, &zone)?;
             let (source, destination) = direction.events(store, &route, &window, false)?;
             let mut report = review::report(
                 store,
@@ -304,11 +311,7 @@ pub fn run(store: &Store, cmd: Command) -> Result<Value> {
                 direction.sample,
                 Some(&window),
             )?;
-            report["through_exclusive"] = if direction.sample {
-                json!(window.end.date_naive())
-            } else {
-                json!(window.end.with_timezone(&Local).date_naive())
-            };
+            report["through_exclusive"] = json!(window.end.with_timezone(&zone).date_naive());
             report["baseline"] = baseline::metadata(store, &route.id, direction.sample)?;
             Ok(suggestions::apply(report, suggest))
         }
