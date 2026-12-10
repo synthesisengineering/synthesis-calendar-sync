@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 from collections import Counter
+from contextlib import closing
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -201,12 +202,13 @@ class LocalCLI:
             and status["routes"] == [],
             "This rehearsal requires a fresh profile and the fully disposable build.",
         )
-        with sqlite3.connect(profile / "state.sqlite") as db:
+        with closing(sqlite3.connect(profile / "state.sqlite")) as db:
             for kind in ("google", "outlook"):
                 db.execute(
                     "INSERT INTO accounts(id,value) VALUES(?,?)",
                     (kind, json.dumps({"id": kind, "provider": kind})),
                 )
+            db.commit()
         self.route = self.run(
             "route",
             "add",
