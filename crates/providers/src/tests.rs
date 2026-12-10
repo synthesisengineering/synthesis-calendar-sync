@@ -4,8 +4,9 @@ use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use url::Url;
 
 const KEY: &str = "scs1-0123456789abcdef01234567-0123456789abcdef0123456789abcdef";
@@ -76,6 +77,8 @@ fn read_request(stream: &TcpStream) -> Request {
 pub(super) struct Mock {
     pub provider: Provider,
     pub root: String,
+    lifetime: Sender<()>,
+    expected: usize,
     worker: JoinHandle<Vec<Request>>,
 }
 
@@ -85,18 +88,23 @@ impl Mock {
         listener.set_nonblocking(true).unwrap();
         let root = format!("http://{}/", listener.local_addr().unwrap());
         let address = root.trim_end_matches('/').to_owned();
+        let expected = responses.len();
+        let (lifetime, finished) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut seen = Vec::new();
             for Response(status, body, headers) in responses {
-                let until = Instant::now() + Duration::from_secs(4);
                 let mut client = loop {
-                    if let Ok((stream, _)) = listener.accept() {
-                        break stream;
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => panic!("Fixture could not accept a request: {e}"),
                     }
-                    if Instant::now() > until {
-                        panic!("Expected another HTTP request, observed {seen:?}");
+                    // A browser sign-in may take time before its first token request.
+                    if finished.recv_timeout(Duration::from_millis(5))
+                        != Err(RecvTimeoutError::Timeout)
+                    {
+                        return seen;
                     }
-                    thread::sleep(Duration::from_millis(5));
                 };
                 client.set_nonblocking(false).unwrap();
                 seen.push(read_request(&client));
@@ -135,11 +143,20 @@ impl Mock {
         Self {
             provider: Provider { api, kind },
             root,
+            lifetime,
+            expected,
             worker,
         }
     }
     pub fn done(self) -> Vec<Request> {
-        self.worker.join().unwrap()
+        drop(self.lifetime);
+        let seen = self.worker.join().unwrap();
+        assert_eq!(
+            seen.len(),
+            self.expected,
+            "Missing HTTP request, observed {seen:?}"
+        );
+        seen
     }
 }
 
