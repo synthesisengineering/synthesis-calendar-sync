@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
@@ -46,12 +47,13 @@ class Device:
         )
         # Provision three fictional credentials in a fresh store. This binary's adapter opens
         # only the fixture service; no vault entries or provider sign-in flows are involved.
-        with sqlite3.connect(self.profile / "state.sqlite") as db:
+        with closing(sqlite3.connect(self.profile / "state.sqlite")) as db:
             for provider in ("google", "icloud", "outlook"):
                 db.execute(
                     "INSERT INTO accounts(id,value) VALUES(?,?)",
                     (provider, json.dumps({"id": provider, "provider": provider})),
                 )
+            db.commit()
 
     def run(self, *command, ok=True, stdin=None):
         p = subprocess.run(
