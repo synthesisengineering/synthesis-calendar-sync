@@ -32,6 +32,22 @@ impl Client {
         args: Vec<String>,
         secret: Option<Zeroizing<String>>,
     ) -> Result<Value, String> {
+        // Never echo external diagnostics from a request that could contain a pairing key.
+        let private_failure = match args.as_slice() {
+            [group, action, ..] if group == "coordination" => match action.as_str() {
+                "google-join" => Some(
+                    "Pairing failed. Check the code and the signed-in Google account, then try again.",
+                ),
+                "google-pair-code" => Some(
+                    "The pairing code could not be read. Check the Google connection and try again.",
+                ),
+                "google-sign-in" if secret.is_some() => {
+                    Some("Google sign-in failed. Check the application registration and try again.")
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let mut command = Command::new(&self.binary);
         command.arg("--json");
         if let Some(dir) = &self.data_dir {
@@ -68,18 +84,27 @@ impl Client {
         let output = child
             .wait_with_output()
             .map_err(|error| error.to_string())?;
-        let json = serde_json::from_slice::<Value>(&output.stdout);
+        let stdout = Zeroizing::new(output.stdout);
+        let stderr = Zeroizing::new(output.stderr);
+        if !output.status.success()
+            && let Some(message) = private_failure
+        {
+            return Err(message.into());
+        }
+        let json = serde_json::from_slice::<Value>(&stdout);
         if !output.status.success() {
+            let diagnostic = serde_json::from_slice::<Value>(&stderr).ok();
             let message = json
                 .as_ref()
                 .ok()
+                .or(diagnostic.as_ref())
                 .and_then(|v| v.get("error"))
                 .and_then(|v| {
                     v.as_str()
                         .or_else(|| v.get("message").and_then(Value::as_str))
                 })
                 .unwrap_or_default();
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&stderr);
             let message = if message.is_empty() {
                 stderr.trim()
             } else {
@@ -123,7 +148,10 @@ pub enum Job {
     MigrationChange,
     MigrationMode,
     DeviceStatus,
+    DeviceProfile,
     DeviceChange,
+    DeviceGoogleSignIn,
+    DevicePairCode,
 }
 
 pub struct Reply {

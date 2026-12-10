@@ -9,6 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.sax.saxutils import escape
 
+from google_documents import GoogleDocuments
+
 DAY = (datetime.now(UTC).date() + timedelta(days=4)).isoformat()
 OWNER = "desk@example.invalid"
 PROP = "String {968abf35-1da6-47b7-b85a-d1d680e78564} Name SynthesisCalendarSyncKey"
@@ -70,6 +72,7 @@ class Calendars(ThreadingHTTPServer):
         self.lock = threading.RLock()
         self.records = {"google": {}, "icloud": {}, "outlook": {}}
         self.history = []
+        self.mutation_requests = []
         self.sequence = 0
         self.capture = None
         self.committed = threading.Event()
@@ -79,6 +82,7 @@ class Calendars(ThreadingHTTPServer):
         self.deliver = threading.Event()
         self.invisible = set()
         self.unavailable = set()
+        self.documents = GoogleDocuments()
         self.cloud_original(
             "google",
             "focus",
@@ -113,9 +117,9 @@ class Calendars(ThreadingHTTPServer):
         with self.lock:
             self.records[provider][key] = cloud_event(provider, key, title, start, end)
             if key == "focus":
-                self.records[provider][key]["description"] = (
-                    "Reserved individual focus time for uninterrupted writing. May book over."
-                )
+                self.records[provider][key][
+                    "description"
+                ] = "Reserved individual focus time for uninterrupted writing. May book over."
 
     def dav_original(self, key, title, start, end):
         with self.lock:
@@ -145,6 +149,7 @@ class Calendars(ThreadingHTTPServer):
                     for kind, records in self.records.items()
                 },
                 "writes": list(self.history),
+                "mutation_requests": list(self.mutation_requests),
             }
 
 
@@ -181,11 +186,26 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if method == "GET" and parts == ["audit"]:
             return self.reply(200, self.server.audit())
+        if method == "GET" and parts == ["audit", "coordination"]:
+            return self.reply(200, self.server.documents.audit())
+        if parts[:2] in (["drive", "v3"], ["v1", "documents"]):
+            return self.server.documents.serve(
+                self, parts, parse_qs(address.query), body
+            )
         if provider not in self.server.records:
             return self.reply(404)
+        write = method in {"POST", "PATCH", "PUT", "DELETE"}
+        if write:
+            with self.server.lock:
+                self.server.mutation_requests.append(
+                    {
+                        "provider": provider,
+                        "device": self.headers.get("X-Fixture-Device"),
+                        "method": method,
+                    }
+                )
         if provider in self.server.unavailable:
             return self.reply(503)
-        write = method in {"POST", "PATCH", "PUT", "DELETE"}
         if write and self.server.delay_key:
             with self.server.lock:
                 record = self.server.records[provider].get(path[-1])
@@ -237,9 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                 "action": (
                     "remove"
                     if self.command == "DELETE"
-                    else "update"
-                    if before
-                    else "create"
+                    else "update" if before else "create"
                 ),
             }
         )
@@ -261,18 +279,24 @@ class Handler(BaseHTTPRequestHandler):
             if path == listing:
                 return reply(
                     {
-                        items: [
-                            {"id": "studio", "summary": "Studio", "accessRole": "owner"}
-                        ]
-                        if google
-                        else [
-                            {
-                                "id": "office",
-                                "name": "Scheduling desk",
-                                "canEdit": True,
-                                "owner": {"address": OWNER},
-                            }
-                        ]
+                        items: (
+                            [
+                                {
+                                    "id": "studio",
+                                    "summary": "Studio",
+                                    "accessRole": "owner",
+                                }
+                            ]
+                            if google
+                            else [
+                                {
+                                    "id": "office",
+                                    "name": "Scheduling desk",
+                                    "canEdit": True,
+                                    "owner": {"address": OWNER},
+                                }
+                            ]
+                        )
                     }
                 )
             if google and path == listing + ["primary"]:

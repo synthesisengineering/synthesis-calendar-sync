@@ -12,7 +12,11 @@ use url::Url;
 const KEY: &str = "scs1-0123456789abcdef01234567-0123456789abcdef0123456789abcdef";
 const PROP: &str = "String {968abf35-1da6-47b7-b85a-d1d680e78564} Name SynthesisCalendarSyncKey";
 
-pub(super) struct Response(u16, String, Vec<(String, String)>);
+pub(super) struct Response(
+    pub(super) u16,
+    pub(super) String,
+    pub(super) Vec<(String, String)>,
+);
 fn raw(status: u16, body: &str) -> Response {
     Response(status, body.to_owned(), vec![])
 }
@@ -31,13 +35,13 @@ pub(super) struct Request {
     pub body: String,
 }
 impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         serde_json::from_str(&self.body).unwrap()
     }
 }
@@ -108,19 +112,25 @@ impl Mock {
                 };
                 client.set_nonblocking(false).unwrap();
                 seen.push(read_request(&client));
+                if status == 0 {
+                    // Simulate an accepted request whose reply never reaches the client.
+                    continue;
+                }
                 let body = body.replace("$ORIGIN", &address);
+                let mut response = Vec::new();
                 write!(
-                    client,
+                    response,
                     "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n",
                     body.len()
                 )
                 .unwrap();
                 for (name, value) in headers {
-                    write!(client, "{name}: {value}\r\n").unwrap();
+                    write!(response, "{name}: {value}\r\n").unwrap();
                 }
-                write!(client, "\r\n{body}").unwrap();
-                client.shutdown(std::net::Shutdown::Write).unwrap();
-                let _ = std::io::copy(&mut client, &mut std::io::sink());
+                write!(response, "\r\n{body}").unwrap();
+                client.write_all(&response).unwrap();
+                // Dropping this connection completes the response. A caller that
+                // already consumed it may have closed the socket on its side.
             }
             seen
         });

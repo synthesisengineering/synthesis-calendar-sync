@@ -1,6 +1,34 @@
 # Use a second computer for automatic takeover
 
-A new installation is a viewer. To let a second computer take over, both computers must reach the same independent authority. Choose an always-on machine you control that can stay online when either computer sleeps. Install the Calendar Sync CLI there and configure an OpenSSH host alias on both computers. Verify the server’s host key through a trusted channel. Test that the same remote user can run `synthesis-calendar-sync --version` without an interactive password prompt.
+A new installation opens in observation. To use one computer, choose **Single computer** when you are ready to enable sync. For automatic takeover, select **Google account** or **SSH host** in **Sync devices**. Both computers must reach the same authority. You can create original events in any calendar app while the sync computer is running.
+
+## Pair through an existing Google account
+
+1. On the home computer, open **Sync devices**, select **Google account**, and sign in. Select the Google account you want to hold the private coordination document. This asks for access to the app’s own files. Calendar access is a separate sign-in.
+2. Choose the option to create a group, give the computer a name, and create the group once. The home computer is enrolled. Observation stays on.
+3. Reveal the private pairing code on Home. On the traveling computer, sign in to the same Google account, choose the option to join a group, enter a distinct device name, and paste the code into the password field. Transfer the code privately. It contains the document decryption key.
+4. On Home, enroll the traveling computer as a standby. Install background sync on both computers when you want them to check automatically. Continue observing until you have reviewed each calendar direction.
+
+For a source build, enable the Google Drive and Google Docs APIs in the same desktop OAuth registration and supply its client ID on both devices. If the Google registration supplies a desktop client secret, enter the matching parameter in the native setup. An installed build can include these registration parameters. Both computers must use the same app registration for the app-file permission to recognize the same document. [Google app-file permissions](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+
+The CLI provides the same setup. Run the first three commands on Home, the next two on Travel, and the last on Home. Join reads the code privately from the terminal or standard input. The reveal command prints the code, so use a private terminal.
+
+```sh
+synthesis-calendar-sync coordination google-sign-in
+synthesis-calendar-sync coordination google-create --device home
+synthesis-calendar-sync coordination google-pair-code
+
+synthesis-calendar-sync coordination google-sign-in
+synthesis-calendar-sync coordination google-join --device travel
+
+synthesis-calendar-sync coordination enroll travel
+```
+
+Google stores one encrypted document with the lease, approved settings and pending and confirmed operations. The devices share a key which stays outside that document. Google can see the document and its update times. Editing, copying, deleting or restoring the document can interrupt sync. The app checks its file identity, the authenticated contents, Google's response time and the required document revision. A concurrent edit forces a fresh read. An unavailable account or an uncertain outcome pauses affected writes and preserves existing calendar blocks. A device can resume after it reaches the original document. If consent has expired, use **Reconnect Google** with the same account. This reuses the saved desktop registration and pairing. The app checks document capacity before reserving new operations and stops on Google API quota errors. [Google Docs revision checks](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/batchUpdate) · [Google Docs usage limits](https://developers.google.com/workspace/docs/api/limits)
+
+## Pair through an SSH host
+
+Choose an always-on machine you control that can stay online when either computer sleeps. Install the Calendar Sync CLI there and configure an OpenSSH host alias on both computers. Verify the server’s host key through a trusted channel. Test that the same remote user can run `synthesis-calendar-sync --version` without an interactive password prompt.
 
 On the first computer, run the following commands. Change the device name and SSH host alias to yours.
 
@@ -23,7 +51,7 @@ From the enrolled first computer, run `synthesis-calendar-sync coordination enro
 
 When the previous computer returns, the current one keeps syncing. To keep the traveling computer and dismiss the choice, run `synthesis-calendar-sync coordination handback travel`. To return responsibility to the home computer, run `synthesis-calendar-sync coordination handback home`. A change of holder increments the generation and fences earlier workers. The service also records an outstanding choice when contenders race for ownership.
 
-If a provider accepted a write but lost its reply, the next worker checks the owned resource. It can resume once the resource proves the intended result. An uncertain operation remains pending across restarts and handbacks. Other keys can proceed. An authenticated refusal, such as a provider rejecting an expired credential, allows the operation to be attempted again after the underlying problem is resolved. The last full coverage check remains stale while a write is unsettled. Entering observation stops new sends. The authority shows already-issued requests under `in_flight` and reports `settling` while their outcome remains unknown. An enrolled device can run `synthesis-calendar-sync coordination settle` to verify those requests with read-only provider lookups. An ordinary sync in shared observation can perform the same check. The observation switch stays on.
+If a provider accepted a write but lost its reply, the next worker checks the owned resource. It can resume once the resource proves the intended result. An uncertain operation remains pending across restarts and handbacks. Other keys can proceed. An authenticated refusal, such as a provider rejecting an expired credential, allows the operation to be attempted again after the underlying problem is resolved. The last full coverage check remains stale while a write is unsettled. Before it lets a Google-coordinated calendar request leave the computer, the app reads back the current holder, policy and exact send permission. If a handoff or observation switch occurred while the Google reply was on its way, the old worker withdraws its unsent request. Entering observation stops new sends. The authority shows already-issued requests under `in_flight` and reports `settling` while their outcome remains unknown. An enrolled device can run `synthesis-calendar-sync coordination settle` to verify those requests with read-only provider lookups. An ordinary sync in shared observation can perform the same check. The observation switch stays on.
 
 ## What each machine stores
 
@@ -33,7 +61,7 @@ The SSH connection uses the owner’s configured credentials, strict host-key ve
 
 Back up the authority directory securely, including `authority.sqlite` and `authority-journal.key`, while the authority is stopped or using a consistent filesystem snapshot. A backup of the database alone cannot decrypt its journal. Protect the local device's data directory, which holds its independent token. Reusing the same directory on two computers would copy their identity. Each computer needs its own profile.
 
-For a single computer or a disposable test, `coordination attach --device home --local /absolute/authority-directory` starts the installed CLI as a separate process for each request. A directory on either laptop shares that laptop’s availability. For independent failover, use the SSH authority. Give each authority one live database on local storage and restore a backup only after all earlier authority instances are stopped.
+For a single computer or a disposable test, `coordination attach --device home --local /absolute/authority-directory` starts the installed CLI as a separate process for each request. A directory on either laptop shares that laptop’s availability. For independent failover, use Google account coordination or the SSH authority. Give each authority one live database on local storage and restore a backup only after all earlier authority instances are stopped.
 
 ## Verify the SSH transport with invented calendars
 

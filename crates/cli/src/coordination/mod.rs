@@ -1,5 +1,7 @@
 mod authority;
 mod client;
+mod google;
+mod snapshot;
 
 use crate::store::Store;
 use anyhow::{Context, Result, ensure};
@@ -28,6 +30,27 @@ pub enum Command {
         #[arg(long, default_value_t=900, value_parser=clap::value_parser!(u32).range(2..=86400))]
         lease_seconds: u32,
     },
+    /// Sign in to the separate Google app-file connection for device coordination.
+    GoogleSignIn {
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        secret_stdin: bool,
+    },
+    /// Create the private coordination group on the first computer.
+    GoogleCreate {
+        #[arg(long)]
+        device: String,
+        #[arg(long, default_value_t=900, value_parser=clap::value_parser!(u32).range(2..=86400))]
+        lease_seconds: u32,
+    },
+    /// Join the existing Google group using a private pairing code on standard input.
+    GoogleJoin {
+        #[arg(long)]
+        device: String,
+    },
+    /// Explicitly reveal the private pairing code for another computer.
+    GooglePairCode,
     /// Make a registered viewer eligible for automatic takeover.
     Enroll {
         device: String,
@@ -43,6 +66,8 @@ pub enum Command {
     /// Verify outstanding provider results without leaving shared read-only observation.
     Settle,
     Status,
+    /// Show the saved device and transport even when the authority is offline.
+    Profile,
     /// Serve one authenticated coordination request on standard input.
     #[command(hide = true)]
     Serve,
@@ -81,13 +106,13 @@ pub(super) struct Journal {
     pub pending: Vec<Pending>,
     pub removed: Vec<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Envelope {
     device: String,
     secret: String,
     request: Request,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     Register {
@@ -180,9 +205,9 @@ pub fn attached(store: &Store) -> Result<bool> {
 }
 pub fn status(store: &Store) -> Result<Value> {
     match Client::load(store)? {
-        Some(c) => c.call(Request::Status),
+        Some(c) => c.status(),
         None => Ok(
-            json!({"attached":false,"device":null,"role":"viewer","holder":null,"generation":0,
+            json!({"attached":false,"transport":null,"can_pair":false,"google_signed_in":google::signed_in(store)?,"device":null,"role":"viewer","holder":null,"generation":0,
             "expires":null,"last_progress":null,"gap_since":null,"conflict":null,"pending":0,"observing":true}),
         ),
     }
@@ -242,6 +267,16 @@ pub fn set_observing(store: &Store, observing: bool) -> Result<()> {
 }
 pub fn run(store: &Store, command: Command) -> Result<Value> {
     match command {
+        Command::GoogleSignIn {
+            client_id,
+            secret_stdin,
+        } => google::sign_in(store, client_id, secret_stdin),
+        Command::GoogleCreate {
+            device,
+            lease_seconds,
+        } => google::create(store, &device, lease_seconds),
+        Command::GoogleJoin { device } => google::join(store, &device),
+        Command::GooglePairCode => google::pair(store),
         Command::Serve => {
             let mut bytes = Vec::new();
             io::stdin().lock().take(8_388_609).read_to_end(&mut bytes)?;
@@ -262,6 +297,13 @@ pub fn run(store: &Store, command: Command) -> Result<Value> {
             ssh,
             lease_seconds,
         } => Client::attach(store, device, local, ssh, lease_seconds),
+        Command::Profile => {
+            let client = Client::load(store)?;
+            Ok(
+                json!({"attached":client.is_some(),"device":client.as_ref().map(|c|&c.device),
+                "transport":client.as_ref().map(Client::transport),"google_signed_in":google::signed_in(store)?}),
+            )
+        }
         Command::Status => status(store),
         Command::Settle => crate::engine::settle_observation(store),
         Command::Pull => {

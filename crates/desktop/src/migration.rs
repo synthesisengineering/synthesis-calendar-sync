@@ -1,4 +1,5 @@
 use crate::client::{Job, Worker, words};
+use crate::device_setup::DeviceSetup;
 use crate::view::{Slot, card, dated_interval, field, human, list, muted, primary, title};
 use eframe::egui::{self, Context, Ui};
 use serde_json::Value;
@@ -383,16 +384,35 @@ fn profile_unattached(status: &Value) -> bool {
 #[derive(Default)]
 pub struct Devices {
     status: Option<Value>,
+    local_profile: Option<Result<Value, String>>,
     requested: Option<Instant>,
     error: Option<String>,
-    name: String,
-    address: String,
-    local: bool,
+    setup: DeviceSetup,
+    awaiting_updated_status: bool,
     target: String,
     confirm: Option<Vec<String>>,
 }
 impl Devices {
+    pub fn accept_profile(&mut self, result: Result<Value, String>) {
+        self.local_profile = Some(result);
+    }
+
+    pub fn clear_private_fields(&mut self) {
+        self.setup.clear_private_fields();
+    }
+
+    pub fn accept_pair_code(&mut self, result: Result<Value, String>) {
+        self.setup.accept_pair_code(result);
+    }
+
+    pub fn refresh_after_change(&mut self) {
+        self.clear_private_fields();
+        self.awaiting_updated_status = true;
+        self.requested = Some(Instant::now());
+    }
+
     pub fn accept(&mut self, result: Result<Value, String>) {
+        self.awaiting_updated_status = false;
         match result {
             Ok(v) => {
                 self.status = Some(v);
@@ -403,6 +423,15 @@ impl Devices {
     }
     pub fn checked(&self) -> Result<bool, String> {
         if let Some(e) = &self.error {
+            let Some(local) = &self.local_profile else {
+                return Ok(false);
+            };
+            if local
+                .as_ref()
+                .is_ok_and(|p| p["attached"] == true && p["transport"] == "google")
+            {
+                return Ok(true);
+            }
             return Err(e.clone());
         }
         Ok(self.status.as_ref().is_some_and(Value::is_object))
@@ -413,13 +442,25 @@ impl Devices {
             "Sync devices",
             "Choose which computer maintains your approved calendar directions.",
         );
-        let refresh = ui.button("Refresh device status").clicked();
-        if refresh
-            || self
-                .requested
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
+        let changing = worker.pending.contains_key(&Job::DeviceChange)
+            || worker.pending.contains_key(&Job::DeviceGoogleSignIn);
+        let refresh = ui
+            .add_enabled(!changing, egui::Button::new("Refresh device status"))
+            .clicked();
+        if !changing
+            && (refresh
+                || self
+                    .requested
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(15)))
         {
             self.requested = Some(Instant::now());
+            worker.start(
+                ui.ctx(),
+                Job::DeviceProfile,
+                "Reading the saved device connection",
+                words(&["coordination", "profile"]),
+                None,
+            );
             worker.start(
                 ui.ctx(),
                 Job::DeviceStatus,
@@ -430,20 +471,33 @@ impl Devices {
         }
         ui.ctx().request_repaint_after(Duration::from_secs(15));
         let state = self.status.as_ref().unwrap_or(&profile["coordination"]);
-        if let Some(e) = self.error.as_deref().or_else(|| state["error"].as_str()) {
-            ui.strong("Authority unreachable · last confirmed status");
+        let saved = self.local_profile.as_ref().and_then(|p| p.as_ref().ok());
+        let network_error = self.error.as_deref().or_else(|| state["error"].as_str());
+        if let Some(e) = network_error {
+            ui.strong("Device coordination needs attention");
             ui.label(e);
         }
         card().show(ui, |ui| {
             let role = field(state, "role");
-            ui.strong(if role.is_empty() {
+            let name = state["device"].as_str().or_else(|| saved.and_then(|p| p["device"].as_str())).unwrap_or("This computer");
+            ui.strong(if network_error.is_some() {
+                format!("{name} · Sync role unverified")
+            } else if role.is_empty() {
                 "Checking this device".into()
             } else {
-                format!("{} · {}", state["device"].as_str().unwrap_or("This computer"), human(role))
+                format!("{} · {}", name, human(role))
             });
+            match state["transport"].as_str() {
+                Some("google") => { ui.label("Connected through Google · encrypted private document"); }
+                Some("ssh") => { ui.label("Connected through SSH"); }
+                Some("local") => { ui.label("Connected through a local authority folder"); }
+                _ => {}
+            }
             let expired = matches!((state["expires"].as_i64(),state["authority_time"].as_i64()),(Some(e),Some(t)) if e<=t);
             let holder = state["holder"].as_str();
-            if expired && holder.is_some() {
+            if network_error.is_some() {
+                if let Some(last) = holder { ui.label(format!("Last reported writer: {last}")); }
+            } else if expired && holder.is_some() {
                 ui.label(format!("Previous writer: {} · lease expired", holder.unwrap_or_default()));
             } else {
                 ui.label(format!("Current writer: {}", holder.unwrap_or("No confirmed writer")));
@@ -464,43 +518,42 @@ impl Devices {
                 muted(ui, "Observation is active. Sync devices can monitor coverage.");
             }
         });
-        ui.collapsing("Connect this computer to a shared authority", |ui| {
-            muted(ui, "For automatic takeover, use a trusted SSH host or shared authority that remains reachable when either computer sleeps or disconnects.");
-            label_input(ui, "This computer’s name", &mut self.name, "Travel laptop");
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.local, false, "SSH host");
-                ui.radio_value(&mut self.local, true, "Authority folder");
-            });
-            label_input(
-                ui,
-                if self.local {
-                    "Authority folder path"
-                } else {
-                    "SSH host configured on this computer"
-                },
-                &mut self.address,
-                if self.local {
-                    "/path/to/authority"
-                } else {
-                    "calendar-authority"
-                },
-            );
-            if primary(ui, "Attach as viewer", !self.name.trim().is_empty() && !self.address.trim().is_empty()) {
-                self.confirm = Some(words(&[
-                    "coordination",
-                    "attach",
-                    "--device",
-                    self.name.trim(),
-                    if self.local {
-                        "--local"
-                    } else {
-                        "--ssh"
-                    },
-                    self.address.trim(),
-                ]));
-            }
+        let waiting = worker.pending.contains_key(&Job::DeviceStatus);
+        let inconsistent = saved.is_some_and(|p| {
+            p["attached"] == true
+                && (state["attached"] != true || p["transport"] != state["transport"])
         });
-        ui.collapsing("Enrollment and writer handoff", |ui| {
+        let verified = self.error.is_none()
+            && state["error"].is_null()
+            && state["attached"].is_boolean()
+            && !inconsistent;
+        let request = if self.awaiting_updated_status {
+            muted(ui, "Checking the updated connection…");
+            None
+        } else if verified {
+            self.setup.ui(
+                ui,
+                state,
+                changing || waiting,
+                worker.pending.contains_key(&Job::DevicePairCode),
+            )
+        } else {
+            self.setup.reconnect(ui, saved, changing)
+        };
+        if let Some(request) = request {
+            if request.args.get(1).is_some_and(|action| action == "attach") {
+                self.confirm = Some(request.args);
+            } else {
+                self.confirm = None;
+                request.start(ui.ctx(), worker);
+            }
+        }
+        if !verified || self.awaiting_updated_status {
+            self.confirm = None;
+            return;
+        }
+        if state["attached"] == true {
+            ui.collapsing("Enrollment and writer handoff", |ui| {
             muted(ui, "Enrollment permits automatic standby takeover. A handoff explicitly chooses the next writer.");
             if !list(state, "devices").is_empty() {
                 egui::ComboBox::from_label("Registered computers")
@@ -538,6 +591,7 @@ impl Devices {
                 });
             }
         });
+        }
         if let Some(args) = self.confirm.clone() {
             card().show(ui, |ui| {
                 let name = args
