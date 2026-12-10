@@ -28,6 +28,10 @@ jobs:
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    # Finish the current installer check on each platform before testing its newest revision.
+    concurrency:
+      group: calendar-package-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ matrix.target }}
+      cancel-in-progress: false
     timeout-minutes: 55
     env:
       CARGO_TERM_COLOR: always
