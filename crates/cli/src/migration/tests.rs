@@ -1,0 +1,195 @@
+use super::*;
+use calendar_sync_core::agenda::{Located, calendar};
+use tempfile::tempdir;
+
+#[test]
+fn observation_defaults_reopens_and_fails_closed() -> Result<()> {
+    let directory = tempdir()?;
+    let store = Store::open(directory.path())?;
+    assert!(observing(&store)?);
+    set_observing(&store, false)?;
+    drop(store);
+    let store = Store::open(directory.path())?;
+    assert!(!observing(&store)?);
+    store.db().execute(
+        "UPDATE settings SET value='unknown' WHERE key='migration_mode'",
+        [],
+    )?;
+    assert!(observing(&store)?);
+    Ok(())
+}
+
+#[test]
+fn rehearsal_has_no_authority_and_missing_identity_or_timing_never_auto_links() -> Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(dir.path())?;
+    let before = export_confirmations(&store)?;
+    let (route, source, dest) = review::example()?;
+    let sample = review::report(&store, &route, &source, &dest, true, None)?;
+    let row = sample["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["title"] == "School band instrument fitting")
+        .unwrap();
+    assert_eq!(row["state"], "possible_duplicate");
+    let candidate = row["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "source_link")
+        .unwrap();
+    assert_eq!(candidate["confirmed"], false);
+    let token = candidate["id"].as_str().unwrap();
+    assert!(storage::decide(&store, token, false, "linked").is_err());
+    let res = storage::decide(&store, token, true, "linked")?;
+    assert_eq!(res["provider_writes"], 0);
+    assert_eq!(export_confirmations(&store)?, before);
+    assert_eq!(status(&store)?["confirmed_count"], 0);
+    assert!(store.tracked(&route.id)?.is_empty());
+    storage::undo(&store, res["relation"].as_str().unwrap(), true)?;
+    Ok(())
+}
+
+#[test]
+fn foreign_relationship_controls_display_and_coverage_without_ownership() -> Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(dir.path())?;
+    let (route, all, copies) = review::example()?;
+    let source = &all[..1];
+    let dest = &copies[..1];
+    let before = export_confirmations(&store)?;
+    let report = review::report(&store, &route, source, dest, false, None)?;
+    let token = report["rows"][0]["candidates"][0]["id"].as_str().unwrap();
+    assert!(
+        coverage(&store, &route, source, dest)?
+            .hold
+            .contains(&source[0].id)
+    );
+    let relation = storage::decide(&store, token, false, "linked")?;
+    assert_ne!(export_confirmations(&store)?, before);
+    assert!(is_linked_destination(
+        &store,
+        &route.to,
+        &dest[0].remote_id
+    )?);
+    let located = vec![
+        Located {
+            endpoint: route.from.clone(),
+            name: "Home".into(),
+            writable: true,
+            event: source[0].clone(),
+        },
+        Located {
+            endpoint: route.to.clone(),
+            name: "Work".into(),
+            writable: true,
+            event: dest[0].clone(),
+        },
+    ];
+    let shown = group(&store, calendar(&located, &[]))?;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].copies[0].title, "Busy");
+    assert_eq!(shown[0].remote_id, source[0].remote_id);
+    let only_copy = group(&store, calendar(&located[1..], &[]))?;
+    assert!(
+        only_copy[0].standalone_copy && !only_copy[0].editable && only_copy[0].open_url.is_none()
+    );
+    let mut moved = dest.to_vec();
+    moved[0].span = all[1].span.clone();
+    assert_eq!(
+        review::report(&store, &route, source, &moved, false, None)?["rows"][0]["state"],
+        "stale"
+    );
+    assert_eq!(
+        review::report(&store, &route, source, &[], false, None)?["rows"][0]["state"],
+        "uncovered"
+    );
+    assert!(coverage(&store, &route, source, &[])?.hold.is_empty());
+    assert!(store.tracked(&route.id)?.is_empty());
+    assert!(
+        storage::decide(&store, token, false, "linked").is_err(),
+        "last review invalidates stale candidate"
+    );
+    storage::undo(&store, relation["relation"].as_str().unwrap(), false)?;
+    assert_eq!(export_confirmations(&store)?, before);
+    let now = review::report(&store, &route, source, dest, false, None)?;
+    storage::decide(
+        &store,
+        now["rows"][0]["candidates"][0]["id"].as_str().unwrap(),
+        false,
+        "independent",
+    )?;
+    assert!(coverage(&store, &route, source, dest)?.hold.is_empty());
+    assert_eq!(group(&store, calendar(&located, &[]))?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn only_explicit_live_review_transfers_between_profiles() -> Result<()> {
+    let dir = tempdir()?;
+    let first = Store::open(&dir.path().join("first"))?;
+    let second = Store::open(&dir.path().join("second"))?;
+    let (route, s, d) = review::example()?;
+    let live = review::report(&first, &route, &s, &d, false, None)?;
+    let token = live["rows"][0]["candidates"][0]["id"].as_str().unwrap();
+    storage::decide(&first, token, false, "linked")?;
+    let sample = review::report(&first, &route, &s, &d, true, None)?;
+    storage::decide(
+        &first,
+        sample["rows"][0]["candidates"][0]["id"].as_str().unwrap(),
+        true,
+        "independent",
+    )?;
+    let exported = export_confirmations(&first)?;
+    assert_eq!(exported.as_array().unwrap().len(), 1);
+    assert!(!exported.to_string().contains("Busy") && !exported.to_string().contains("google"));
+    let tx = second.db().unchecked_transaction()?;
+    replace_confirmations(&tx, &exported)?;
+    tx.commit()?;
+    assert_eq!(
+        export_confirmations(&first)?,
+        export_confirmations(&second)?
+    );
+    assert!(observing(&second)? && second.tracked(&route.id)?.is_empty());
+    let mut tampered = exported;
+    tampered[0]["destination"] = json!("invalid id");
+    let tx = second.db().unchecked_transaction()?;
+    assert!(replace_confirmations(&tx, &tampered).is_err());
+    tx.rollback()?;
+    assert_eq!(
+        export_confirmations(&first)?,
+        export_confirmations(&second)?
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_uid_times_and_links_never_guess_between_occurrences() -> Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(dir.path())?;
+    let (route, original, mut dest) = review::example()?;
+    let mut other = original[0].clone();
+    other.id = "separate-invitation".into();
+    other.remote_id = other.id.clone();
+    let source = [original[0].clone(), other];
+    dest.truncate(1);
+    let review = review::report(&store, &route, &source, &dest, false, None)?;
+    let rows = review["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["state"], "needs_review");
+        assert_eq!(row["candidates"][0]["confirmed"], false);
+    }
+    let first = rows[0]["candidates"][0]["id"].as_str().unwrap();
+    let second = rows[1]["candidates"][0]["id"].as_str().unwrap();
+    storage::decide(&store, first, false, "linked")?;
+    assert!(storage::decide(&store, second, false, "linked").is_err());
+    let reverse = Route::new(route.to.clone(), route.from.clone(), Default::default())?;
+    assert!(
+        coverage(&store, &reverse, &dest, &[])?
+            .hold
+            .contains(&dest[0].id)
+    );
+    Ok(())
+}

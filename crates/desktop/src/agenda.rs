@@ -124,6 +124,11 @@ impl Default for Agenda {
 }
 
 impl Agenda {
+    pub fn refresh(&mut self) {
+        self.requested.clear();
+        self.selection = None;
+        self.new_title = None;
+    }
     pub fn switch(&mut self, sample: bool) {
         self.sample = sample;
         self.anchor = if sample {

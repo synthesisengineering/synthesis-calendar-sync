@@ -29,12 +29,23 @@ fn route() -> Result<Route> {
 }
 struct Interrupted {
     calls: Cell<usize>,
+    guard: Option<Rc<dyn Fn() -> Result<()>>>,
 }
 impl Writer for Interrupted {
+    fn guard(&mut self, g: Rc<dyn Fn() -> Result<()>>) {
+        self.guard = Some(g);
+    }
+    fn lookup(&self, _: &str, _: &str, _: Option<&Receipt>) -> Result<Option<Event>> {
+        Ok(None)
+    }
+    fn redact(&self, _: &str, _: &str, _: &Receipt) -> Result<Option<Receipt>> {
+        unreachable!()
+    }
     fn write(&self, _: &str, m: &Mirror, _: Option<&Receipt>) -> Result<Receipt> {
         let n = self.calls.get();
         self.calls.set(n + 1);
-        ensure!(n != 1, "Simulated network interruption");
+        ensure!(n != 1, "Simulated failure before the provider send");
+        self.guard.as_ref().unwrap()()?;
         Ok(Receipt {
             id: m.key.clone(),
             etag: format!("revision-{n}"),
@@ -69,10 +80,13 @@ fn retry_after_partial_writes_keeps_saved_identity() -> Result<()> {
         &w,
         classify,
     )?;
-    let writer = Interrupted {
+    let authority = tempfile::tempdir()?;
+    let lease = coordination::testing_lease(authority.path())?;
+    let mut writer = Interrupted {
         calls: Cell::new(0),
+        guard: None,
     };
-    assert!(apply(&store, &route, &writer, &work).is_err());
+    assert!(apply(&store, &route, &mut writer, &work, &lease).is_err());
     let mut tracked = store.tracked(&route.id)?;
     assert_eq!(tracked.len(), 1);
     let saved = tracked.remove(&work[0].mirror.key).unwrap();
@@ -96,7 +110,8 @@ fn retry_after_partial_writes_keeps_saved_identity() -> Result<()> {
     )?;
     assert_eq!(next[0].action, Action::Keep);
     assert_eq!(next[1].action, Action::Create);
-    apply(&reopened, &route, &writer, &next)?;
+    assert!(recover(&reopened, &route, &writer, &lease)?.is_empty());
+    apply(&reopened, &route, &mut writer, &next, &lease)?;
     assert_eq!(reopened.tracked(&route.id)?.len(), 2);
     Ok(())
 }

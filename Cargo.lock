@@ -3801,6 +3801,7 @@ dependencies = [
  "clap",
  "directories",
  "fs2",
+ "ring",
  "rpassword",
  "rusqlite",
  "serde",

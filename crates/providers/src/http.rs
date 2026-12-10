@@ -17,11 +17,26 @@ pub(super) struct Api {
     pub root: Url,
     pub auth: Auth,
     pub kind: ProviderKind,
+    pub write_guard: Option<std::rc::Rc<dyn Fn() -> Result<()>>>,
 }
+
+#[derive(Debug)]
+pub(super) struct RejectedWrite(StatusCode);
+impl std::fmt::Display for RejectedWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Calendar service rejected the change (HTTP {}). Check permission or refresh the event before retrying.",
+            self.0.as_u16()
+        )
+    }
+}
+impl std::error::Error for RejectedWrite {}
 
 pub(super) fn client() -> Result<Client> {
     Ok(Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(55))
         .user_agent(concat!("SynthesisCalendarSync/", env!("CARGO_PKG_VERSION")))
@@ -29,6 +44,22 @@ pub(super) fn client() -> Result<Client> {
 }
 
 impl Api {
+    pub fn send_mutation(&self, request: RequestBuilder) -> Result<Reply> {
+        if let Some(guard) = &self.write_guard {
+            guard()?;
+        }
+        let reply = send(request)?;
+        if self.write_guard.is_some()
+            && matches!(
+                reply.status.as_u16(),
+                400 | 401 | 403 | 405 | 412 | 415 | 422 | 429
+            )
+        {
+            return Err(RejectedWrite(reply.status).into());
+        }
+        Ok(reply)
+    }
+
     pub fn trusted(&self, url: &Url) -> Result<()> {
         ensure!(
             url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
@@ -37,6 +68,10 @@ impl Api {
         if url.origin() == self.root.origin() {
             return Ok(());
         }
+        ensure!(
+            self.root.scheme() == "https",
+            "Local test transport requires the same origin"
+        );
         let apple = url
             .host_str()
             .unwrap_or("")

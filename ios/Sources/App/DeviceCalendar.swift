@@ -11,11 +11,13 @@ import SwiftUI
   @Published var available: [String: String] = [:]
   @Published var message: String?
   @Published var links: [String: String]
+  @Published private(set) var observing: Bool
   let store = EKEventStore()
   private var originals: [String: EKEvent] = [:]
   private let defaults: UserDefaults
   init(defaults: UserDefaults = .standard) {
     self.defaults = defaults
+    observing = !defaults.bool(forKey: "allow-original-edits")
     links = defaults.dictionary(forKey: "manual-event-links") as? [String: String] ?? [:]
     if defaults.bool(forKey: "use-device-calendars"),
       EKEventStore.authorizationStatus(for: .event) == .fullAccess
@@ -24,6 +26,10 @@ import SwiftUI
       date = Date()
     }
     refresh()
+  }
+  func setObservation(_ enabled: Bool) {
+    observing = enabled
+    defaults.set(!enabled, forKey: "allow-original-edits")
   }
   var clock: Calendar { mode == .sample ? InventedCalendar.clock : Calendar.autoupdatingCurrent }
   var groups: [CalendarGroup] {
@@ -123,7 +129,7 @@ import SwiftUI
     defaults.set(links, forKey: "manual-event-links")
   }
   func edit(_ row: CalendarEntry) -> EKEvent? {
-    guard mode == .device, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
+    guard !observing, mode == .device, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
       row.editable, !row.isMirror, links[row.id] == nil,
       let event = originals[row.id], event.calendar.allowsContentModifications
     else { return nil }

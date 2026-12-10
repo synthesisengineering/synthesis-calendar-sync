@@ -5,6 +5,9 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Google Calendar, Microsoft Graph and iCloud CalDAV adapters for Synthesis Calendar Sync"
 
+[features]
+disposable-providers = []
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

@@ -106,6 +106,7 @@ pub enum Job {
     Service,
     Connect,
     AuthorizeReaders(String),
+    AuthorizeWrites(String),
     Calendars(String),
     AddRoute,
     Mesh,
@@ -118,6 +119,11 @@ pub enum Job {
     Remove(String),
     Disconnect(String),
     SetService(bool),
+    MigrationReview(String),
+    MigrationChange,
+    MigrationMode,
+    DeviceStatus,
+    DeviceChange,
 }
 
 pub struct Reply {
@@ -179,11 +185,20 @@ pub fn words(args: &[&str]) -> Vec<String> {
 }
 
 #[derive(Default)]
+pub enum StartView {
+    #[default]
+    Calendar,
+    Assistant,
+    Migration,
+    Devices,
+}
+
+#[derive(Default)]
 pub struct Options {
     pub data_dir: Option<PathBuf>,
     pub screenshot: Option<PathBuf>,
     pub smoke_test: bool,
-    pub assistant: bool,
+    pub view: StartView,
 }
 
 impl Options {
@@ -196,11 +211,13 @@ impl Options {
                 Some("--screenshot") => options.screenshot = Some(args.next().ok_or("--screenshot needs a PNG path")?.into()),
                 Some("--smoke-test") => options.smoke_test = true,
                 Some("--view") => match args.next().and_then(|arg| arg.into_string().ok()).as_deref() {
-                    Some("assistant") => options.assistant = true,
-                    Some("calendar") => options.assistant = false,
-                    _ => return Err("--view accepts calendar or assistant".into()),
+                    Some("calendar") => options.view = StartView::Calendar,
+                    Some("assistant") => options.view = StartView::Assistant,
+                    Some("migration") => options.view = StartView::Migration,
+                    Some("devices") => options.view = StartView::Devices,
+                    _ => return Err("--view accepts calendar, assistant, migration or devices".into()),
                 },
-                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant] [--smoke-test] [--screenshot PNG]".into()),
+                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant|migration|devices] [--smoke-test] [--screenshot PNG]".into()),
             }
         }
         Ok(options)

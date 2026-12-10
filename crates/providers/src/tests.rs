@@ -122,6 +122,7 @@ impl Mock {
             Auth::Bearer("test-token".into())
         };
         let api = Api {
+            write_guard: None,
             root: Url::parse(&root).unwrap(),
             client: Client::builder()
                 .no_proxy()
@@ -169,6 +170,43 @@ fn gevent() -> Value {
     json!({"id":"target-id","etag":"\"a\"","summary":"Focus time — may book over",
     "start":{"dateTime":"2027-03-16T13:00:00Z"},"end":{"dateTime":"2027-03-16T14:00:00Z"},
     "extendedProperties":{"private":{"scsMirrorKey":KEY}}})
+}
+
+#[test]
+fn guarded_transport_distinguishes_provider_rejection_from_unknown_outcome() {
+    for (code, definite) in [
+        (403, true),
+        (412, true),
+        (429, true),
+        (408, false),
+        (500, false),
+    ] {
+        let mut mock = Mock::new(
+            ProviderKind::Outlook,
+            vec![json(json!({"value":[]})), raw(code, "{}")],
+        );
+        mock.provider.set_write_guard(std::rc::Rc::new(|| Ok(())));
+        let error = mock.provider.put("office", &mirror(), None).unwrap_err();
+        assert_eq!(definite_write_rejection(&error), definite);
+        assert_eq!(
+            mock.done()
+                .iter()
+                .map(|r| r.method.as_str())
+                .collect::<Vec<_>>(),
+            ["GET", "POST"]
+        );
+    }
+    let mut mock = Mock::new(ProviderKind::Google, vec![json(json!({"items":[]}))]);
+    mock.provider
+        .set_write_guard(std::rc::Rc::new(|| anyhow::bail!("Lease expired")));
+    assert!(
+        mock.provider
+            .put("studio", &mirror(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("Lease expired")
+    );
+    assert_eq!(mock.done().len(), 1);
 }
 fn mevent() -> Value {
     json!({"id":"target-id","@odata.etag":"\"a\"","subject":"Focus time — may book over",

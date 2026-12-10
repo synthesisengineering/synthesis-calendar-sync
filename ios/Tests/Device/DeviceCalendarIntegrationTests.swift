@@ -84,6 +84,10 @@
       model.refresh()
       let source = try XCTUnwrap(model.entries.first { $0.calendarID == home.calendarIdentifier })
       let copy = try XCTUnwrap(model.entries.first { $0.calendarID == desk.calendarIdentifier })
+      XCTAssertTrue(model.observing)
+      XCTAssertNil(model.edit(source))
+      XCTAssertNil(model.edit(copy))
+      model.setObservation(false)
       XCTAssertEqual(model.edit(copy)?.eventIdentifier, copyID)
       model.link(copy, to: source)
 
@@ -111,6 +115,9 @@
       let destinationDetail = try XCTUnwrap(model.groups.first { $0.id == copy.id })
       XCTAssertEqual(destinationDetail.original.title, "Busy")
       XCTAssertNil(model.edit(destinationDetail.original))
+      model.setObservation(true)
+      XCTAssertNil(model.edit(source))
+      XCTAssertTrue(DeviceCalendar(defaults: defaults).observing)
     }
   }
 #endif

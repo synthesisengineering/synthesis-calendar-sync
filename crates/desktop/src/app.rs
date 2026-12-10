@@ -1,5 +1,6 @@
 use crate::agenda::Agenda;
-use crate::client::{Job, Options, Reply, Worker, words};
+use crate::client::{Job, Options, Reply, StartView, Worker, words};
+use crate::migration::{Devices, Migration};
 use crate::view::{self, Slot, card, field, list, muted, primary, title};
 use eframe::egui::{self, Color32, Context, Frame, Margin, RichText, Ui};
 use serde_json::Value;
@@ -15,6 +16,8 @@ enum Tab {
     Schedule,
     Accounts,
     Routes,
+    Migration,
+    Devices,
     Health,
 }
 
@@ -138,6 +141,8 @@ pub struct Desktop {
     worker: Worker,
     selected: Tab,
     agenda: Agenda,
+    migration: Migration,
+    devices: Devices,
     initial_status: bool,
     demo: Vec<Slot>,
     demo_finished: bool,
@@ -188,12 +193,15 @@ impl Desktop {
         );
         Self {
             worker,
-            selected: if options.assistant {
-                Tab::Schedule
-            } else {
-                Tab::Calendar
+            selected: match options.view {
+                StartView::Calendar => Tab::Calendar,
+                StartView::Assistant => Tab::Schedule,
+                StartView::Migration => Tab::Migration,
+                StartView::Devices => Tab::Devices,
             },
             agenda: Agenda::default(),
+            migration: Migration::default(),
+            devices: Devices::default(),
             initial_status: true,
             demo: Vec::new(),
             demo_finished: false,
@@ -234,6 +242,14 @@ impl Desktop {
     }
 
     fn apply_reply(&mut self, ctx: &Context, reply: Reply) {
+        if matches!(reply.job, Job::DeviceStatus) {
+            self.devices.accept(reply.value);
+            return;
+        }
+        if let Job::MigrationReview(key) = &reply.job {
+            self.migration.accept(key, reply.value);
+            return;
+        }
         if let Job::Agenda(request) = &reply.job {
             self.agenda.accept(request, reply.value);
             return;
@@ -269,7 +285,29 @@ impl Desktop {
                 self.initial_status = false;
                 self.status = value;
             }
-            Job::Agenda(_) | Job::Rename => unreachable!(),
+            Job::Agenda(_) | Job::Rename | Job::MigrationReview(_) => unreachable!(),
+            Job::MigrationChange => {
+                self.migration.load(ctx, &mut self.worker);
+                self.agenda.refresh();
+                self.refresh(ctx);
+                message = Some("Local review updated.".into());
+            }
+            Job::MigrationMode => {
+                self.status["migration"] = value;
+                self.agenda.refresh();
+                self.refresh(ctx);
+            }
+            Job::DeviceStatus => unreachable!(),
+            Job::DeviceChange => {
+                self.start(
+                    ctx,
+                    Job::DeviceStatus,
+                    "Checking sync responsibility",
+                    &["coordination", "status"],
+                );
+                self.refresh(ctx);
+                message = Some("Device choice recorded.".into());
+            }
             Job::Model => self.model = value,
             Job::SetupModel => {
                 self.model = value;
@@ -285,6 +323,10 @@ impl Desktop {
             Job::AuthorizeReaders(_) => {
                 self.reader_consent = None;
                 message = Some("Microsoft account consent updated. Preview the destination again to check its readers.".into());
+                self.refresh(ctx);
+            }
+            Job::AuthorizeWrites(_) => {
+                message=Some("Calendar write access was authorized for this account. Review the intended route before enabling it.".into());
                 self.refresh(ctx);
             }
             Job::Remove(_) | Job::Disconnect(_) => {
@@ -423,6 +465,8 @@ impl Desktop {
                         (Tab::Schedule, "Assistant view"),
                         (Tab::Accounts, "Accounts"),
                         (Tab::Routes, "Routes"),
+                        (Tab::Migration, "Migration"),
+                        (Tab::Devices, "Sync devices"),
                         (Tab::Health, "Sync health"),
                     ] {
                         if ui.selectable_label(self.selected == tab, label).clicked() {
@@ -520,6 +564,12 @@ impl Desktop {
             "Connect the accounts that own the source events and the calendars where busy blocks will appear.",
         );
         let accounts = list(&self.status, "accounts").to_vec();
+        if self.status["migration"]["observation"] == true {
+            muted(
+                ui,
+                "Observation is active. Google and Microsoft sign-in request calendar reading access.",
+            );
+        }
         if !accounts.is_empty() {
             card().show(ui, |ui| {
                 ui.strong("Connected accounts");
@@ -538,6 +588,11 @@ impl Desktop {
                                 "Discovering calendars",
                                 &["calendars", id],
                             );
+                        }
+                        if self.status["migration"]["observation"]==false
+                            && matches!(field(account,"provider"),"google"|"outlook")
+                            && ui.button("Authorize writing…").on_hover_text("Review the event write permission in your provider’s browser consent screen.").clicked() {
+                            self.start(ui.ctx(),Job::AuthorizeWrites(id.into()),"Opening provider consent",&["authorize-writes",id]);
                         }
                         if ui.button("Disconnect").clicked() {
                             self.live_action = Some(Confirmation::Disconnect(id.into()));
@@ -881,6 +936,13 @@ impl Desktop {
             "Calendar routes",
             "Choose which calendar receives a busy block. Preview a route to see the exact destination titles before enabling writes.",
         );
+        let managed = self.status["migration"]["observation"] == false;
+        if !managed {
+            muted(
+                ui,
+                "Observation is read only. Use Migration to compare existing blocks and review the change to managed mode.",
+            );
+        }
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             self.new_route(ui);
@@ -935,7 +997,11 @@ impl Desktop {
                                 &["preview", id],
                             );
                         }
-                        if enabled && ui.button("Sync now").clicked() {
+                        if ui.button("Review existing blocks").clicked() {
+                            self.selected = Tab::Migration;
+                            self.migration.review_route(id, ui.ctx(), &mut self.worker);
+                        }
+                        if enabled && managed && ui.button("Sync now").clicked() {
                             self.start(
                                 ui.ctx(),
                                 Job::Sync(id.into()),
@@ -1128,7 +1194,7 @@ impl Desktop {
                     } else {
                         "Enable these calendar writes"
                     },
-                    true,
+                    managed,
                 )
             {
                 self.live_action = Some(Confirmation::Enable(preview.route.clone()));
@@ -1331,7 +1397,23 @@ impl Desktop {
             );
             return;
         }
-        let ready = if owner_calendar {
+        let ready = if self.selected == Tab::Migration {
+            match self.migration.checked() {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    self.finish(ctx, Err(error));
+                    return;
+                }
+            }
+        } else if self.selected == Tab::Devices {
+            match self.devices.checked() {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    self.finish(ctx, Err(error));
+                    return;
+                }
+            }
+        } else if owner_calendar {
             match self.agenda.checked() {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -1503,6 +1585,8 @@ impl eframe::App for Desktop {
                             Tab::Schedule => self.samples(ui),
                             Tab::Accounts => self.accounts(ui),
                             Tab::Routes => self.routes(ui),
+                            Tab::Migration => self.migration.ui(ui, &self.status, &mut self.worker),
+                            Tab::Devices => self.devices.ui(ui, &self.status, &mut self.worker),
                             Tab::Health => self.health(ui),
                         }
                     });

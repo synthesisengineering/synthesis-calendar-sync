@@ -145,6 +145,14 @@ struct CalendarHome: View {
         NavigationStack {
           List {
             Section("Display") { Toggle("Show availability copies", isOn: $expanded) }
+            if model.mode == .device {
+              Section {
+                Toggle("Read-only on this device", isOn: Binding(
+                  get: { model.observing }, set: { model.setObservation($0) }))
+              } footer: {
+                Text("Keep this on while reviewing Notion blocks. You can inspect and group copies here. Your desktop manages synchronization.")
+              }
+            }
             Section("Calendars") {
               ForEach(model.available.keys.sorted(), id: \.self) { key in
                 Toggle(

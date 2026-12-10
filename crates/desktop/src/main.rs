@@ -3,6 +3,7 @@
 mod agenda;
 mod app;
 mod client;
+mod migration;
 mod view;
 
 use app::{Desktop, Outcome};
