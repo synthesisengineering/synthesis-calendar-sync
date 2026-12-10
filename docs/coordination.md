@@ -9,9 +9,13 @@ A new installation opens in observation. To use one computer, choose **Single co
 3. Reveal the private pairing code on Home. On the traveling computer, sign in to the same Google account, choose the option to join a group, enter a distinct device name, and paste the code into the password field. Transfer the code privately. It contains the document decryption key.
 4. On Home, enroll the traveling computer as a standby. Install background sync on both computers when you want them to check automatically. Continue observing until you have reviewed each calendar direction.
 
+Either computer can create the group. If Travel is available first, create it there, have Home join it, and confirm Home’s enrollment on Travel. Creating the document leaves the group in observation. You can choose Home to handle the first approved direction when both devices are ready.
+
 For a source build, enable the Google Drive and Google Docs APIs in the same desktop OAuth registration and supply its client ID on both devices. If the Google registration supplies a desktop client secret, enter the matching parameter in the native setup. An installed build can include these registration parameters. Both computers must use the same app registration for the app-file permission to recognize the same document. [Google app-file permissions](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
 
 The CLI provides the same setup. Run the first three commands on Home, the next two on Travel, and the last on Home. Join reads the code privately from the terminal or standard input. The reveal command prints the code, so use a private terminal.
+
+If the default browser opens the wrong profile, add `--manual-browser` to the Google sign-in command. Open the resulting short-lived Google URL in the intended browser profile on that same computer. After pairing, both devices can compare the nonsecret `group_fingerprint` from `coordination profile` to confirm membership in the same group.
 
 ```sh
 synthesis-calendar-sync coordination google-sign-in
@@ -23,6 +27,12 @@ synthesis-calendar-sync coordination google-join --device travel
 
 synthesis-calendar-sync coordination enroll travel
 ```
+
+### Test the computers before connecting calendars
+
+The `google-coordination-pilot` build pairs through the real Google account and confines calendar operations to invented calendars on the device’s loopback interface. The [two-computer trial](../tests/disposable/physical_pair.md) exercises automatic takeover and an explicit handback. A temporary, mutually authenticated connection on private Wi-Fi or Ethernet can share the invented calendars during the test. The Google coordination service itself requires only internet access.
+
+After both participants finish the trial and you choose to switch to the standard app, use `pilot transition --confirm` on each computer with its pilot binary and profile. It checks the shared group and local state, including observation, the empty configuration and the absence of outstanding operations. Open the same profile with the matching standard build. The Google enrollment stays in that computer’s local vault and the app starts with zero calendar accounts and directions. You can then authorize individual calendar connections when you are ready.
 
 Google stores one encrypted document with the lease, approved settings and pending and confirmed operations. The devices share a key which stays outside that document. Google can see the document and its update times. Editing, copying, deleting or restoring the document can interrupt sync. The app checks its file identity, the authenticated contents, Google's response time and the required document revision. A concurrent edit forces a fresh read. An unavailable account or an uncertain outcome pauses affected writes and preserves existing calendar blocks. A device can resume after it reaches the original document. If consent has expired, use **Reconnect Google** with the same account. This reuses the saved desktop registration and pairing. The app checks document capacity before reserving new operations and stops on Google API quota errors. [Google Docs revision checks](https://developers.google.com/workspace/docs/api/reference/rest/v1/documents/batchUpdate) · [Google Docs usage limits](https://developers.google.com/workspace/docs/api/limits)
 

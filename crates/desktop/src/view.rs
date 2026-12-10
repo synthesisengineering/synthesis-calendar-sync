@@ -137,6 +137,20 @@ fn clock(text: &str) -> String {
     }
     text.to_owned()
 }
+
+pub fn local_stamp(value: &str) -> String {
+    DateTime::parse_from_rfc3339(value)
+        .map(|date| {
+            date.with_timezone(&Local)
+                .format("%b %-d, %Y · %H:%M")
+                .to_string()
+        })
+        .or_else(|_| {
+            NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .map(|day| day.format("%b %-d, %Y").to_string())
+        })
+        .unwrap_or_else(|_| value.to_owned())
+}
 fn date_line(first: &Slot) -> Option<String> {
     DateTime::parse_from_rfc3339(&first.start).ok().map(|dt| {
         let local = dt.with_timezone(&Local);

@@ -3,6 +3,131 @@ use calendar_sync_core::agenda::{Located, calendar};
 use tempfile::tempdir;
 
 #[test]
+fn baseline_reopens_without_storing_titles_or_touching_authority() -> Result<()> {
+    let dir = tempdir()?;
+    let store = Store::open(dir.path())?;
+    let direction = Direction {
+        route: None,
+        sample: true,
+    };
+    let before = export_confirmations(&store)?;
+    let saved = baseline::save(&store, &direction, 3, false)?;
+    let header = saved["baseline"].clone();
+    assert_eq!(header["window"]["timezone"], "UTC");
+    assert_eq!(header["window"]["start_date"], "2027-03-16");
+    assert_eq!(header["window"]["end_date_exclusive"], "2027-03-19");
+    let (route, sources, destinations) = review::example()?;
+    let coverage: String =
+        store
+            .db()
+            .query_row("SELECT coverage FROM migration_baselines", [], |row| {
+                row.get(0)
+            })?;
+    // For example the occurrence ID "review" is also part of a legitimate
+    // coverage state, "needs_review". Check actual stored strings and keys.
+    for event in sources.iter().chain(destinations.iter()) {
+        for field in [&event.title, &event.remote_id, &event.notes]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+        {
+            assert!(!coverage.contains(&serde_json::to_string(field)?));
+        }
+    }
+    let fields: BTreeMap<String, baseline::Occurrence> = serde_json::from_str(&coverage)?;
+    let expected_sources: BTreeSet<_> = sources.iter().map(|e| route.source_ref(&e.id)).collect();
+    let expected_blocks: BTreeSet<_> = destinations
+        .iter()
+        .map(|e| item_key(&route.to, &e.id))
+        .collect();
+    assert_eq!(
+        fields.keys().cloned().collect::<BTreeSet<_>>(),
+        expected_sources
+    );
+    assert!(
+        fields
+            .values()
+            .all(|item| item.blocks.keys().all(|k| expected_blocks.contains(k)))
+    );
+    assert!(baseline::metadata(&store, &route.id, false)?.is_null());
+    assert!(baseline::save(&store, &direction, 5, false).is_err());
+    drop(store);
+    let store = Store::open(dir.path())?;
+    let changed = baseline::compare(&store, &direction, true)?;
+    assert_eq!(changed["baseline"], header);
+    assert_eq!(changed["summary"]["coverage_changed"], 1);
+    assert_eq!(changed["summary"]["unchanged"], 5);
+    assert_eq!(
+        baseline::compare(&store, &direction, false)?["summary"]["unchanged"],
+        6
+    );
+    let replace = baseline::save(&store, &direction, 4, true)?;
+    assert_ne!(
+        replace["baseline"]["window"]["end"],
+        header["window"]["end"]
+    );
+    assert_eq!(export_confirmations(&store)?, before);
+    assert!(store.tracked(&route.id)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn replacement_with_identical_coverage_counts_and_title_only_rename_are_distinguishable()
+-> Result<()> {
+    let (route, mut sources, mut destinations) = review::example()?;
+    let analyze = |source: &[_], dest: &[_]| -> Result<_> {
+        Ok(review::analyze_in(&route, source, dest, &[], true, &chrono_tz::UTC)?.into_projection())
+    };
+    let baseline = analyze(&sources, &destinations)?;
+    sources[0].title = "Changed private title".into();
+    destinations[0].title = "Unavailable".into();
+    let renamed = analyze(&sources, &destinations)?;
+    assert_eq!(baseline.occurrences, renamed.occurrences);
+    destinations[0].id = "replacement-event".into();
+    destinations[0].remote_id = "replacement-event".into();
+    let after = analyze(&sources, &destinations)?;
+    let (changes, summary) = baseline::differences(&baseline.occurrences, &after);
+    assert_eq!(summary["coverage_changed"], 1);
+    let replaced = changes
+        .iter()
+        .find(|v| v["change"] == "coverage_changed")
+        .unwrap();
+    assert_eq!(replaced["before"], replaced["after"]);
+    assert_eq!(
+        replaced["destination_changes"],
+        json!({"added":1,"removed":1,"changed":0})
+    );
+    assert_eq!(replaced["title"], "Changed private title");
+    Ok(())
+}
+
+#[test]
+fn saved_named_time_zone_preserves_all_day_coverage_across_daylight_saving() -> Result<()> {
+    use calendar_sync_providers::Span;
+    let zone = chrono_tz::America::New_York;
+    let date = NaiveDate::from_ymd_opt(2027, 3, 14).unwrap();
+    let window = crate::agenda::date_window_in(date, 1, &zone)?;
+    assert_eq!((window.end - window.start).num_hours(), 23);
+    let (route, mut sources, mut dest) = review::example()?;
+    sources[0].span = Span::AllDay {
+        start: date,
+        end: date.succ_opt().unwrap(),
+    };
+    dest[0].span = Span::Timed {
+        start: window.start - chrono::Duration::minutes(45),
+        end: window.start - chrono::Duration::minutes(15),
+    };
+    dest[0].notes.clear();
+    let count = |zone: &chrono_tz::Tz| -> Result<_> {
+        let p = review::analyze_in(&route, &sources[..1], &dest[..1], &[], true, zone)?
+            .into_projection();
+        Ok(p.occurrences.into_values().next().unwrap().blocks.len())
+    };
+    assert_eq!(count(&zone)?, 0);
+    assert_eq!(count(&chrono_tz::UTC)?, 1);
+    Ok(())
+}
+
+#[test]
 fn observation_defaults_reopens_and_fails_closed() -> Result<()> {
     let directory = tempdir()?;
     let store = Store::open(directory.path())?;

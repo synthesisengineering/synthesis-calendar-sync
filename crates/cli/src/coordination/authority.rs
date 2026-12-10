@@ -1,4 +1,7 @@
-use super::{Envelope, Fence, Intent, Journal, Kind, Pending, Request, client::private_file};
+use super::{
+    Envelope, Fence, Intent, Journal, Kind, Pending, Request, RetirementEvidence,
+    client::private_file,
+};
 use anyhow::{Context, Result, ensure};
 use calendar_sync_core::{Tracked, fingerprint};
 use ring::{
@@ -339,6 +342,30 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     CREATE INDEX IF NOT EXISTS confirmed_route ON confirmed(route);")?;
     Ok(())
 }
+fn settled_journal(tx: &Transaction<'_>, dir: Option<&Path>, route: &str) -> Result<Journal> {
+    let receipts = tx
+        .prepare("SELECT key,body FROM confirmed WHERE route=?1 ORDER BY key")?
+        .query_map([route], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut confirmed = Vec::with_capacity(receipts.len());
+    if !receipts.is_empty() {
+        let cipher = key(dir, tx)?;
+        for (identity, body) in receipts {
+            confirmed.push(open(&cipher, &identity, body)?);
+        }
+    }
+    let removed = tx
+        .prepare("SELECT key FROM tombstones WHERE route=?1 ORDER BY key")?
+        .query_map([route], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Journal {
+        confirmed,
+        removed,
+        ..Journal::default()
+    })
+}
 pub(super) fn apply(
     db: &mut Connection,
     dir: Option<&Path>,
@@ -379,6 +406,28 @@ pub(super) fn apply(
         auth.as_deref() == Some(&hash),
         "Device identity is unknown or already belongs to another profile"
     );
+    // Standbys can inspect settled receipts. This read does not advance the clock
+    // floor, claim a lease, recover operations or disclose pending write permits.
+    if let Request::RetirementEvidence { route } = &request {
+        ensure!(
+            enrolled(&tx, &device)?,
+            "Only an enrolled computer can read shared receipts"
+        );
+        ensure!(valid_route(route), "Invalid route");
+        let Journal {
+            confirmed, removed, ..
+        } = settled_journal(&tx, dir, route)?;
+        let pending = tx.query_row(
+            "SELECT COUNT(*) FROM pending WHERE route=?1",
+            [route],
+            |row| row.get(0),
+        )?;
+        return Ok(serde_json::to_value(RetirementEvidence {
+            confirmed,
+            removed,
+            pending,
+        })?);
+    }
     let now: i64 = tx.query_row(
         "SELECT max(clock_floor,COALESCE(?1,unixepoch())) FROM leadership WHERE id=1",
         [clock],
@@ -388,6 +437,7 @@ pub(super) fn apply(
     let s = state(&tx)?;
     let provider_progress = matches!(request, Request::Finish { .. } | Request::Recover { .. });
     let data = match request {
+        Request::RetirementEvidence { .. } => unreachable!("handled before state transitions"),
         Request::Register { .. } | Request::Status => status(&tx, &device, now)?,
         Request::Enroll { name: target } => {
             name(&target)?;
@@ -524,7 +574,11 @@ pub(super) fn apply(
             let body: Vec<u8> =
                 tx.query_row("SELECT body FROM portable WHERE id=1", [], |r| r.get(0))?;
             let snapshot: Value = open(&key(dir, &tx)?, policy, body)?;
-            json!({"snapshot":snapshot,"policy":policy})
+            // The retirement witness, approved configuration and counts must all
+            // refer to one authenticated authority revision.
+            let confirmed: i64 =
+                tx.query_row("SELECT COUNT(*) FROM confirmed", [], |r| r.get(0))?;
+            json!({"snapshot":snapshot,"policy":policy,"status":status(&tx,&device,now)?,"confirmed_mirrors":confirmed})
         }
         Request::Claim {
             generation,
@@ -595,20 +649,7 @@ pub(super) fn apply(
             validate_readback(&tx, &s, &device, &fence, now)?;
             ensure!(valid_route(&route), "Invalid route");
             let cipher = key(dir, &tx)?;
-            let mut journal = Journal {
-                removed: tx
-                    .prepare("SELECT key FROM tombstones WHERE route=?1")?
-                    .query_map([&route], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
-                ..Journal::default()
-            };
-            for entry in tx
-                .prepare("SELECT key,body FROM confirmed WHERE route=?1 ORDER BY key")?
-                .query_map([&route], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
-            {
-                let (key, data) = entry?;
-                journal.confirmed.push(open(&cipher, &key, data)?);
-            }
+            let mut journal = settled_journal(&tx, dir, &route)?;
             for entry in tx
                 .prepare("SELECT key,token FROM pending WHERE route=?1 ORDER BY key")?
                 .query_map([&route], |r| {

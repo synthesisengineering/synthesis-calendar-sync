@@ -1,4 +1,11 @@
 //! Authenticated provider access for complete bounded snapshots and owned mirrors.
+#[cfg(all(
+    feature = "disposable-providers",
+    feature = "google-coordination-pilot"
+))]
+compile_error!(
+    "Choose either disposable-providers (all local) or google-coordination-pilot (Google coordination and local calendars), never both."
+);
 mod auth;
 mod caldav;
 mod cloud;
@@ -12,6 +19,37 @@ use anyhow::{Result, ensure};
 pub use auth::{authorize_readers, authorize_writes, connect_icloud, connect_oauth, disconnect};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildMode {
+    Standard,
+    Disposable,
+    GoogleCoordinationPilot,
+}
+
+pub const BUILD_MODE: BuildMode = if cfg!(feature = "disposable-providers") {
+    BuildMode::Disposable
+} else if cfg!(feature = "google-coordination-pilot") {
+    BuildMode::GoogleCoordinationPilot
+} else {
+    BuildMode::Standard
+};
+
+impl BuildMode {
+    pub const fn disposable_calendars(self) -> bool {
+        matches!(self, Self::Disposable | Self::GoogleCoordinationPilot)
+    }
+}
+
+/// Guard calendar credential operations before prompting, reading a vault or contacting a provider.
+pub fn require_calendar_credentials() -> Result<()> {
+    ensure!(
+        !BUILD_MODE.disposable_calendars(),
+        "This build uses invented calendars. Calendar sign-in and credential changes are disabled."
+    );
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -174,7 +212,10 @@ pub struct Provider {
 
 impl Provider {
     pub fn open(account: &Account) -> Result<Self> {
-        #[cfg(feature = "disposable-providers")]
+        #[cfg(any(
+            feature = "disposable-providers",
+            feature = "google-coordination-pilot"
+        ))]
         {
             // This opt-in acceptance build uses invented credentials and a literal loopback address.
             // Calendar access fails closed if the test service is absent.
@@ -216,7 +257,10 @@ impl Provider {
                 },
             })
         }
-        #[cfg(not(feature = "disposable-providers"))]
+        #[cfg(not(any(
+            feature = "disposable-providers",
+            feature = "google-coordination-pilot"
+        )))]
         {
             auth::open(account)
         }

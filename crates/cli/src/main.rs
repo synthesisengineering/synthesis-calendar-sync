@@ -2,6 +2,7 @@ mod agenda;
 mod coordination;
 mod engine;
 mod migration;
+mod pilot;
 mod portable;
 mod service;
 mod store;
@@ -12,7 +13,7 @@ use calendar_sync_core::{
     model::{MODELS, Model},
     sample::demo,
 };
-use calendar_sync_providers::{Account, Provider, ProviderKind};
+use calendar_sync_providers::{Account, BUILD_MODE, BuildMode, Provider, ProviderKind};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 pub(crate) use portable::{import_config, portable_config};
 use serde_json::{Value, json};
@@ -40,6 +41,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Finish a retired two-computer calendar pilot on this computer.
+    Pilot {
+        #[command(subcommand)]
+        action: pilot::Command,
+    },
     /// Manage the sync computer, authorized standbys and the independent ownership service.
     Coordination {
         #[command(subcommand)]
@@ -238,9 +244,15 @@ enum Routes {
         #[arg(long)]
         undo: bool,
     },
-    /// Remove owned mirrors for a paused route before disconnecting an account.
+    /// Preview or remove this direction's owned blocks before disconnecting an account.
     Remove {
         route: String,
+        /// List owned blocks using provider and journal reads.
+        #[arg(long, conflicts_with = "confirm")]
+        dry_run: bool,
+        /// Retire the owned blocks but retain the paused direction and its local baseline for rollback.
+        #[arg(long, requires = "confirm")]
+        keep_route: bool,
         #[arg(long)]
         confirm: bool,
     },
@@ -383,6 +395,14 @@ fn config(s: &Store, command: Routes) -> Result<Value> {
     if let Routes::List = command {
         return Ok(json!({"routes":route_list(s)?}));
     }
+    if let Routes::Remove {
+        ref route,
+        dry_run: true,
+        ..
+    } = command
+    {
+        return engine::retirement_preview(s, &s.route(route)?);
+    }
     let _lock = s.lock()?;
     before_config_change(s)?;
     let route = match command {
@@ -471,13 +491,28 @@ fn config(s: &Store, command: Routes) -> Result<Value> {
             r.approved = None;
             r
         }
-        Routes::Remove { route, confirm } => {
-            let r = s.route(&route)?;
+        Routes::Remove {
+            route,
+            confirm,
+            keep_route,
+            ..
+        } => {
+            let mut r = s.route(&route)?;
             ensure!(
                 !r.enabled && confirm,
                 "Pause the route first and confirm removal with --confirm"
             );
             engine::retire(s, &r)?;
+            if keep_route {
+                let tx = s.db().unchecked_transaction()?;
+                r.approved = None;
+                s.save_route(&r)?;
+                tx.execute("DELETE FROM previews WHERE route=?1", [&r.id])?;
+                s.report(&r.id, "retired", json!({"kept_route":true}))?;
+                tx.commit()?;
+                publish_config(s)?;
+                return Ok(json!({"retired":r.id,"kept_route":true,"enabled":false}));
+            }
             s.forget_route(&r.id)?;
             publish_config(s)?;
             return Ok(json!({"removed":r.id}));
@@ -495,6 +530,7 @@ fn valid_source_ref(value: &str) -> Result<()> {
     );
     Ok(())
 }
+
 fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     match command {
         Command::Agenda {
@@ -519,6 +555,12 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         }
         _ => {}
     }
+    ensure!(
+        (BUILD_MODE != BuildMode::GoogleCoordinationPilot
+            && !matches!(command, Command::Pilot { .. }))
+            || dir.is_some(),
+        "Use --data-dir with a dedicated physical pilot profile"
+    );
     let dir = match dir {
         Some(d) => d,
         None => directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
@@ -529,25 +571,38 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     // Registration belongs to the OS. A missing or unreadable calendar
     // database must not prevent a user from stopping the background job.
     if let Command::Service { command } = command {
+        ensure!(
+            BUILD_MODE != BuildMode::GoogleCoordinationPilot
+                || matches!(
+                    command,
+                    service::ServiceCommand::Status
+                        | service::ServiceCommand::Install { dry_run: true }
+                ),
+            "Use watch in the physical pilot profile. System background registration belongs to the installed product."
+        );
+        if matches!(command, service::ServiceCommand::Install { dry_run: false }) {
+            pilot::check_service_profile(&dir, BUILD_MODE)?;
+        }
         return service::run(&dir, command);
     }
-    let s = Store::open(&dir)?;
-    if cfg!(feature = "disposable-providers")
-        && matches!(
-            &command,
-            Command::Connect { .. }
-                | Command::Disconnect { .. }
-                | Command::AuthorizeReaders { .. }
-                | Command::AuthorizeWrites { .. }
-        )
-    {
-        anyhow::bail!("Disposable builds use invented accounts supplied by the test harness.");
+    if let Command::Pilot { action } = command {
+        return pilot::run(&dir, BUILD_MODE, action);
+    }
+    let (_profile_lock, s) = pilot::open(&dir, BUILD_MODE)?;
+    if matches!(
+        &command,
+        Command::Connect { .. }
+            | Command::Disconnect { .. }
+            | Command::AuthorizeReaders { .. }
+            | Command::AuthorizeWrites { .. }
+    ) {
+        calendar_sync_providers::require_calendar_credentials()?;
     }
     match command {
         Command::Coordination { command } => coordination::run(&s, command),
         Command::Migration { action } => migration::run(&s, action),
         Command::Status => Ok(
-            json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?,"disposable_providers":cfg!(feature="disposable-providers"),
+            json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?,"build_mode":BUILD_MODE,"disposable_calendars":BUILD_MODE.disposable_calendars(),"disposable_providers":BUILD_MODE == BuildMode::Disposable,
                 "migration":migration::status(&s)?,"coordination":coordination::status(&s).unwrap_or_else(|e|
                     json!({"role":"unknown","error":e.to_string()}))}),
         ),
@@ -656,6 +711,9 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     }
 }
 fn print_human(value: &Value) {
+    if migration::print_human(value) {
+        return;
+    }
     if let Some(items) = value["items"].as_array() {
         for event in items {
             println!(

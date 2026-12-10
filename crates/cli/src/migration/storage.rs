@@ -31,7 +31,13 @@ pub fn initialize(db: &Connection) -> Result<()> {
             id TEXT PRIMARY KEY,sample INTEGER NOT NULL,route TEXT NOT NULL,source TEXT NOT NULL,
             destination TEXT NOT NULL,remote TEXT NOT NULL,disposition TEXT NOT NULL CHECK(disposition IN ('linked','independent')));
         CREATE UNIQUE INDEX IF NOT EXISTS migration_single_original ON migration_relations(sample,destination) WHERE disposition='linked';
-        CREATE INDEX IF NOT EXISTS migration_remote_lookup ON migration_relations(sample,remote);")?;
+        CREATE INDEX IF NOT EXISTS migration_remote_lookup ON migration_relations(sample,remote);
+        CREATE TABLE IF NOT EXISTS migration_baselines(
+            route TEXT NOT NULL, sample INTEGER NOT NULL, saved_at TEXT NOT NULL,
+            window TEXT NOT NULL, occurrence_count INTEGER NOT NULL, coverage TEXT NOT NULL,
+            PRIMARY KEY(route,sample));
+        CREATE TRIGGER IF NOT EXISTS delete_local_migration_baseline AFTER DELETE ON routes
+            BEGIN DELETE FROM migration_baselines WHERE route=OLD.id AND sample=0; END;")?;
     Ok(())
 }
 pub fn observing(store: &Store) -> Result<bool> {

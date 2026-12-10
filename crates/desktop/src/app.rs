@@ -1,6 +1,7 @@
 use crate::agenda::Agenda;
 use crate::client::{Job, Options, Reply, StartView, Worker, words};
 use crate::migration::{Devices, Migration};
+use crate::retirement::Retirement;
 use crate::view::{self, Slot, card, field, input, list, muted, primary, title};
 use eframe::egui::{self, Color32, Context, Frame, Margin, RichText, Ui};
 use serde_json::Value;
@@ -160,6 +161,8 @@ pub struct Desktop {
     mesh_calendars: BTreeSet<String>,
     edit_policy: Option<(String, RulesForm)>,
     preview: Option<Preview>,
+    retirement: Retirement,
+    startup_retirement: Option<String>,
     target: String,
     notice: Option<(bool, String)>,
     live_action: Option<Confirmation>,
@@ -196,11 +199,14 @@ impl Desktop {
             selected: match options.view {
                 StartView::Calendar => Tab::Calendar,
                 StartView::Assistant => Tab::Schedule,
-                StartView::Migration => Tab::Migration,
+                StartView::Migration | StartView::Coverage | StartView::CoverageExample => {
+                    Tab::Migration
+                }
                 StartView::Devices => Tab::Devices,
+                StartView::Routes => Tab::Routes,
             },
             agenda: Agenda::default(),
-            migration: Migration::default(),
+            migration: Migration::new(options.view),
             devices: Devices::default(),
             initial_status: true,
             demo: Vec::new(),
@@ -219,6 +225,8 @@ impl Desktop {
             mesh_calendars: BTreeSet::new(),
             edit_policy: None,
             preview: None,
+            retirement: Retirement::default(),
+            startup_retirement: options.retirement_route,
             target: String::new(),
             notice: None,
             live_action: None,
@@ -242,6 +250,10 @@ impl Desktop {
     }
 
     fn apply_reply(&mut self, ctx: &Context, reply: Reply) {
+        if let Job::RetirementPreview(generation) = reply.job {
+            self.retirement.accept(generation, reply.value);
+            return;
+        }
         if matches!(reply.job, Job::DeviceStatus) {
             self.devices.accept(reply.value);
             return;
@@ -254,8 +266,28 @@ impl Desktop {
             self.devices.accept_pair_code(reply.value);
             return;
         }
-        if let Job::MigrationReview(key) = &reply.job {
-            self.migration.accept(key, reply.value);
+        if let Job::MigrationReview(generation) = reply.job {
+            self.migration.accept(generation, reply.value);
+            return;
+        }
+        if let Job::MigrationCoverage(generation) = reply.job {
+            self.migration.accept_coverage(generation, reply.value);
+            return;
+        }
+        if let Job::MigrationChange(generation) = reply.job {
+            if reply.value.is_ok() {
+                self.agenda.refresh();
+                self.refresh(ctx);
+            }
+            if self.migration.is_current(generation) {
+                match reply.value {
+                    Ok(_) => {
+                        self.migration.load(ctx, &mut self.worker);
+                        self.notice = Some((false, "Local review updated.".into()));
+                    }
+                    Err(error) => self.notice = Some((true, error)),
+                }
+            }
             return;
         }
         if let Job::Agenda(request) = &reply.job {
@@ -272,6 +304,9 @@ impl Desktop {
         let value = match reply.value {
             Ok(v) => v,
             Err(err) => {
+                if matches!(reply.job, Job::Status) && self.startup_retirement.take().is_some() {
+                    self.retirement.failed(err.clone());
+                }
                 self.notice = Some((true, err));
                 return;
             }
@@ -283,6 +318,17 @@ impl Desktop {
                 Err(err) => self.notice = Some((true, err)),
             },
             Job::Status => {
+                if let Some(route) = self.startup_retirement.take() {
+                    self.retirement.open_configured(
+                        ctx,
+                        &route,
+                        list(&value, "routes"),
+                        &mut self.worker,
+                    );
+                    if let Err(error) = self.retirement.checked() {
+                        self.notice = Some((true, error));
+                    }
+                }
                 if self.initial_status
                     && !self.unattended
                     && self.capture.is_none()
@@ -293,13 +339,12 @@ impl Desktop {
                 self.initial_status = false;
                 self.status = value;
             }
-            Job::Agenda(_) | Job::Rename | Job::MigrationReview(_) => unreachable!(),
-            Job::MigrationChange => {
-                self.migration.load(ctx, &mut self.worker);
-                self.agenda.refresh();
-                self.refresh(ctx);
-                message = Some("Local review updated.".into());
-            }
+            Job::Agenda(_)
+            | Job::Rename
+            | Job::MigrationReview(_)
+            | Job::MigrationChange(_)
+            | Job::RetirementPreview(_)
+            | Job::MigrationCoverage(_) => unreachable!(),
             Job::MigrationMode => {
                 self.status["migration"] = value;
                 self.agenda.refresh();
@@ -350,6 +395,7 @@ impl Desktop {
             }
             Job::Remove(_) | Job::Disconnect(_) => {
                 self.preview = None;
+                self.retirement.clear();
                 self.mesh_calendars.clear();
                 message = Some("Removed. Local settings have been refreshed.".into());
                 self.refresh(ctx);
@@ -419,6 +465,7 @@ impl Desktop {
             }
             Job::Sync(_) => {
                 self.preview = None;
+                self.retirement.clear();
                 if let Some(error) = list(&value, "errors").first() {
                     self.notice = Some((
                         true,
@@ -981,7 +1028,7 @@ impl Desktop {
                     let id = field(&route, "id");
                     let enabled = route.get("enabled").and_then(Value::as_bool) == Some(true);
                     ui.strong(format!(
-                        "{} → {}",
+                        "{} to {}",
                         route_end(&route, "from"),
                         route_end(&route, "to")
                     ));
@@ -1020,6 +1067,7 @@ impl Desktop {
                             );
                         }
                         if ui.button("Review existing blocks").clicked() {
+                            self.retirement.clear();
                             self.selected = Tab::Migration;
                             self.migration.review_route(id, ui.ctx(), &mut self.worker);
                         }
@@ -1042,10 +1090,12 @@ impl Desktop {
                         if ui.button("Edit sharing policy").clicked() {
                             self.edit_policy = Some((id.to_owned(), RulesForm::from_route(&route)));
                         }
+                        self.retirement.control(ui, id, &mut self.worker);
                         if !enabled && ui.button("Remove route").clicked() {
                             self.live_action = Some(Confirmation::Remove(id.into()));
                         }
                     });
+                    self.retirement.details(ui, id);
                     if let Some((edit_id, rules)) = &mut self.edit_policy
                         && edit_id == id
                     {
@@ -1344,7 +1394,7 @@ impl Desktop {
                             .find(|route| field(route, "id") == id)
                         {
                             ui.strong(format!(
-                                "{} → {}",
+                                "{} to {}",
                                 route_end(route, "from"),
                                 route_end(route, "to")
                             ));
@@ -1421,6 +1471,14 @@ impl Desktop {
         }
         let ready = if self.selected == Tab::Migration {
             match self.migration.checked() {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    self.finish(ctx, Err(error));
+                    return;
+                }
+            }
+        } else if self.selected == Tab::Routes {
+            match self.retirement.checked() {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     self.finish(ctx, Err(error));
@@ -1596,7 +1654,12 @@ impl eframe::App for Desktop {
                             Tab::Schedule => self.samples(ui),
                             Tab::Accounts => self.accounts(ui),
                             Tab::Routes => self.routes(ui),
-                            Tab::Migration => self.migration.ui(ui, &self.status, &mut self.worker),
+                            Tab::Migration => self.migration.ui(
+                                ui,
+                                &self.status,
+                                &mut self.worker,
+                                &mut self.retirement,
+                            ),
                             Tab::Devices => self.devices.ui(ui, &self.status, &mut self.worker),
                             Tab::Health => self.health(ui),
                         }

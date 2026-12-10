@@ -9,10 +9,13 @@ description = "Local calendar availability, privacy-aware busy blocks and backgr
 
 [features]
 disposable-providers = ["calendar-sync-providers/disposable-providers"]
+google-coordination-pilot = ["calendar-sync-providers/google-coordination-pilot"]
 
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+chrono-tz = "0.10"
+iana-time-zone = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 calendar-sync-core = { path = "../core" }
