@@ -67,6 +67,17 @@ struct Metadata {
     occurrence_count: usize,
 }
 
+impl Metadata {
+    fn for_display(&self) -> Result<Value> {
+        let zone = self.window.zone()?;
+        let mut value = serde_json::to_value(self)?;
+        let w = &self.window.range;
+        value["window"]["start_date"] = json!(w.start.with_timezone(&zone).date_naive());
+        value["window"]["end_date_exclusive"] = json!(w.end.with_timezone(&zone).date_naive());
+        Ok(value)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SavedWindow {
     #[serde(flatten)]
@@ -75,6 +86,11 @@ struct SavedWindow {
 }
 
 impl SavedWindow {
+    fn zone(&self) -> Result<Tz> {
+        self.timezone
+            .parse()
+            .context("The baseline's time zone is unavailable")
+    }
     fn new(direction: &Direction, days: u32) -> Result<Self> {
         let zone = super::calendar_zone(direction.sample)?;
         let range = direction.window(days, &zone)?;
@@ -94,10 +110,7 @@ fn capture(
 ) -> Result<Projection> {
     // Either provider can fail. A partial read must never replace a stored baseline
     // or portray the unread side as a series of removals.
-    let zone: Tz = window
-        .timezone
-        .parse()
-        .context("The baseline's time zone is unavailable")?;
+    let zone = window.zone()?;
     let (source, destination) = direction.events(store, route, &window.range, simulate)?;
     let decisions = storage::decisions(store, direction.sample)?;
     Ok(review::analyze_in(
@@ -134,7 +147,9 @@ pub(super) fn metadata(store: &Store, route: &str, sample: bool) -> Result<Value
         "SELECT saved_at,window,occurrence_count FROM migration_baselines WHERE route=?1 AND sample=?2",
         params![route, sample], header,
     ).optional()?;
-    Ok(serde_json::to_value(row.map(parse_header).transpose()?)?)
+    row.map_or(Ok(Value::Null), |record| {
+        parse_header(record)?.for_display()
+    })
 }
 
 pub(super) fn save(
@@ -182,7 +197,9 @@ pub(super) fn save(
         changed == 1,
         "The direction or baseline changed during the read. Refresh the review before saving."
     );
-    Ok(json!({"route_id":route.id,"sample":direction.sample,"baseline":saved,"provider_writes":0}))
+    Ok(
+        json!({"route_id":route.id,"sample":direction.sample,"baseline":saved.for_display()?,"provider_writes":0}),
+    )
 }
 
 fn destination_changes(before: Option<&Occurrence>, after: Option<&Occurrence>) -> Value {
@@ -251,7 +268,7 @@ pub(super) fn compare(store: &Store, direction: &Direction, simulate: bool) -> R
     let now = capture(store, direction, &route, &saved.window, simulate)?;
     let (changes, summary) = differences(&before, &now);
     Ok(
-        json!({"route_id":route.id,"sample":direction.sample,"baseline":saved,"provider_writes":0,
+        json!({"route_id":route.id,"sample":direction.sample,"baseline":saved.for_display()?,"provider_writes":0,
         "compared_at":Utc::now(),"simulated_unblock":simulate,"summary":summary,"changes":changes}),
     )
 }

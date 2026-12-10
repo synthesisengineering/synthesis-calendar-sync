@@ -37,6 +37,44 @@ impl Action {
 struct Window {
     start: String,
     end: String,
+    start_date: Option<String>,
+    end_date_exclusive: Option<String>,
+    timezone: Option<String>,
+}
+
+impl Window {
+    fn label(&self) -> String {
+        let zone = self.timezone.as_deref().filter(|name| !name.is_empty());
+        let date =
+            |value: &Option<String>| NaiveDate::parse_from_str(value.as_deref()?, "%Y-%m-%d").ok();
+        if let (Some(first), Some(last)) = (
+            date(&self.start_date),
+            date(&self.end_date_exclusive).and_then(|d| d.pred_opt()),
+        ) && first <= last
+        {
+            let mut days = first.format("%b %-d, %Y").to_string();
+            if first != last {
+                days.push_str(&format!(" through {}", last.format("%b %-d, %Y")));
+            }
+            return format!(
+                "Observation window · {days} · {}",
+                zone.unwrap_or("Baseline time zone unavailable")
+            );
+        }
+        let stamp = |value: &str| {
+            DateTime::parse_from_rfc3339(value)
+                .map(|t| t.format("%b %-d, %Y at %H:%M %:z").to_string())
+                .unwrap_or_else(|_| value.to_owned())
+        };
+        let zone = zone
+            .map(|z| format!(" · Baseline zone {z}"))
+            .unwrap_or_default();
+        format!(
+            "Observation window · {} to {} (exclusive end){zone}",
+            stamp(&self.start),
+            stamp(&self.end)
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -224,7 +262,7 @@ impl Coverage {
                     ui.strong("Saved baseline");
                     muted(ui, format!("{} · {}", local_stamp(&baseline.saved_at), count(baseline.occurrence_count, "occurrence")));
                 });
-                muted(ui, format!("Observation window · {} to {}", local_stamp(&baseline.window.start), local_stamp(&baseline.window.end)));
+                muted(ui, baseline.window.label());
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(enabled, egui::Button::new("Compare current coverage")).clicked() {
                         self.scenario = false;

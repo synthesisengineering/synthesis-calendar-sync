@@ -14,6 +14,8 @@ fn baseline_reopens_without_storing_titles_or_touching_authority() -> Result<()>
     let saved = baseline::save(&store, &direction, 3, false)?;
     let header = saved["baseline"].clone();
     assert_eq!(header["window"]["timezone"], "UTC");
+    assert_eq!(header["window"]["start_date"], "2027-03-16");
+    assert_eq!(header["window"]["end_date_exclusive"], "2027-03-19");
     let (route, sources, destinations) = review::example()?;
     let coverage: String =
         store

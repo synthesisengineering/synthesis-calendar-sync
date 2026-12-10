@@ -24,6 +24,31 @@ impl Screen {
 }
 
 #[test]
+fn header_uses_the_saved_civil_days_and_zone_while_traveling() {
+    let mut metadata = baseline();
+    metadata["window"] = json!({"start":"2027-03-16T00:00:00Z", "end":"2027-04-15T00:00:00Z",
+        "start_date":"2027-03-16", "end_date_exclusive":"2027-04-15", "timezone":"UTC"});
+    let mut coverage = Coverage::new(false);
+    coverage.reviewed(&metadata);
+    coverage.load_saved = false;
+    let mut ui = Screen::new();
+    ui.draw(&mut coverage, "", None);
+    assert!(ui.has("Observation window · Mar 16, 2027 through Apr 14, 2027 · UTC"));
+
+    let travel: Window = serde_json::from_value(json!({"start":"2027-03-15T11:00:00Z", "end":"2027-03-16T11:00:00Z",
+        "start_date":"2027-03-16", "end_date_exclusive":"2027-03-17", "timezone":"Pacific/Auckland"})).unwrap();
+    assert_eq!(
+        travel.label(),
+        "Observation window · Mar 16, 2027 · Pacific/Auckland"
+    );
+    let previous: Window = serde_json::from_value(baseline()["window"].clone()).unwrap();
+    assert_eq!(
+        previous.label(),
+        "Observation window · Mar 15, 2027 at 00:00 +00:00 to Mar 21, 2027 at 00:00 +00:00 (exclusive end)"
+    );
+}
+
+#[test]
 fn accessible_save_recovery_and_replace_require_separate_choices() {
     let mut ui = Screen::new();
     let mut coverage = Coverage::new(false);

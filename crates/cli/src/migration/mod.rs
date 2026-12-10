@@ -79,8 +79,8 @@ pub(crate) fn print_human(value: &Value) -> bool {
     let w = &saved["window"];
     println!(
         "{} through {} (exclusive), {} · 0 calendar writes",
-        string(&w["start"]),
-        string(&w["end"]),
+        string(&w["start_date"]),
+        string(&w["end_date_exclusive"]),
         w["timezone"].as_str().unwrap_or("")
     );
     if let Some(changes) = value["changes"].as_array() {
