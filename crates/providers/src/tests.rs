@@ -117,18 +117,20 @@ impl Mock {
                     continue;
                 }
                 let body = body.replace("$ORIGIN", &address);
+                let mut response = Vec::new();
                 write!(
-                    client,
+                    response,
                     "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n",
                     body.len()
                 )
                 .unwrap();
                 for (name, value) in headers {
-                    write!(client, "{name}: {value}\r\n").unwrap();
+                    write!(response, "{name}: {value}\r\n").unwrap();
                 }
-                write!(client, "\r\n{body}").unwrap();
-                client.shutdown(std::net::Shutdown::Write).unwrap();
-                let _ = std::io::copy(&mut client, &mut std::io::sink());
+                write!(response, "\r\n{body}").unwrap();
+                client.write_all(&response).unwrap();
+                // Dropping this connection completes the response. A caller that
+                // already consumed it may have closed the socket on its side.
             }
             seen
         });
