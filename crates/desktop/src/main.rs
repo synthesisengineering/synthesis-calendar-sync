@@ -5,6 +5,9 @@ mod app;
 mod client;
 mod device_setup;
 mod migration;
+mod retirement;
+#[cfg(test)]
+mod test_ui;
 mod view;
 
 use app::{Desktop, Outcome};

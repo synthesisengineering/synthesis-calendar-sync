@@ -142,10 +142,12 @@ pub enum Job {
     EditEvent(String),
     SetPolicy(String),
     Remove(String),
+    RetirementPreview(u64),
     Disconnect(String),
     SetService(bool),
-    MigrationReview(String),
-    MigrationChange,
+    MigrationReview(u64),
+    MigrationCoverage(u64),
+    MigrationChange(u64),
     MigrationMode,
     DeviceStatus,
     DeviceProfile,
@@ -161,6 +163,8 @@ pub struct Reply {
 
 pub struct Worker {
     pub client: Result<Client, String>,
+    #[cfg(test)]
+    pub last_args: Option<Vec<String>>,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
     pub pending: BTreeMap<Job, String>,
@@ -171,6 +175,8 @@ impl Worker {
         let (tx, rx) = mpsc::channel();
         Self {
             client: Client::installed(data_dir),
+            #[cfg(test)]
+            last_args: None,
             tx,
             rx,
             pending: BTreeMap::new(),
@@ -187,6 +193,10 @@ impl Worker {
     ) {
         if self.pending.contains_key(&job) {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.last_args = Some(args.clone());
         }
         self.pending.insert(job.clone(), label.to_string());
         let tx = self.tx.clone();
@@ -212,12 +222,15 @@ pub fn words(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).to_owned()).collect()
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub enum StartView {
     #[default]
     Calendar,
     Assistant,
     Migration,
+    Coverage,
+    CoverageExample,
+    Routes,
     Devices,
 }
 
@@ -227,14 +240,27 @@ pub struct Options {
     pub screenshot: Option<PathBuf>,
     pub smoke_test: bool,
     pub view: StartView,
+    pub retirement_route: Option<String>,
 }
 
 impl Options {
     pub fn parse(input: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut options = Self::default();
         let mut args = input.into_iter();
+        let mut view_selected = false;
         while let Some(arg) = args.next() {
+            if matches!(arg.to_str(), Some("--view" | "--preview-retirement")) {
+                if view_selected {
+                    return Err("Choose one initial desktop view.".into());
+                }
+                view_selected = true;
+            }
             match arg.to_str() {
+                Some("--preview-retirement") => {
+                    let route = args.next().and_then(|value| value.into_string().ok()).filter(|id| !id.trim().is_empty() && !id.starts_with('-')).ok_or("--preview-retirement requires a configured route ID")?;
+                    options.view = StartView::Routes;
+                    options.retirement_route = Some(route);
+                }
                 Some("--data-dir") => options.data_dir = Some(args.next().ok_or("--data-dir needs a directory")?.into()),
                 Some("--screenshot") => options.screenshot = Some(args.next().ok_or("--screenshot needs a PNG path")?.into()),
                 Some("--smoke-test") => options.smoke_test = true,
@@ -242,10 +268,12 @@ impl Options {
                     Some("calendar") => options.view = StartView::Calendar,
                     Some("assistant") => options.view = StartView::Assistant,
                     Some("migration") => options.view = StartView::Migration,
+                    Some("coverage") => options.view = StartView::Coverage,
+                    Some("coverage-example") => options.view = StartView::CoverageExample,
                     Some("devices") => options.view = StartView::Devices,
-                    _ => return Err("--view accepts calendar, assistant, migration or devices".into()),
+                    _ => return Err("--view accepts calendar, assistant, migration, coverage, coverage-example or devices".into()),
                 },
-                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant|migration|devices] [--smoke-test] [--screenshot PNG]".into()),
+                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant|migration|coverage|coverage-example|devices | --preview-retirement ROUTE] [--smoke-test] [--screenshot PNG]".into()),
             }
         }
         Ok(options)

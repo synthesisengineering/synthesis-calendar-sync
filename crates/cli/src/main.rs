@@ -244,9 +244,15 @@ enum Routes {
         #[arg(long)]
         undo: bool,
     },
-    /// Remove owned mirrors for a paused route before disconnecting an account.
+    /// Preview or remove this direction's owned blocks before disconnecting an account.
     Remove {
         route: String,
+        /// List owned blocks using provider and journal reads.
+        #[arg(long, conflicts_with = "confirm")]
+        dry_run: bool,
+        /// Retire the owned blocks but retain the paused direction and its local baseline for rollback.
+        #[arg(long, requires = "confirm")]
+        keep_route: bool,
         #[arg(long)]
         confirm: bool,
     },
@@ -389,6 +395,14 @@ fn config(s: &Store, command: Routes) -> Result<Value> {
     if let Routes::List = command {
         return Ok(json!({"routes":route_list(s)?}));
     }
+    if let Routes::Remove {
+        ref route,
+        dry_run: true,
+        ..
+    } = command
+    {
+        return engine::retirement_preview(s, &s.route(route)?);
+    }
     let _lock = s.lock()?;
     before_config_change(s)?;
     let route = match command {
@@ -477,13 +491,28 @@ fn config(s: &Store, command: Routes) -> Result<Value> {
             r.approved = None;
             r
         }
-        Routes::Remove { route, confirm } => {
-            let r = s.route(&route)?;
+        Routes::Remove {
+            route,
+            confirm,
+            keep_route,
+            ..
+        } => {
+            let mut r = s.route(&route)?;
             ensure!(
                 !r.enabled && confirm,
                 "Pause the route first and confirm removal with --confirm"
             );
             engine::retire(s, &r)?;
+            if keep_route {
+                let tx = s.db().unchecked_transaction()?;
+                r.approved = None;
+                s.save_route(&r)?;
+                tx.execute("DELETE FROM previews WHERE route=?1", [&r.id])?;
+                s.report(&r.id, "retired", json!({"kept_route":true}))?;
+                tx.commit()?;
+                publish_config(s)?;
+                return Ok(json!({"retired":r.id,"kept_route":true,"enabled":false}));
+            }
             s.forget_route(&r.id)?;
             publish_config(s)?;
             return Ok(json!({"removed":r.id}));
@@ -682,6 +711,9 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     }
 }
 fn print_human(value: &Value) {
+    if migration::print_human(value) {
+        return;
+    }
     if let Some(items) = value["items"].as_array() {
         for event in items {
             println!(

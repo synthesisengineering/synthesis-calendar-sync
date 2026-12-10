@@ -389,11 +389,16 @@ fn transact(
         key: &raw,
         aad: aad.as_bytes(),
     };
-    group.settle()?;
+    if !matches!(e.request, Request::RetirementEvidence { .. }) {
+        group.settle()?;
+    }
     let op = authority::nonce()?;
     let read_only = matches!(
         e.request,
-        Request::Status | Request::PullConfig | Request::Journal { .. }
+        Request::Status
+            | Request::PullConfig
+            | Request::Journal { .. }
+            | Request::RetirementEvidence { .. }
     );
     for attempt in 0..7 {
         if !read_only {

@@ -137,6 +137,27 @@ fn dispatch(f: &Fence, intent: &Intent, token: &str) -> Request {
 }
 
 #[test]
+fn enrolled_standby_can_preview_without_claiming_or_advancing_time() -> Result<()> {
+    let rig = Rig::new()?;
+    let dir = rig.dir.path();
+    let op = intent(Kind::Put, None);
+    let permit = token(&rig.home, dir, 101, &fence(1), &op)?;
+    let request = || Request::RetirementEvidence {
+        route: op.route.clone(),
+    };
+    let preview = rig.travel.send(dir, 400, request())?;
+    assert_eq!(preview, json!({"confirmed":[],"removed":[],"pending":1}));
+    assert!(!preview.to_string().contains(&permit));
+    assert!(rig.viewer.send(dir, 400, request()).is_err());
+    let actual = rig.home.send(dir, 102, Request::Status)?;
+    assert_eq!(actual["authority_time"], 102);
+    assert_eq!(actual["role"], "writer");
+    assert_eq!(actual["pending"], 1);
+    assert_eq!(actual["in_flight"], 0);
+    Ok(())
+}
+
+#[test]
 fn automatic_takeover_discards_an_older_generations_return_prompt() -> Result<()> {
     let rig = Rig::new()?;
     let dir = rig.dir.path();

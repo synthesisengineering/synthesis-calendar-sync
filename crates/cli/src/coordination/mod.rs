@@ -109,6 +109,12 @@ pub(super) struct Journal {
     pub pending: Vec<Pending>,
     pub removed: Vec<String>,
 }
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct RetirementEvidence {
+    pub confirmed: Vec<Tracked>,
+    pub removed: Vec<String>,
+    pub pending: usize,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Envelope {
     device: String,
@@ -140,6 +146,9 @@ enum Request {
         snapshot: Option<Value>,
     },
     PullConfig,
+    RetirementEvidence {
+        route: String,
+    },
     Presence,
     Claim {
         generation: i64,
@@ -231,6 +240,16 @@ pub fn status(store: &Store) -> Result<Value> {
             "expires":null,"last_progress":null,"gap_since":null,"conflict":null,"pending":0,"observing":true}),
         ),
     }
+}
+pub(super) fn retirement_evidence(store: &Store, route: &str) -> Result<RetirementEvidence> {
+    let Some(client) = Client::load(store)? else {
+        return Ok(RetirementEvidence::default());
+    };
+    Ok(serde_json::from_value(client.call(
+        Request::RetirementEvidence {
+            route: route.into(),
+        },
+    )?)?)
 }
 pub fn require_current_config(store: &Store) -> Result<()> {
     if let Some(c) = Client::load(store)? {
