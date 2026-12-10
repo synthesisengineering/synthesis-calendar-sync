@@ -78,6 +78,17 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --release --workspace --all-targets -- -D warnings
           cargo test --locked --release --workspace
+      - name: Exercise takeover, handback and observation on disposable calendars
+        if: ${{ !inputs.signing && (matrix.target == 'aarch64-apple-darwin' || runner.os == 'Windows' || matrix.target == 'x86_64-unknown-linux-gnu') }}
+        shell: bash
+        run: |
+          cargo install --locked --offline --path crates/cli --features disposable-providers --target-dir target --root fixture-cli
+          fixture=fixture-cli/bin/synthesis-calendar-sync
+          provider=outlook
+          if [[ "$RUNNER_OS" == Windows ]]; then fixture="$fixture.exe"; provider=google; fi
+          if [[ "$RUNNER_OS" == Linux ]]; then provider=icloud; fi
+          mkdir -p captures
+          python -B tests/disposable/failover.py --binary "$fixture" --interrupt-provider "$provider" --retries 3 --report captures/failover.json
       - name: Build release binaries
         env:
           SCS_GOOGLE_CLIENT_ID: ${{ vars.SCS_GOOGLE_CLIENT_ID }}
@@ -216,5 +227,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.target }}
-          path: captures/*.png
+          path: |
+            captures/*.png
+            captures/failover.json
           if-no-files-found: error

@@ -2,7 +2,12 @@
 #[path = "engine_tests.rs"]
 mod verification;
 
-use crate::{Viewer, route_value, store::Store};
+use crate::{
+    Viewer,
+    coordination::{self, Intent, Kind, Lease},
+    migration, route_value,
+    store::Store,
+};
 use anyhow::{Context, Result, ensure};
 use calendar_sync_core::{
     Action, Change, Decision, Policy, Route, Tracked, model::Model, reconcile, rows,
@@ -10,7 +15,7 @@ use calendar_sync_core::{
 use calendar_sync_providers::{Audience, Event, Mirror, Provider, Receipt, Window};
 use chrono::{Days, Utc};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 fn window() -> Window {
@@ -26,14 +31,14 @@ fn window() -> Window {
             .and_utc(),
     }
 }
-fn destination(store: &Store, route: &Route) -> Result<(Provider, Audience)> {
+fn destination(store: &Store, route: &Route, write: bool) -> Result<(Provider, Audience)> {
     let api = Provider::open(&store.provider_account(&route.to.account)?)?;
     let cal = api
         .calendars()?
         .into_iter()
         .find(|c| c.id == route.to.calendar)
         .context("Destination calendar is no longer visible")?;
-    ensure!(cal.writable, "Destination calendar is read-only");
+    ensure!(!write || cal.writable, "Destination calendar is read-only");
     Ok((api, cal.audience))
 }
 struct SourceSnapshots {
@@ -105,6 +110,22 @@ fn projection(
         decisions[event.id.as_str()].clone()
     })
 }
+fn migration_holds(
+    store: &Store,
+    route: &Route,
+    source: &[Event],
+    dest: &[Event],
+    changes: &mut Vec<Change>,
+) -> Result<usize> {
+    let ids = migration::coverage(store, route, source, dest)?.hold;
+    let keys: BTreeSet<_> = ids
+        .iter()
+        .map(|id| format!("scs1-{}-{}", route.id, route.source_ref(id)))
+        .collect();
+    let count = changes.len();
+    changes.retain(|c| !keys.contains(&c.mirror.key));
+    Ok(count - changes.len())
+}
 fn read_preview(
     store: &Store,
     route: &Route,
@@ -113,19 +134,22 @@ fn read_preview(
     sources: &mut SourceSnapshots,
 ) -> Result<Value> {
     let w = sources.window.clone();
-    let (api, audience) = destination(store, route)?;
+    let (api, audience) = destination(store, route, false)?;
     let source = sources.source(store, route)?;
     let dest = api.events(&route.to.calendar, &w)?;
-    let changes = projection(store, route, &audience, &source, &dest, &w, model)?;
+    let mut changes = projection(store, route, &audience, &source, &dest, &w, model)?;
+    let held = migration_holds(store, route, &source, &dest, &mut changes)?;
     if let Some(viewer) = viewer {
-        return Ok(viewer_projection(&changes, viewer));
+        let mut result = viewer_projection(&changes, viewer);
+        result["held_for_migration"] = json!(held);
+        return Ok(result);
     }
     let digest = route.approval(&audience)?;
     let token = store.preview_receipt(&route.id, &digest)?;
     Ok(
         json!({"route_id":route.id,"approval":token,"approval_valid_minutes":30,"window":w,
         "audience":audience,"rows":rows(route,&changes),"model":model.name,"enabled":route.enabled,
-        "possible_existing_blocks":existing_blocks(route,&source,&dest)}),
+        "held_for_migration":held,"possible_existing_blocks":existing_blocks(route,&source,&dest)}),
     )
 }
 fn existing_blocks(route: &Route, source: &[Event], destination: &[Event]) -> Vec<Value> {
@@ -198,7 +222,7 @@ pub fn preview(store: &Store, id: Option<&str>, viewer: Option<Viewer>) -> Resul
     Ok(json!({"routes":reports}))
 }
 pub fn enable(store: &Store, route: &Route, token: &str) -> Result<Value> {
-    let (_, audience) = destination(store, route)?;
+    let (_, audience) = destination(store, route, true)?;
     let mut r = route.clone();
     let digest = r.approval(&audience)?;
     store.consume_approval(&mut r, token, &digest)?;
@@ -206,99 +230,198 @@ pub fn enable(store: &Store, route: &Route, token: &str) -> Result<Value> {
 }
 
 trait Writer {
-    fn write(&self, dest: &str, mirror: &Mirror, previous: Option<&Receipt>) -> Result<Receipt>;
+    fn guard(&mut self, guard: Rc<dyn Fn() -> Result<()>>);
+    fn write(&self, dest: &str, m: &Mirror, previous: Option<&Receipt>) -> Result<Receipt>;
     fn delete(&self, dest: &str, key: &str, previous: &Receipt) -> Result<()>;
+    fn redact(&self, dest: &str, key: &str, previous: &Receipt) -> Result<Option<Receipt>>;
+    fn lookup(&self, dest: &str, key: &str, previous: Option<&Receipt>) -> Result<Option<Event>>;
 }
 impl Writer for Provider {
+    fn guard(&mut self, guard: Rc<dyn Fn() -> Result<()>>) {
+        self.set_write_guard(guard)
+    }
     fn write(&self, dest: &str, m: &Mirror, r: Option<&Receipt>) -> Result<Receipt> {
         self.put(dest, m, r)
     }
     fn delete(&self, dest: &str, key: &str, r: &Receipt) -> Result<()> {
         self.remove(dest, key, r)
     }
+    fn redact(&self, dest: &str, key: &str, r: &Receipt) -> Result<Option<Receipt>> {
+        Provider::redact(self, dest, key, r)
+    }
+    fn lookup(&self, dest: &str, key: &str, r: Option<&Receipt>) -> Result<Option<Event>> {
+        self.lookup_owned(dest, key, r)
+    }
 }
-fn apply(store: &Store, route: &Route, dest: &impl Writer, changes: &[Change]) -> Result<()> {
+fn recover(
+    store: &Store,
+    route: &Route,
+    api: &impl Writer,
+    lease: &Lease,
+) -> Result<BTreeSet<String>> {
+    let mut unresolved = BTreeSet::new();
+    let journal = lease.journal(&route.id)?;
+    for removed in journal.removed {
+        store.forget(&route.id, &removed)?;
+    }
+    for item in journal.confirmed {
+        store.remember(&route.id, &item)?;
+    }
+    for pending in journal.pending {
+        if !pending.issued {
+            lease.release_unsent(&pending)?;
+            continue;
+        }
+        let key = &pending.intent.mirror.key;
+        let mut event = api.lookup(&route.to.calendar, key, pending.intent.previous.as_ref())?;
+        let replaced = event.is_none()
+            && pending.intent.previous.is_some()
+            && matches!(pending.intent.kind, Kind::Put);
+        if replaced {
+            event = api.lookup(&route.to.calendar, key, None)?;
+        }
+        let proof = event.map(coordination::witness).transpose()?;
+        if !coordination::proves(&pending.intent, proof.as_ref(), replaced) {
+            unresolved.insert(key.clone());
+            continue;
+        }
+        lease.recover(&pending, proof.clone(), replaced)?;
+        if let Some(t) = proof {
+            store.remember(&route.id, &t)?
+        } else {
+            store.forget(&route.id, key)?;
+        }
+    }
+    Ok(unresolved)
+}
+fn apply(
+    store: &Store,
+    route: &Route,
+    dest: &mut impl Writer,
+    changes: &[Change],
+    lease: &Lease,
+) -> Result<()> {
     for item in changes {
         let previous = item.previous.as_ref();
-        let receipt = match item.action {
-            Action::Keep => previous
-                .context("Expected the observed mirror revision")?
-                .clone(),
-            Action::Create | Action::Update => {
-                dest.write(&route.to.calendar, &item.mirror, previous)?
-            }
-            Action::Remove => {
-                dest.delete(
-                    &route.to.calendar,
-                    &item.mirror.key,
-                    previous.context("Missing ownership receipt")?,
-                )?;
-                store.forget(&route.id, &item.mirror.key)?;
-                continue;
-            }
+        if item.action == Action::Keep {
+            let t = Tracked {
+                mirror: item.mirror.clone(),
+                receipt: previous.context("Missing observed mirror receipt")?.clone(),
+            };
+            lease.adopt(&route.id, &t)?;
+            store.remember(&route.id, &t)?;
+            continue;
+        }
+        let kind = if item.action == Action::Remove {
+            Kind::Delete
+        } else {
+            Kind::Put
         };
-        store.remember(
-            &route.id,
-            &Tracked {
+        let op = lease.reserve(Intent {
+            route: route.id.clone(),
+            mirror: item.mirror.clone(),
+            previous: previous.cloned(),
+            kind,
+        })?;
+        dest.guard(op.guard());
+        if item.action == Action::Remove {
+            op.observed(dest.delete(
+                &route.to.calendar,
+                &item.mirror.key,
+                previous.context("Missing ownership receipt")?,
+            ))?;
+            op.finish(None)?;
+            store.forget(&route.id, &item.mirror.key)?;
+        } else {
+            let receipt = op.observed(dest.write(&route.to.calendar, &item.mirror, previous))?;
+            let t = Tracked {
                 mirror: item.mirror.clone(),
                 receipt,
-            },
-        )?;
+            };
+            op.finish(Some(t.clone()))?;
+            store.remember(&route.id, &t)?;
+        }
     }
     Ok(())
 }
-fn redact(store: &Store, route: &Route, api: &Provider, dest: &mut Vec<Event>) -> Result<()> {
-    // A lost or widened sharing grant cannot leave rich titles on known
-    // blocks while a source is inaccessible. Do not change the occupied time.
+fn redact_tracked(
+    store: &Store,
+    route: &Route,
+    api: &mut impl Writer,
+    lease: &Lease,
+    mut t: Tracked,
+) -> Result<Option<Receipt>> {
+    t.mirror.title = "Busy".into();
+    let key = t.mirror.key.clone();
+    let op = lease.reserve(Intent {
+        route: route.id.clone(),
+        mirror: t.mirror.clone(),
+        previous: Some(t.receipt.clone()),
+        kind: Kind::Redact,
+    })?;
+    api.guard(op.guard());
+    let receipt = op.observed(api.redact(&route.to.calendar, &key, &t.receipt))?;
+    if let Some(ref receipt) = receipt {
+        t.receipt = receipt.clone();
+        op.finish(Some(t.clone()))?;
+        store.remember(&route.id, &t)?;
+    } else {
+        op.finish(None)?;
+        store.forget(&route.id, &key)?;
+    }
+    Ok(receipt)
+}
+fn redact(
+    store: &Store,
+    route: &Route,
+    api: &mut impl Writer,
+    dest: &mut Vec<Event>,
+    lease: &Lease,
+    held: &BTreeSet<String>,
+) -> Result<()> {
     let mut outstanding = store.tracked(&route.id)?;
     let prefix = format!("scs1-{}-", route.id);
-    let mut disappeared = std::collections::HashSet::new();
+    let mut disappeared = BTreeSet::new();
     for event in dest.iter_mut() {
-        if let Some(key) = event.mirror_key.as_ref().filter(|k| k.starts_with(&prefix)) {
+        if let Some(key) = event
+            .mirror_key
+            .as_ref()
+            .filter(|key| key.starts_with(&prefix))
+        {
             outstanding.remove(key);
-            if event.title == "Busy" {
+            if event.title == "Busy" || held.contains(key) {
                 continue;
             }
-            let previous = Receipt {
-                id: event.remote_id.clone(),
-                etag: event.etag.clone().context("Missing destination revision")?,
+            let t = Tracked {
+                receipt: Receipt {
+                    id: event.remote_id.clone(),
+                    etag: event.etag.clone().context("Missing destination revision")?,
+                },
+                mirror: Mirror {
+                    key: key.clone(),
+                    span: event.span.clone(),
+                    title: "Busy".into(),
+                    mobile_link: event.mobile_link.clone(),
+                },
             };
-            let mirror = Mirror {
-                mobile_link: event.mobile_link.clone(),
-                key: key.clone(),
-                title: "Busy".into(),
-                span: event.span.clone(),
-            };
-            if let Some(receipt) = api.redact(&route.to.calendar, key, &previous)? {
-                event.title = mirror.title.clone();
-                event.etag = Some(receipt.etag.clone());
-                store.remember(&route.id, &Tracked { mirror, receipt })?;
+            if let Some(receipt) = redact_tracked(store, route, api, lease, t)? {
+                event.title = "Busy".into();
+                event.etag = Some(receipt.etag);
             } else {
                 disappeared.insert(key.clone());
-                store.forget(&route.id, key)?;
             }
         }
     }
-    dest.retain(|event| {
-        !event
-            .mirror_key
+    dest.retain(|e| {
+        !e.mirror_key
             .as_ref()
-            .is_some_and(|key| disappeared.contains(key))
+            .is_some_and(|k| disappeared.contains(k))
     });
-    // A remembered item outside the listing is never blindly re-created by
-    // an emergency downgrade. Its exact resource must still exist and be ours.
-    for mut t in outstanding
+    for t in outstanding
         .into_values()
-        .filter(|t| t.mirror.title != "Busy")
+        .filter(|t| t.mirror.title != "Busy" && !held.contains(&t.mirror.key))
     {
-        match api.redact(&route.to.calendar, &t.mirror.key, &t.receipt)? {
-            Some(receipt) => {
-                t.mirror.title = "Busy".into();
-                t.receipt = receipt;
-                store.remember(&route.id, &t)?;
-            }
-            None => store.forget(&route.id, &t.mirror.key)?,
-        }
+        redact_tracked(store, route, api, lease, t)?;
     }
     Ok(())
 }
@@ -315,19 +438,22 @@ fn sync_one(
     route: &Route,
     model: &mut Model,
     sources: &mut SourceSnapshots,
+    lease: &mut Lease,
 ) -> Result<Value> {
     ensure!(
         route.enabled,
         "This route is paused. Preview and enable it before syncing."
     );
     let w = sources.window.clone();
-    let (dest_api, audience) = destination(store, route)?;
+    let (mut dest_api, audience) = destination(store, route, true)?;
+    let held = recover(store, route, &dest_api, lease)?;
     let mut dest = dest_api.events(&route.to.calendar, &w)?;
     let mut effective = route.clone();
     let mut approval_changed = route.approved.as_deref() != Some(&route.approval(&audience)?);
     if approval_changed {
         suspend_rich_titles(store, &mut effective)?;
-        redact(store, route, &dest_api, &mut dest)?;
+        lease.refresh_policy(store)?;
+        redact(store, route, &mut dest_api, &mut dest, lease, &held)?;
     }
     let source = sources.source(store, route)?;
     let mut changes = projection(store, &effective, &audience, &source, &dest, &w, model)?;
@@ -338,15 +464,18 @@ fn sync_one(
             .iter()
             .any(|c| c.action != Action::Remove && c.mirror.title != "Busy")
     {
-        let (_, current) = destination(store, route)?;
+        let (_, current) = destination(store, route, true)?;
         if route.approved.as_deref() != Some(&route.approval(&current)?) {
             approval_changed = true;
             suspend_rich_titles(store, &mut effective)?;
-            redact(store, route, &dest_api, &mut dest)?;
+            lease.refresh_policy(store)?;
+            redact(store, route, &mut dest_api, &mut dest, lease, &held)?;
             changes = projection(store, &effective, &current, &source, &dest, &w, model)?;
         }
     }
-    apply(store, route, &dest_api, &changes)?;
+    let migration_held = migration_holds(store, route, &source, &dest, &mut changes)?;
+    changes.retain(|item| !held.contains(&item.mirror.key));
+    apply(store, route, &mut dest_api, &changes, lease)?;
     let mut counts = BTreeMap::from([("create", 0), ("update", 0), ("keep", 0), ("remove", 0)]);
     for c in &changes {
         let key = match c.action {
@@ -364,20 +493,84 @@ fn sync_one(
                 || c.status == "Uncertain classification"
         })
         .count();
-    let state = if approval_changed {
+    let state = if !held.is_empty() {
+        "pending_readback"
+    } else if approval_changed {
         "audience_changed"
     } else if fallback > 0 {
         "generic_fallback"
     } else {
         "current"
     };
-    let report =
-        json!({"route_id":route.id,"state":state,"counts":counts,"generic_fallback":fallback});
+    let report = json!({"route_id":route.id,"state":state,"counts":counts,"generic_fallback":fallback,"pending_readback":held.len(),"held_for_migration":migration_held});
     store.report(&route.id, state, &report)?;
     Ok(report)
 }
+pub fn settle_observation(store: &Store) -> Result<Value> {
+    let _lock = store.lock()?;
+    let status = coordination::status(store)?;
+    ensure!(
+        status["observing"] == true,
+        "Enable shared observation to verify outstanding operations without syncing"
+    );
+    passive(store, status)
+}
+fn passive(store: &Store, status: Value) -> Result<Value> {
+    let before = status["in_flight"].as_u64().unwrap_or(0);
+    if before == 0 || status["enrolled"] != true || status["observing"] != true {
+        return Ok(json!({"observation":true,"synced":[],"errors":[],"coordination":status}));
+    }
+    let observer = Lease::observer(store, &status)?;
+    let mut errors = Vec::new();
+    for route in store.routes()? {
+        let result = (|| -> Result<()> {
+            if observer.journal(&route.id)?.pending.is_empty() {
+                return Ok(());
+            }
+            let mut api = Provider::open(&store.provider_account(&route.to.account)?)?;
+            api.set_write_guard(Rc::new(|| {
+                anyhow::bail!("Shared observation forbids calendar mutations")
+            }));
+            recover(store, &route, &api, &observer)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            errors.push(json!({"route_id":route.id,"error":error.to_string()}));
+        }
+    }
+    let after = coordination::status(store)?;
+    Ok(
+        json!({"observation":true,"synced":[],"errors":errors,"settled":before.saturating_sub(after["in_flight"].as_u64().unwrap_or(before)),"coordination":after}),
+    )
+}
 pub fn sync(store: &Store, id: Option<&str>) -> Result<Value> {
     let _lock = store.lock()?;
+    if migration::observing(store)? {
+        return match coordination::status(store) {
+            Ok(status) => passive(store, status),
+            Err(e) => Ok(
+                json!({"synced":[],"errors":[],"observation":true,"authority_unavailable":e.to_string()}),
+            ),
+        };
+    }
+    let status = coordination::status(store)?;
+    if status["observing"] == true {
+        return passive(store, status);
+    }
+    if status["enrolled"] != true {
+        return Ok(
+            json!({"synced":[],"errors":[],"observation":status["observing"],"coordination":status}),
+        );
+    }
+    coordination::refresh_standby(store, &status)?;
+    if status["role"] == "standby"
+        && status["holder"].is_string()
+        && status["expires"].as_i64() > status["authority_time"].as_i64()
+    {
+        return Ok(
+            json!({"synced":[],"errors":[],"coordination":coordination::standby_present(store)?}),
+        );
+    }
     store.prune_cache()?;
     let routes = match id {
         Some(id) => vec![store.route(id)?],
@@ -390,8 +583,20 @@ pub fn sync(store: &Store, id: Option<&str>) -> Result<Value> {
     let mut complete = Vec::new();
     let mut sources = SourceSnapshots::new();
     let mut errors = Vec::new();
+    // A machine that also cannot reach the providers must not claim a failed-over lease.
+    // First grants and takeovers require the complete source and a writable destination for each direction.
+    if status["role"] != "writer" {
+        for route in &routes {
+            sources.source(store, route)?;
+            let (api, _) = destination(store, route, true)?;
+            api.events(&route.to.calendar, &sources.window)?;
+        }
+    }
+    let Some(mut lease) = Lease::acquire(store, &status)? else {
+        return Ok(json!({"synced":[],"errors":[],"coordination":coordination::status(store)?}));
+    };
     for route in routes {
-        match sync_one(store, &route, &mut model, &mut sources) {
+        match sync_one(store, &route, &mut model, &mut sources, &mut lease) {
             Ok(v) => complete.push(v),
             Err(e) => {
                 let last = e.to_string();
@@ -400,10 +605,25 @@ pub fn sync(store: &Store, id: Option<&str>) -> Result<Value> {
             }
         }
     }
+    let all = id.is_none() || store.routes()?.iter().filter(|r| r.enabled).count() == 1;
+    let coverage = errors.is_empty() && complete.iter().all(|v| v["state"] != "pending_readback");
+    lease.progress(all && !complete.is_empty(), all.then_some(coverage))?;
     Ok(json!({"synced":complete,"errors":errors}))
 }
 pub fn retire(store: &Store, route: &Route) -> Result<()> {
-    let (api, _) = destination(store, route)?;
+    // The route command holds Store::lock across retirement and local configuration deletion.
+    ensure!(
+        !migration::observing(store)?,
+        "Cannot retire mirrored blocks during observation"
+    );
+    let status = coordination::status(store)?;
+    let lease = Lease::acquire(store, &status)?
+        .context("Retiring mirrored blocks requires the elected sync computer")?;
+    let (mut api, _) = destination(store, route, true)?;
+    ensure!(
+        recover(store, route, &api, &lease)?.is_empty(),
+        "Retirement is waiting for exact provider readback"
+    );
     let w = window();
     let destination = api.events(&route.to.calendar, &w)?;
     let mut tracked = store.tracked(&route.id)?;
@@ -428,5 +648,5 @@ pub fn retire(store: &Store, route: &Route) -> Result<()> {
             status: "Remove route".into(),
         });
     }
-    apply(store, route, &api, &changes)
+    apply(store, route, &mut api, &changes, &lease)
 }

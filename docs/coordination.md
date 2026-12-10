@@ -1,0 +1,48 @@
+# Use a second computer for automatic takeover
+
+A new installation is a viewer. To let a second computer take over, both computers must reach the same independent authority. Choose an always-on machine you control that can stay online when either computer sleeps. Install the Calendar Sync CLI there and configure an OpenSSH host alias on both computers. Verify the server’s host key through a trusted channel. Test that the same remote user can run `synthesis-calendar-sync --version` without an interactive password prompt.
+
+On the first computer, run the following commands. Change the device name and SSH host alias to yours.
+
+```sh
+synthesis-calendar-sync coordination attach --device home --ssh calendar-authority
+synthesis-calendar-sync coordination enroll home
+```
+
+On the second computer, attach to that same SSH host and user.
+
+```sh
+synthesis-calendar-sync coordination attach --device travel --ssh calendar-authority
+```
+
+From the enrolled first computer, run `synthesis-calendar-sync coordination enroll travel`. Sign in to the same provider accounts on the second computer. Use the same local account names on both. Each device verifies the signed-in account's provider identity. Review the first computer's privacy settings and calendar directions before leaving observation and enabling a direction. An enrolled computer can retrieve the approved settings with `synthesis-calendar-sync coordination pull`. Its own observation preference still controls whether it participates. Install background sync on each computer that should check for takeover.
+
+## Watch progress and choose which computer continues
+
+`synthesis-calendar-sync coordination status` shows the current syncing computer, standbys, ownership generation, outstanding operations and the last completed coverage check. The authority measures lease expiry on its own clock. The default lease is 15 minutes. The first registration can choose a different window with `--lease-seconds`. Allow time for the scheduled interval and a full provider pass. After an expiry, an enrolled standby verifies provider access before taking over. A provider-wide outage leaves coverage delayed.
+
+When the previous computer returns, the current one keeps syncing. To keep the traveling computer and dismiss the choice, run `synthesis-calendar-sync coordination handback travel`. To return responsibility to the home computer, run `synthesis-calendar-sync coordination handback home`. A change of holder increments the generation and fences earlier workers. The service also records an outstanding choice when contenders race for ownership.
+
+If a provider accepted a write but lost its reply, the next worker checks the owned resource. It can resume once the resource proves the intended result. An uncertain operation remains pending across restarts and handbacks. Other keys can proceed. An authenticated refusal, such as a provider rejecting an expired credential, allows the operation to be attempted again after the underlying problem is resolved. The last full coverage check remains stale while a write is unsettled. Entering observation stops new sends. The authority shows already-issued requests under `in_flight` and reports `settling` while their outcome remains unknown. An enrolled device can run `synthesis-calendar-sync coordination settle` to verify those requests with read-only provider lookups. An ordinary sync in shared observation can perform the same check. The observation switch stays on.
+
+## What each machine stores
+
+Provider credentials stay on each enrolled computer. Approved directions, verified account identities, confirmed migration relationships, pending mirror operations and confirmed receipts are recorded on the authority. The journal encrypts policy snapshots, operation payloads and receipts with AES-256-GCM. Its database also contains device names, opaque mirror keys, generation numbers and timestamps used for election. Original event subjects and notes are excluded from the coordination protocol.
+
+The SSH connection uses the owner’s configured credentials, strict host-key verification and noninteractive authentication. Each device also has a separate random identity token. The authority stores its digest. A registered viewer needs an enrolled computer to authorize it as a standby after the first enrollment. Access to the authority host and its operating-system user is an administrative capability. Use a dedicated user and encrypted storage on that host. Restrict an SSH key to the fixed remote command `synthesis-calendar-sync --json coordination serve` when the same key does not need an interactive login.
+
+Back up the authority directory securely, including `authority.sqlite` and `authority-journal.key`, while the authority is stopped or using a consistent filesystem snapshot. A backup of the database alone cannot decrypt its journal. Protect the local device's data directory, which holds its independent token. Reusing the same directory on two computers would copy their identity. Each computer needs its own profile.
+
+For a single computer or a disposable test, `coordination attach --device home --local /absolute/authority-directory` starts the installed CLI as a separate process for each request. A directory on either laptop shares that laptop’s availability. For independent failover, use the SSH authority. Give each authority one live database on local storage and restore a backup only after all earlier authority instances are stopped.
+
+## Verify the SSH transport with invented calendars
+
+On macOS or Linux with the OpenSSH client and server installed, create a private test directory below your home directory. OpenSSH checks the ownership and permissions of the authorized-key file and its parent directories. From the repository root, run the rehearsal with the disposable-provider build.
+
+```sh
+cargo build --locked -p synthesis-calendar-sync --features disposable-providers
+mkdir -p -m 700 "$HOME/calendar-sync-tests"
+python3 -B tests/disposable/ssh_authority.py --binary target/debug/synthesis-calendar-sync --key-root "$HOME/calendar-sync-tests"
+```
+
+The rehearsal starts a loopback SSH server with fresh keys, an isolated client configuration, two app profiles and invented Google and Outlook calendars. It verifies a normal sync, rejection of a changed SSH host key, and read-only recovery while observation remains enabled after a worker loses a provider reply. It removes the temporary credentials and profiles when it finishes.
