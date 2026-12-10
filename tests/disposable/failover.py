@@ -79,12 +79,12 @@ class Device:
             )
         return json.loads(p.stdout or p.stderr)
 
-    def start(self, *command):
+    def start(self, *command, stdout=subprocess.PIPE):
         return subprocess.Popen(
             [*self.command, *command],
             stdin=subprocess.DEVNULL,
             env=self.env,
-            stdout=subprocess.PIPE,
+            stdout=stdout,
             stderr=subprocess.PIPE,
             text=True,
         )
@@ -101,6 +101,16 @@ def stop(process):
         except subprocess.TimeoutExpired:
             process.kill()
     return process.communicate(timeout=5)
+
+
+def completed_writer_poll(path):
+    with path.open(encoding="utf-8") as reports:
+        for line in reports:
+            if line.endswith("\n"):
+                report = json.loads(line)
+                if report.get("synced") or report.get("errors"):
+                    return report
+    return None
 
 
 def run(binary, root, server, repeat, fault_provider, transport="local"):
@@ -451,7 +461,9 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
     ]
     processes = []
     try:
-        watch = travel.start("watch", "--interval", "15")
+        watch_log = root / "travel-watch.jsonl"
+        with watch_log.open("w", encoding="utf-8") as output:
+            watch = travel.start("watch", "--interval", "15", stdout=output)
         processes.append(watch)
         worker = home.start("sync")
         processes.append(worker)
@@ -477,14 +489,21 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
             lost_receipt_id=remote_id,
         )
         until(
-            lambda: travel.state()["holder"] == "travel",
+            lambda: viewer.state()["holder"] == "travel",
             "Standby did not take over automatically",
         )
         takeover_seconds = round(time.monotonic() - interrupted_at, 2)
-        # Let the watch finish its first pass before driving repeated ambiguous readbacks.
-        until(
-            lambda: travel.state().get("pending", 0) >= 1,
-            "Expected a durable outstanding write",
+        # Home already left a pending write. Only Travel's completed report proves
+        # its watch is sleeping and can be stopped without interrupting a second send.
+        finished_poll = until(
+            lambda: completed_writer_poll(watch_log),
+            "Travel did not finish its first writer poll",
+        )
+        check(
+            not finished_poll["errors"]
+            and len(finished_poll["synced"]) == len(routes)
+            and any(row["pending_readback"] > 0 for row in finished_poll["synced"]),
+            f"Takeover poll did not reconcile the available routes: {finished_poll}",
         )
         stop(watch)
         step(
@@ -493,6 +512,7 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
             takeover_seconds=takeover_seconds,
             lease_seconds=9,
             poll_seconds=15,
+            completed_routes=len(finished_poll["synced"]),
         )
         full_poll_at = time.monotonic()
         travel_generation = travel.state()["generation"]
@@ -522,7 +542,8 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
             creates_for_interrupted_block=len(receipts),
         )
         server.invisible.discard(key)
-        travel.run("sync")
+        recovery = travel.run("sync")
+        check(not recovery["errors"], f"Recovery reported route errors: {recovery}")
         result = audit()
         check(
             len(owned(result)["outlook"]) == 2,
@@ -538,7 +559,7 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
         )
         check(
             travel.state()["pending"] == 0,
-            "Positive provider readback did not settle the missing receipt",
+            f"Positive provider readback did not settle the missing receipt: {recovery}",
         )
         stable = ids(result)
         labels = [
