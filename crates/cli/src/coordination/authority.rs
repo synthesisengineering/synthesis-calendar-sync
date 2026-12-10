@@ -524,7 +524,11 @@ pub(super) fn apply(
             let body: Vec<u8> =
                 tx.query_row("SELECT body FROM portable WHERE id=1", [], |r| r.get(0))?;
             let snapshot: Value = open(&key(dir, &tx)?, policy, body)?;
-            json!({"snapshot":snapshot,"policy":policy})
+            // The retirement witness, approved configuration and counts must all
+            // refer to one authenticated authority revision.
+            let confirmed: i64 =
+                tx.query_row("SELECT COUNT(*) FROM confirmed", [], |r| r.get(0))?;
+            json!({"snapshot":snapshot,"policy":policy,"status":status(&tx,&device,now)?,"confirmed_mirrors":confirmed})
         }
         Request::Claim {
             generation,

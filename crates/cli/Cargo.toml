@@ -9,6 +9,7 @@ description = "Local calendar availability, privacy-aware busy blocks and backgr
 
 [features]
 disposable-providers = ["calendar-sync-providers/disposable-providers"]
+google-coordination-pilot = ["calendar-sync-providers/google-coordination-pilot"]
 
 [dependencies]
 anyhow.workspace = true

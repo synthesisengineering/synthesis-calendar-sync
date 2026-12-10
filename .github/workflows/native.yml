@@ -78,6 +78,11 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --release --workspace --all-targets -- -D warnings
           cargo test --locked --release --workspace
+      - name: Check the Google coordination pilot with calendar access confined to fixtures
+        if: ${{ !inputs.signing && (matrix.target == 'aarch64-apple-darwin' || runner.os == 'Windows' || matrix.target == 'x86_64-unknown-linux-gnu') }}
+        shell: bash
+        run: |
+          cargo test --locked --release -p synthesis-calendar-sync -p calendar-sync-providers --features synthesis-calendar-sync/google-coordination-pilot
       - name: Exercise takeover, handback and observation on disposable calendars
         if: ${{ !inputs.signing && (matrix.target == 'aarch64-apple-darwin' || runner.os == 'Windows' || matrix.target == 'x86_64-unknown-linux-gnu') }}
         shell: bash
@@ -91,6 +96,13 @@ jobs:
           python -B tests/disposable/failover.py --binary "$fixture" --interrupt-provider "$provider" --retries 3 --report captures/failover.json
           python -B tests/disposable/failover.py --transport google --binary "$fixture" --interrupt-provider "$provider" --retries 3 --report captures/google-coordination.json
           python -B tests/disposable/google_dispatch.py --binary "$fixture" --report captures/google-dispatch.json
+      - name: Rehearse both Mac workers without a Google account or SSH host
+        if: ${{ !inputs.signing && matrix.target == 'aarch64-apple-darwin' }}
+        shell: bash
+        run: |
+          python -B tests/disposable/physical_pair.py rehearse --binary fixture-cli/bin/synthesis-calendar-sync --output captures/paired-fixture --tls --repeat
+          cargo build --locked --offline --release -p synthesis-calendar-sync
+          python -B tests/disposable/pilot_transition.py --binary fixture-cli/bin/synthesis-calendar-sync --standard-binary target/release/synthesis-calendar-sync
       - name: Build release binaries
         env:
           SCS_GOOGLE_CLIENT_ID: ${{ vars.SCS_GOOGLE_CLIENT_ID }}
@@ -234,4 +246,7 @@ jobs:
             captures/failover.json
             captures/google-coordination.json
             captures/google-dispatch.json
+            captures/paired-fixture/result.json
+            captures/paired-fixture/mutual-tls.json
+            captures/paired-fixture/same-enrollment/result.json
           if-no-files-found: error

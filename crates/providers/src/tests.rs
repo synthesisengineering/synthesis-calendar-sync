@@ -879,3 +879,160 @@ fn caldav_mobile_note_survives_line_folding_and_privacy_redaction() {
             .contains(&format!("DESCRIPTION:{line}"))
     );
 }
+
+#[cfg(any(
+    feature = "disposable-providers",
+    feature = "google-coordination-pilot"
+))]
+#[test]
+fn isolated_calendar_modes_never_start_account_authentication() {
+    let google = Account {
+        id: "invented-google".into(),
+        provider: ProviderKind::Google,
+    };
+    let outlook = Account {
+        id: "invented-outlook".into(),
+        provider: ProviderKind::Outlook,
+    };
+    let apple = Account {
+        id: "invented-icloud".into(),
+        provider: ProviderKind::Icloud,
+    };
+    fn reject_browser(_: &str) -> anyhow::Result<()> {
+        panic!("Calendar sign-in reached a browser callback")
+    }
+    for result in [
+        connect_oauth(&google, "unused", None, false, true, reject_browser),
+        connect_oauth(&outlook, "unused", None, true, false, reject_browser),
+        connect_icloud(&apple, "invented@example.invalid", "invented"),
+        authorize_readers(&outlook, true, reject_browser),
+        authorize_writes(&google, reject_browser),
+        disconnect(&apple),
+    ] {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("credential changes are disabled")
+        );
+    }
+}
+
+#[cfg(any(
+    feature = "disposable-providers",
+    feature = "google-coordination-pilot"
+))]
+#[test]
+fn isolated_calendars_contact_only_the_literal_loopback_service() {
+    const CHILD: &str = "SCS_TEST_ISOLATED_CALENDAR_TRANSPORT";
+    if let Ok(scenario) = std::env::var(CHILD) {
+        for (kind, prefix) in [
+            (ProviderKind::Google, "google"),
+            (ProviderKind::Outlook, "outlook"),
+            (ProviderKind::Icloud, "icloud"),
+        ] {
+            let account = Account {
+                id: prefix.into(),
+                provider: kind,
+            };
+            let api = Provider::open(&account);
+            if scenario == "invalid-port" {
+                assert!(api.is_err());
+                continue;
+            }
+            let api = api.unwrap();
+            assert_eq!(api.api.root.scheme(), "http");
+            assert_eq!(api.api.root.host_str(), Some("127.0.0.1"));
+            assert_eq!(api.api.root.path(), format!("/{prefix}/"));
+            let local = api.api.root.join("fixture").unwrap();
+            assert!(api.api.trusted(&local).is_ok());
+            for blocked in [
+                "https://calendar.example.invalid/events",
+                "http://localhost/events",
+                "http://127.0.0.1:1/events",
+            ] {
+                assert!(api.api.trusted(&Url::parse(blocked).unwrap()).is_err());
+            }
+            assert!(api.account_identity().unwrap().contains("invented"));
+            if kind == ProviderKind::Icloud {
+                // An authenticated CalDAV response cannot hand the fixture client another origin.
+                assert!(
+                    api.account_identity()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("loopback")
+                );
+            }
+        }
+        return;
+    }
+    let mut responses = vec![
+        json(json!({"id":"invented-google"})),
+        json(json!({"id":"invented-outlook"})),
+    ];
+    for href in ["/icloud/invented-principal/", "http://127.0.0.1:1/other/"] {
+        responses.push(raw(
+            207,
+            &multistat(&props(
+                "/icloud/",
+                &format!(
+                    "<D:current-user-principal><D:href>{href}</D:href></D:current-user-principal>"
+                ),
+            )),
+        ));
+    }
+    let server = Mock::new(ProviderKind::Google, responses);
+    let port = Url::parse(&server.root)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    for setting in [
+        None,
+        Some("0"),
+        Some("https://example.invalid"),
+        Some(&port),
+    ] {
+        let valid = setting == Some(&port);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "tests::isolated_calendars_contact_only_the_literal_loopback_service",
+            ])
+            .env(CHILD, if valid { "check" } else { "invalid-port" })
+            .env_remove("SCS_DISPOSABLE_PORT")
+            .env("SCS_DISPOSABLE_WORKER", "pilot-device")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "");
+        if let Some(port) = setting {
+            child.env("SCS_DISPOSABLE_PORT", port);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    let requests = server.done();
+    assert_eq!(requests[0].path, "/google/users/me/calendarList/primary");
+    assert!(requests[1].path.starts_with("/outlook/me?"));
+    assert!(
+        requests[2..]
+            .iter()
+            .all(|r| r.path == "/icloud/" && r.method == "PROPFIND")
+    );
+    for request in &requests {
+        assert_eq!(request.header("x-fixture-device"), Some("pilot-device"));
+    }
+    for request in &requests[..2] {
+        assert_eq!(request.header("Authorization"), Some("Bearer disposable"));
+    }
+    assert!(
+        requests[2]
+            .header("Authorization")
+            .unwrap()
+            .starts_with("Basic ")
+    );
+}

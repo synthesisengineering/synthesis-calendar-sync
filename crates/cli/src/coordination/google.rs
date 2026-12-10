@@ -37,6 +37,17 @@ fn hash_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 impl Binding {
+    pub(super) fn group_fingerprint(&self) -> String {
+        fingerprint(&["google-coordination-group-v1", &self.owner, &self.document])
+    }
+    #[cfg(any(
+        feature = "google-coordination-pilot",
+        feature = "disposable-providers"
+    ))]
+    pub(super) fn matches_profile(&self, store: &Store) -> Result<bool> {
+        Ok(self.vault == vault(store)?
+            && get(store, "google_coord_owner")?.as_deref() == Some(self.owner.as_str()))
+    }
     fn verify(&self) -> Result<Vec<u8>> {
         ensure!(
             id_ok(&self.document) && hash_ok(&self.owner) && hash_ok(&self.vault),
@@ -106,6 +117,7 @@ pub(super) fn sign_in(
     store: &Store,
     client_id: Option<String>,
     secret_stdin: bool,
+    manual_browser: bool,
 ) -> Result<Value> {
     let _lock = store.lock()?;
     ensure!(
@@ -113,8 +125,17 @@ pub(super) fn sign_in(
         "This profile already uses another coordination option"
     );
     let vault = vault(store)?;
+    let launch = |url: &str| {
+        if manual_browser {
+            use std::io::Write;
+            writeln!(io::stderr().lock(), "{url}")?;
+            Ok(())
+        } else {
+            crate::open_auth_browser(url)
+        }
+    };
     if client_id.is_none() && !secret_stdin && signed_in(store)? {
-        api::reconnect(&vault, crate::open_auth_browser)?;
+        api::reconnect(&vault, launch)?;
     } else {
         let default = option_env!("SCS_GOOGLE_CLIENT_ID").filter(|s| !s.is_empty());
         let id=client_id.as_deref().or(default).filter(|s|!s.is_empty()).context("This build needs a Google desktop OAuth client ID. Enter the ID from the app registration with Drive and Docs enabled.")?;
@@ -122,7 +143,7 @@ pub(super) fn sign_in(
         let secret = entered
             .as_deref()
             .or(option_env!("SCS_GOOGLE_DESKTOP_SECRET").filter(|_| Some(id) == default));
-        api::sign_in(&vault, id, secret, crate::open_auth_browser)?;
+        api::sign_in(&vault, id, secret, launch)?;
     }
     let account = owner(&Documents::open(&vault)?)?;
     ensure!(

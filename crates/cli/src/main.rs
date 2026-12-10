@@ -2,6 +2,7 @@ mod agenda;
 mod coordination;
 mod engine;
 mod migration;
+mod pilot;
 mod portable;
 mod service;
 mod store;
@@ -12,7 +13,7 @@ use calendar_sync_core::{
     model::{MODELS, Model},
     sample::demo,
 };
-use calendar_sync_providers::{Account, Provider, ProviderKind};
+use calendar_sync_providers::{Account, BUILD_MODE, BuildMode, Provider, ProviderKind};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 pub(crate) use portable::{import_config, portable_config};
 use serde_json::{Value, json};
@@ -40,6 +41,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Finish a retired two-computer calendar pilot on this computer.
+    Pilot {
+        #[command(subcommand)]
+        action: pilot::Command,
+    },
     /// Manage the sync computer, authorized standbys and the independent ownership service.
     Coordination {
         #[command(subcommand)]
@@ -495,6 +501,7 @@ fn valid_source_ref(value: &str) -> Result<()> {
     );
     Ok(())
 }
+
 fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     match command {
         Command::Agenda {
@@ -519,6 +526,12 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         }
         _ => {}
     }
+    ensure!(
+        (BUILD_MODE != BuildMode::GoogleCoordinationPilot
+            && !matches!(command, Command::Pilot { .. }))
+            || dir.is_some(),
+        "Use --data-dir with a dedicated physical pilot profile"
+    );
     let dir = match dir {
         Some(d) => d,
         None => directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
@@ -529,25 +542,38 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     // Registration belongs to the OS. A missing or unreadable calendar
     // database must not prevent a user from stopping the background job.
     if let Command::Service { command } = command {
+        ensure!(
+            BUILD_MODE != BuildMode::GoogleCoordinationPilot
+                || matches!(
+                    command,
+                    service::ServiceCommand::Status
+                        | service::ServiceCommand::Install { dry_run: true }
+                ),
+            "Use watch in the physical pilot profile. System background registration belongs to the installed product."
+        );
+        if matches!(command, service::ServiceCommand::Install { dry_run: false }) {
+            pilot::check_service_profile(&dir, BUILD_MODE)?;
+        }
         return service::run(&dir, command);
     }
-    let s = Store::open(&dir)?;
-    if cfg!(feature = "disposable-providers")
-        && matches!(
-            &command,
-            Command::Connect { .. }
-                | Command::Disconnect { .. }
-                | Command::AuthorizeReaders { .. }
-                | Command::AuthorizeWrites { .. }
-        )
-    {
-        anyhow::bail!("Disposable builds use invented accounts supplied by the test harness.");
+    if let Command::Pilot { action } = command {
+        return pilot::run(&dir, BUILD_MODE, action);
+    }
+    let (_profile_lock, s) = pilot::open(&dir, BUILD_MODE)?;
+    if matches!(
+        &command,
+        Command::Connect { .. }
+            | Command::Disconnect { .. }
+            | Command::AuthorizeReaders { .. }
+            | Command::AuthorizeWrites { .. }
+    ) {
+        calendar_sync_providers::require_calendar_credentials()?;
     }
     match command {
         Command::Coordination { command } => coordination::run(&s, command),
         Command::Migration { action } => migration::run(&s, action),
         Command::Status => Ok(
-            json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?,"disposable_providers":cfg!(feature="disposable-providers"),
+            json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?,"build_mode":BUILD_MODE,"disposable_calendars":BUILD_MODE.disposable_calendars(),"disposable_providers":BUILD_MODE == BuildMode::Disposable,
                 "migration":migration::status(&s)?,"coordination":coordination::status(&s).unwrap_or_else(|e|
                     json!({"role":"unknown","error":e.to_string()}))}),
         ),

@@ -36,6 +36,9 @@ pub enum Command {
         client_id: Option<String>,
         #[arg(long)]
         secret_stdin: bool,
+        /// Send the sign-in URL to stderr to open in a chosen browser on this computer.
+        #[arg(long)]
+        manual_browser: bool,
     },
     /// Create the private coordination group on the first computer.
     GoogleCreate {
@@ -203,6 +206,23 @@ fn digest(store: &Store) -> Result<String> {
 pub fn attached(store: &Store) -> Result<bool> {
     Ok(Client::load(store)?.is_some())
 }
+#[cfg(any(
+    feature = "google-coordination-pilot",
+    feature = "disposable-providers"
+))]
+pub(crate) fn retired_snapshot(store: &Store, group: &str, device: &str) -> Result<Value> {
+    let c = Client::load(store)?.context("This pilot has no enrolled Google device")?;
+    c.verify_google_retirement(store, group, device)?;
+    let response = c.call(Request::PullConfig)?;
+    let policy = response["policy"]
+        .as_str()
+        .context("Missing published pilot policy")?;
+    ensure!(
+        snapshot_digest(&response["snapshot"])? == policy && c.seen.as_deref() == Some(policy),
+        "Restore the published retirement configuration on this computer before transitioning."
+    );
+    Ok(response)
+}
 pub fn status(store: &Store) -> Result<Value> {
     match Client::load(store)? {
         Some(c) => c.status(),
@@ -270,7 +290,8 @@ pub fn run(store: &Store, command: Command) -> Result<Value> {
         Command::GoogleSignIn {
             client_id,
             secret_stdin,
-        } => google::sign_in(store, client_id, secret_stdin),
+            manual_browser,
+        } => google::sign_in(store, client_id, secret_stdin, manual_browser),
         Command::GoogleCreate {
             device,
             lease_seconds,
@@ -301,7 +322,8 @@ pub fn run(store: &Store, command: Command) -> Result<Value> {
             let client = Client::load(store)?;
             Ok(
                 json!({"attached":client.is_some(),"device":client.as_ref().map(|c|&c.device),
-                "transport":client.as_ref().map(Client::transport),"google_signed_in":google::signed_in(store)?}),
+                "transport":client.as_ref().map(Client::transport),"google_signed_in":google::signed_in(store)?,
+                "group_fingerprint":client.as_ref().and_then(Client::binding).map(google::Binding::group_fingerprint)}),
             )
         }
         Command::Status => status(store),
