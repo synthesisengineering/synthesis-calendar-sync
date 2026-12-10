@@ -1,7 +1,7 @@
 use crate::agenda::Agenda;
 use crate::client::{Job, Options, Reply, StartView, Worker, words};
 use crate::migration::{Devices, Migration};
-use crate::view::{self, Slot, card, field, list, muted, primary, title};
+use crate::view::{self, Slot, card, field, input, list, muted, primary, title};
 use eframe::egui::{self, Color32, Context, Frame, Margin, RichText, Ui};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -246,6 +246,14 @@ impl Desktop {
             self.devices.accept(reply.value);
             return;
         }
+        if matches!(reply.job, Job::DeviceProfile) {
+            self.devices.accept_profile(reply.value);
+            return;
+        }
+        if matches!(reply.job, Job::DevicePairCode) {
+            self.devices.accept_pair_code(reply.value);
+            return;
+        }
         if let Job::MigrationReview(key) = &reply.job {
             self.migration.accept(key, reply.value);
             return;
@@ -297,16 +305,27 @@ impl Desktop {
                 self.agenda.refresh();
                 self.refresh(ctx);
             }
-            Job::DeviceStatus => unreachable!(),
-            Job::DeviceChange => {
+            Job::DeviceStatus | Job::DeviceProfile | Job::DevicePairCode => unreachable!(),
+            job @ (Job::DeviceChange | Job::DeviceGoogleSignIn) => {
+                self.devices.refresh_after_change();
                 self.start(
                     ctx,
                     Job::DeviceStatus,
                     "Checking sync responsibility",
                     &["coordination", "status"],
                 );
+                self.start(
+                    ctx,
+                    Job::DeviceProfile,
+                    "Checking the saved device connection",
+                    &["coordination", "profile"],
+                );
                 self.refresh(ctx);
-                message = Some("Device choice recorded.".into());
+                message = Some(if job == Job::DeviceGoogleSignIn {
+                    "Google sign-in for device coordination completed.".into()
+                } else {
+                    "Device choice recorded.".into()
+                });
             }
             Job::Model => self.model = value,
             Job::SetupModel => {
@@ -470,6 +489,9 @@ impl Desktop {
                         (Tab::Health, "Sync health"),
                     ] {
                         if ui.selectable_label(self.selected == tab, label).clicked() {
+                            if self.selected == Tab::Devices && tab != Tab::Devices {
+                                self.devices.clear_private_fields();
+                            }
                             self.selected = tab;
                             self.notice = None;
                             if tab != Tab::Schedule {
@@ -1485,17 +1507,6 @@ fn route_end(v: &Value, key: &str) -> String {
                 .join(" / ")
         })
         .unwrap_or_default()
-}
-
-fn input(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool) {
-    let id = ui.label(label).id;
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .password(secret)
-            .hint_text(hint)
-            .desired_width(350.),
-    )
-    .labelled_by(id);
 }
 
 fn fields(ui: &mut Ui, v: &Value, depth: usize) {

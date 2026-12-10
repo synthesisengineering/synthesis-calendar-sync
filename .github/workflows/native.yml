@@ -89,6 +89,8 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then provider=icloud; fi
           mkdir -p captures
           python -B tests/disposable/failover.py --binary "$fixture" --interrupt-provider "$provider" --retries 3 --report captures/failover.json
+          python -B tests/disposable/failover.py --transport google --binary "$fixture" --interrupt-provider "$provider" --retries 3 --report captures/google-coordination.json
+          python -B tests/disposable/google_dispatch.py --binary "$fixture" --report captures/google-dispatch.json
       - name: Build release binaries
         env:
           SCS_GOOGLE_CLIENT_ID: ${{ vars.SCS_GOOGLE_CLIENT_ID }}
@@ -230,4 +232,6 @@ jobs:
           path: |
             captures/*.png
             captures/failover.json
+            captures/google-coordination.json
+            captures/google-dispatch.json
           if-no-files-found: error

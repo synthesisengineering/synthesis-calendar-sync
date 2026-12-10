@@ -86,7 +86,7 @@ fn retry_after_partial_writes_keeps_saved_identity() -> Result<()> {
         calls: Cell::new(0),
         guard: None,
     };
-    assert!(apply(&store, &route, &mut writer, &work, &lease).is_err());
+    assert!(apply(&store, &route, &mut writer, &work, &lease, &BTreeMap::new()).is_err());
     let mut tracked = store.tracked(&route.id)?;
     assert_eq!(tracked.len(), 1);
     let saved = tracked.remove(&work[0].mirror.key).unwrap();
@@ -110,8 +110,16 @@ fn retry_after_partial_writes_keeps_saved_identity() -> Result<()> {
     )?;
     assert_eq!(next[0].action, Action::Keep);
     assert_eq!(next[1].action, Action::Create);
-    assert!(recover(&reopened, &route, &writer, &lease)?.is_empty());
-    apply(&reopened, &route, &mut writer, &next, &lease)?;
+    let recovered = recover(&reopened, &route, &writer, &lease)?;
+    assert!(recovered.unresolved.is_empty());
+    apply(
+        &reopened,
+        &route,
+        &mut writer,
+        &next,
+        &lease,
+        &recovered.confirmed,
+    )?;
     assert_eq!(reopened.tracked(&route.id)?.len(), 2);
     Ok(())
 }

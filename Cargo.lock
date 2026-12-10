@@ -3795,11 +3795,13 @@ name = "synthesis-calendar-sync"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "calendar-sync-core",
  "calendar-sync-providers",
  "chrono",
  "clap",
  "directories",
+ "flate2",
  "fs2",
  "ring",
  "rpassword",

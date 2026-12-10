@@ -9,7 +9,8 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
@@ -66,6 +67,13 @@ class Device:
             timeout=180,
         )
         if ok and p.returncode:
+            if command[:2] in (
+                ("coordination", "google-pair-code"),
+                ("coordination", "google-join"),
+            ):
+                raise RuntimeError(
+                    f"{self.name} failed to complete the private pairing request"
+                )
             raise RuntimeError(
                 f"{self.name} {' '.join(command)}: {p.stdout} {p.stderr}"
             )
@@ -95,8 +103,12 @@ def stop(process):
     return process.communicate(timeout=5)
 
 
-def run(binary, root, server, repeat, fault_provider):
+def run(binary, root, server, repeat, fault_provider, transport="local"):
     opener = build_opener(ProxyHandler({}))
+
+    def documents():
+        with opener.open(server.root + "/audit/coordination", timeout=8) as response:
+            return json.load(response)
 
     def audit():
         with opener.open(server.root + "/audit", timeout=8) as response:
@@ -233,19 +245,104 @@ def run(binary, root, server, repeat, fault_provider):
         home.run("preview", family_route)["approval"],
     )
     travel.run("migration", "leave", "--confirm")
-    for device in profiles:
-        device.run(
-            "coordination",
-            "attach",
-            "--device",
-            device.name,
-            "--local",
-            str(root / "authority"),
-            "--lease-seconds",
-            "9",
+    google = transport == "google"
+    if google:
+        for device in profiles:
+            signed = device.run(
+                "coordination", "google-sign-in", "--client-id", "fixture"
+            )
+            check(
+                signed["google_signed_in"] and not signed["attached"],
+                "Sign-in must leave the profile unpaired",
+            )
+        created = home.run(
+            "coordination", "google-create", "--device", "home", "--lease-seconds", "9"
         )
+        check(
+            created["transport"] == "google" and "pairing_code" not in created,
+            "Creation disclosed a pairing key or did not attach Google",
+        )
+        code = home.run("coordination", "google-pair-code")["pairing_code"]
+        server.documents.sensitive.update((code, code.rsplit(".", 1)[-1]))
+        group, key = code.rsplit(".", 1)
+        wrong = group + "." + ("B" if key.startswith("A") else "A") + key[1:]
+        refused = viewer.run(
+            "coordination",
+            "google-join",
+            "--device",
+            viewer.name,
+            stdin=wrong,
+            ok=False,
+        )
+        check(
+            "error" in refused and not viewer.state()["attached"],
+            "An incorrect decryption key registered the viewer",
+        )
+        for device in (travel, viewer):
+            joined = device.run(
+                "coordination", "google-join", "--device", device.name, stdin=code
+            )
+            check(
+                joined["transport"] == "google"
+                and joined["role"] == "viewer"
+                and "pairing_code" not in joined,
+                "Joining must attach the device as a viewer and keep its key private",
+            )
+        refused = viewer.run("coordination", "google-pair-code", ok=False)
+        check(
+            "error" in refused and code not in json.dumps(refused),
+            "A viewer could reveal the group key",
+        )
+        del code
+        check(
+            documents()["files_created"] == 1 and not audit()["writes"],
+            "Pairing created duplicate documents or wrote a calendar",
+        )
+        step(
+            "Pair Home, Travel and a viewer through one private Google Doc",
+            home,
+            wrong_key_rejected=True,
+            viewer_reveal_rejected=True,
+            detail="Each profile signed in separately. Home created the document. The two other profiles supplied a pairing code through standard input.",
+        )
+    else:
+        for device in profiles:
+            device.run(
+                "coordination",
+                "attach",
+                "--device",
+                device.name,
+                "--local",
+                str(root / "authority"),
+                "--lease-seconds",
+                "9",
+            )
     home.run("coordination", "enroll", "home")
+    if google:
+        before_ambiguous = documents()
+        check(
+            not travel.state()["enrolled"],
+            "Expected an unregistered standby before testing the lost update",
+        )
+        server.documents.lose_reply_for = home.name
     home.run("coordination", "enroll", "travel")
+    if google:
+        recovered = documents()
+        check(
+            travel.state()["enrolled"] and len(recovered["lost_responses"]) == 1,
+            "The committed enrollment was not recovered",
+        )
+        check(
+            recovered["documents"][0]["revision"]
+            == before_ambiguous["documents"][0]["revision"] + 1,
+            "Recovery repeated a committed document update",
+        )
+        step(
+            "Read back a Google Doc revision after the server loses its reply",
+            travel,
+            document_receipt=recovered["lost_responses"][0],
+            detail="The document service committed standby enrollment and dropped its reply. Travel read back its enrollment after exactly one document change.",
+        )
     home.run("migration", "leave", "--confirm")
     travel.run("coordination", "pull")
     # Warm classification separately on the two worker profiles. These requests only read calendars.
@@ -255,7 +352,96 @@ def run(binary, root, server, repeat, fault_provider):
             len(device.run("route", "list")["routes"]) == len(directions),
             "Shared route import did not match",
         )
-    home.run("coordination", "claim")
+    if google:
+        baseline = home.state()["generation"]
+        server.documents.race_next_writes({"home", "travel"})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            contenders = [
+                pool.submit(device.run, "coordination", "claim")
+                for device in (home, travel)
+            ]
+            for job in contenders:
+                job.result(timeout=40)
+        election = [device.state() for device in (home, travel)]
+        votes = documents()
+        attempts = votes["contending_writes"]
+        check(
+            len(attempts) == 2 and len({a["required"] for a in attempts}) == 1,
+            "Contenders did not submit the same observed revision",
+        )
+        revision = attempts[0]["required"]
+        stale = [r for r in votes["stale_responses"] if r["required"] == revision]
+        check(
+            stale and {r["device"] for r in attempts} == {"home", "travel"},
+            "The service did not reject a stale contender",
+        )
+        check(
+            len({s["holder"] for s in election}) == 1
+            and sum(s["role"] == "writer" for s in election) == 1
+            and all(
+                s["generation"] == baseline + 1 and s["conflict"] for s in election
+            ),
+            "Competing processes did not converge on one chosen author and one recorded conflict",
+        )
+        step(
+            "Two computers request the same revision and one becomes writer",
+            home,
+            contested_revision=revision,
+            refused=stale,
+            detail="Home and Travel each submitted the same required document revision. Google rejected the stale update. Both computers then reported one writer and a pending owner choice.",
+        )
+        home.run("coordination", "handback", "home")
+        before = documents()
+        writes = audit()["writes"]
+        server.documents.online = False
+        try:
+            home.run("sync", ok=False)
+            travel.run("sync", ok=False)
+            check(
+                audit()["writes"] == writes,
+                "A worker sent a calendar mutation during the Google Doc outage",
+            )
+        finally:
+            server.documents.online = True
+        outage = documents()["rejected_during_outage"]
+        check(
+            outage.get("home") and outage.get("travel"),
+            "Both computers must encounter the document outage",
+        )
+        server.documents.visible = False
+        try:
+            missing = home.run(
+                "coordination",
+                "google-create",
+                "--device",
+                "home",
+                "--lease-seconds",
+                "9",
+                ok=False,
+            )
+            check(
+                "error" in missing,
+                "Returning to a missing paired document incorrectly succeeded",
+            )
+            home.run("sync", ok=False)
+        finally:
+            server.documents.visible = True
+        after = documents()
+        check(
+            after["documents"] == before["documents"]
+            and after["files_created"] == 1
+            and audit()["writes"] == writes,
+            "A missing or offline Google document caused a second group or a calendar mutation",
+        )
+        step(
+            "An offline or missing Google Doc holds both computers",
+            home,
+            refused_during_outage=outage,
+            additional_writes=0,
+            detail="Both workers reached the unavailable document service. Calendar logs recorded zero mutations. Repeating setup on the paired Home computer reused its binding after the original document became visible again.",
+        )
+    else:
+        home.run("coordination", "claim")
     check(home.state()["holder"] == "home", "Home did not acquire ownership")
     check(viewer.state()["role"] == "viewer", "A new viewer could elect itself")
     step("Home is the sync computer; Travel is an enrolled standby", home)
@@ -486,11 +672,27 @@ def run(binary, root, server, repeat, fault_provider):
             "A peer wrote after shared observation",
         )
         step("Shared observation stops both computers", home, additional_writes=0)
+        evidence = {}
+        if google:
+            evidence = documents()
+            check(
+                evidence["privacy_failures"] == 0
+                and evidence["envelopes_with_distinct_nonces"]
+                == sum(evidence["applied_by_device"].values()),
+                "The wire history exposed event or key material, or reused a document nonce",
+            )
+            check(
+                evidence["documents"][0]["revision"]
+                == 1 + sum(evidence["applied_by_device"].values()),
+                "Document revision accounting did not match its independent write log",
+            )
         return {
             "date": DAY,
             "test_calendar_service": "Loopback Google, Outlook and CalDAV HTTP fixtures",
             "workers": "Separate Rust CLI processes and private profiles on one computer",
             "approval": "Disposable calendars only",
+            "coordination_transport": transport,
+            "google_coordination": evidence if google else None,
             "interrupted_provider": fault_provider,
             "takeover_seconds": takeover_seconds,
             "steps": steps,
@@ -511,6 +713,17 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--retries", type=int, default=100)
+    parser.add_argument("--transport", choices=("local", "google"), default="local")
+    parser.add_argument(
+        "--profiles",
+        type=Path,
+        help="Retain the invented profiles in this empty directory",
+    )
+    parser.add_argument(
+        "--capture-desktop",
+        type=Path,
+        help="Capture the connected Home window with a desktop app installed beside this disposable CLI",
+    )
     parser.add_argument(
         "--interrupt-provider",
         choices=["google", "icloud", "outlook"],
@@ -521,14 +734,55 @@ def main():
     server = Calendars()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        with tempfile.TemporaryDirectory(prefix="calendar-device-proof-") as root:
+        with ExitStack() as stack:
+            if args.profiles:
+                root = args.profiles.resolve()
+                root.mkdir(parents=True, exist_ok=True)
+                check(
+                    not any(root.iterdir()),
+                    "Choose an empty directory for disposable profiles",
+                )
+            else:
+                root = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix="calendar-device-proof-")
+                    )
+                )
             result = run(
                 args.binary.resolve(),
-                Path(root),
+                root,
                 server,
                 args.retries,
                 args.interrupt_provider,
+                args.transport,
             )
+            if args.capture_desktop:
+                desktop = args.capture_desktop.resolve()
+                binary = args.binary.resolve()
+                check(
+                    desktop.with_name(binary.name).samefile(binary),
+                    "Install this desktop app beside the same disposable CLI",
+                )
+                screenshot = args.report.with_name(args.report.stem + "-home.png")
+                subprocess.run(
+                    [
+                        str(desktop),
+                        "--data-dir",
+                        str(root / "home"),
+                        "--view",
+                        "devices",
+                        "--screenshot",
+                        str(screenshot),
+                    ],
+                    env=dict(
+                        os.environ,
+                        SCS_DISPOSABLE_PORT=str(server.server_port),
+                        SCS_DISPOSABLE_WORKER="home",
+                    ),
+                    check=True,
+                    timeout=125,
+                )
+                result["desktop_screenshot"] = screenshot.name
             args.report.write_text(
                 json.dumps(result, indent=2) + "\n", encoding="utf-8"
             )

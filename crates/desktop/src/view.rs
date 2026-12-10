@@ -47,6 +47,17 @@ pub fn muted(ui: &mut Ui, text: impl Into<String>) {
     ui.label(RichText::new(text).color(MUTED));
 }
 
+pub fn input(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool) {
+    let id = ui.label(label).id;
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .password(secret)
+            .hint_text(hint)
+            .desired_width(350.),
+    )
+    .labelled_by(id);
+}
+
 pub fn title(ui: &mut Ui, text: &str, hint: &str) {
     ui.heading(RichText::new(text).size(34.).strong());
     muted(ui, hint);

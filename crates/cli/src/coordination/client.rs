@@ -1,4 +1,4 @@
-use super::{Envelope, Request, authority};
+use super::{Envelope, Request, authority, google};
 use crate::store::Store;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -41,18 +41,20 @@ pub(super) fn private_file(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn database(store: &Store) -> Result<Connection> {
-    let path = store.dir.join("device-coordination.sqlite");
+pub(super) fn database(dir: &Path) -> Result<Connection> {
+    let path = dir.join("device-coordination.sqlite");
     private_file(&path)?;
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS local_profile(id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL, seen TEXT);")?;
+    db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS local_profile(id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL, seen TEXT);
+    CREATE TABLE IF NOT EXISTS unsent_google(document TEXT NOT NULL,operation TEXT PRIMARY KEY,key TEXT NOT NULL,token TEXT NOT NULL,generation INTEGER NOT NULL);")?;
     Ok(db)
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 enum Transport {
     Local(PathBuf),
     Ssh(String),
+    Google(google::Binding),
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Client {
@@ -61,6 +63,8 @@ pub(super) struct Client {
     transport: Transport,
     #[serde(skip)]
     pub seen: Option<String>,
+    #[serde(skip)]
+    dir: PathBuf,
 }
 impl Client {
     #[cfg(test)]
@@ -70,6 +74,7 @@ impl Client {
             secret: authority::nonce()?,
             transport: Transport::Local(path.to_path_buf()),
             seen: None,
+            dir: PathBuf::new(),
         })
     }
     pub fn attach(
@@ -109,13 +114,14 @@ impl Client {
             _ => bail!("Choose one authority transport"),
         };
         // Persist the identity first so an interrupted registration can be retried with the same secret.
-        let db = database(store)?;
+        let db = database(&store.dir)?;
         let tx = db.unchecked_transaction()?;
         let proposed = Self {
             device: device.clone(),
             secret: authority::nonce()?,
             transport: transport.clone(),
             seen: None,
+            dir: store.dir.clone(),
         };
         tx.execute(
             "INSERT OR IGNORE INTO local_profile(id,settings) VALUES(1,?1)",
@@ -125,7 +131,8 @@ impl Client {
             tx.query_row("SELECT settings FROM local_profile WHERE id=1", [], |r| {
                 r.get(0)
             })?;
-        let c: Self = serde_json::from_str(&text)?;
+        let mut c: Self = serde_json::from_str(&text)?;
+        c.dir = store.dir.clone();
         ensure!(
             c.transport == transport && c.device == device,
             "This profile already has a different device or authority"
@@ -137,7 +144,7 @@ impl Client {
         if !store.dir.join("device-coordination.sqlite").try_exists()? {
             return Ok(None);
         }
-        let db = database(store)?;
+        let db = database(&store.dir)?;
         let row: Option<(String, Option<String>)> = db
             .query_row(
                 "SELECT settings,seen FROM local_profile WHERE id=1",
@@ -148,12 +155,76 @@ impl Client {
         row.map(|(text, seen)| {
             let mut client: Self = serde_json::from_str(&text)?;
             client.seen = seen;
+            client.dir = store.dir.clone();
             Ok(client)
         })
         .transpose()
     }
+    pub fn google_candidate(
+        store: &Store,
+        device: &str,
+        secret: &str,
+        binding: google::Binding,
+    ) -> Self {
+        Self {
+            device: device.to_owned(),
+            secret: secret.to_owned(),
+            transport: Transport::Google(binding),
+            dir: store.dir.clone(),
+            seen: None,
+        }
+    }
+    pub fn install(&self) -> Result<()> {
+        let db = database(&self.dir)?;
+        let saved = serde_json::to_string(self)?;
+        db.execute(
+            "INSERT OR IGNORE INTO local_profile(id,settings) VALUES(1,?1)",
+            [&saved],
+        )?;
+        let actual: String =
+            db.query_row("SELECT settings FROM local_profile WHERE id=1", [], |r| {
+                r.get(0)
+            })?;
+        ensure!(
+            actual == saved,
+            "This profile is already attached to another device or authority"
+        );
+        Ok(())
+    }
+    pub fn binding(&self) -> Option<&google::Binding> {
+        match &self.transport {
+            Transport::Google(b) => Some(b),
+            _ => None,
+        }
+    }
+    pub fn transport(&self) -> &'static str {
+        match self.transport {
+            Transport::Local(_) => "local",
+            Transport::Ssh(_) => "ssh",
+            Transport::Google(_) => "google",
+        }
+    }
+    pub fn status(&self) -> Result<Value> {
+        let mut result = self.call(Request::Status)?;
+        result["transport"] = Value::from(self.transport());
+        result["can_pair"] =
+            Value::from(self.binding().is_some() && result["can_configure"] == true);
+        result["google_signed_in"] = Value::from(self.binding().is_some());
+        Ok(result)
+    }
+    pub fn google_register(&self, seconds: u32) -> Result<Value> {
+        google::call(
+            &self.dir,
+            self.binding().context("Expected Google coordination")?,
+            Envelope {
+                device: self.device.clone(),
+                secret: self.secret.clone(),
+                request: Request::Register { seconds },
+            },
+        )
+    }
     pub fn remember_policy(&self, store: &Store, policy: Option<&str>) -> Result<()> {
-        database(store)?.execute(
+        database(&store.dir)?.execute(
             "UPDATE local_profile SET seen=?1 WHERE id=1",
             params![policy],
         )?;
@@ -170,6 +241,7 @@ impl Client {
             return authority::handle(path, envelope);
         }
         let mut cmd = match &self.transport {
+            Transport::Google(binding) => return google::call(&self.dir, binding, envelope),
             Transport::Local(path) => {
                 let mut c = Command::new(std::env::current_exe()?);
                 c.arg("--json")

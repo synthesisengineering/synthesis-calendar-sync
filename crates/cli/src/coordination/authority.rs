@@ -22,7 +22,7 @@ pub(super) fn name(name: &str) -> Result<()> {
     );
     Ok(())
 }
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -32,7 +32,16 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 pub(super) fn nonce() -> Result<String> {
     Ok(random::<32>()?.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn key(dir: &Path, tx: &Transaction<'_>) -> Result<aead::LessSafeKey> {
+// Local and SSH authorities seal individual SQLite records. The Google authority
+// holds SQLite only in memory and authenticates and encrypts the entire snapshot.
+enum JournalCipher {
+    Local(Box<aead::LessSafeKey>),
+    EncryptedSnapshot,
+}
+fn key(dir: Option<&Path>, tx: &Transaction<'_>) -> Result<JournalCipher> {
+    let Some(dir) = dir else {
+        return Ok(JournalCipher::EncryptedSnapshot);
+    };
     let path = dir.join("authority-journal.key");
     if !path.try_exists()? {
         let records: i64 = tx.query_row(
@@ -56,14 +65,17 @@ fn key(dir: &Path, tx: &Transaction<'_>) -> Result<aead::LessSafeKey> {
         file.sync_all()?;
     }
     private_file(&path)?;
-    Ok(aead::LessSafeKey::new(
+    Ok(JournalCipher::Local(Box::new(aead::LessSafeKey::new(
         aead::UnboundKey::new(&aead::AES_256_GCM, &fs::read(path)?)
             .map_err(|_| anyhow::anyhow!("Invalid authority journal key"))?,
-    ))
+    ))))
 }
-fn seal<T: Serialize>(key: &aead::LessSafeKey, identity: &str, value: &T) -> Result<Vec<u8>> {
-    let nonce = random::<12>()?;
+fn seal<T: Serialize>(key: &JournalCipher, identity: &str, value: &T) -> Result<Vec<u8>> {
     let mut data = serde_json::to_vec(value)?;
+    let JournalCipher::Local(key) = key else {
+        return Ok(data);
+    };
+    let nonce = random::<12>()?;
     key.seal_in_place_append_tag(
         aead::Nonce::assume_unique_for_key(nonce),
         aead::Aad::from(identity.as_bytes()),
@@ -74,11 +86,10 @@ fn seal<T: Serialize>(key: &aead::LessSafeKey, identity: &str, value: &T) -> Res
     out.extend(data);
     Ok(out)
 }
-fn open<T: DeserializeOwned>(
-    key: &aead::LessSafeKey,
-    identity: &str,
-    mut data: Vec<u8>,
-) -> Result<T> {
+fn open<T: DeserializeOwned>(key: &JournalCipher, identity: &str, mut data: Vec<u8>) -> Result<T> {
+    let JournalCipher::Local(key) = key else {
+        return Ok(serde_json::from_slice(&data)?);
+    };
     ensure!(data.len() >= 28, "Truncated encrypted authority record");
     let nonce = aead::Nonce::try_assume_unique_for_key(&data[..12])
         .map_err(|_| anyhow::anyhow!("Invalid journal nonce"))?;
@@ -210,7 +221,7 @@ fn can_publish(
 }
 fn inspect(
     tx: &Transaction<'_>,
-    cipher: &aead::LessSafeKey,
+    cipher: &JournalCipher,
     key: &str,
     token: &str,
 ) -> Result<Pending> {
@@ -231,7 +242,7 @@ fn inspect(
 }
 fn track(
     tx: &Transaction<'_>,
-    cipher: &aead::LessSafeKey,
+    cipher: &JournalCipher,
     route: &str,
     key: &str,
     result: Option<&Tracked>,
@@ -305,17 +316,14 @@ pub(super) fn handle(dir: &Path, envelope: Envelope) -> Result<Value> {
     handle_at(dir, envelope, None)
 }
 fn handle_at(dir: &Path, envelope: Envelope, clock: Option<i64>) -> Result<Value> {
-    let Envelope {
-        device,
-        secret,
-        request,
-    } = envelope;
-    name(&device)?;
-    valid_policy(&secret)?;
     let db_path = dir.join("authority.sqlite");
     private_file(&db_path)?;
     let mut db = Connection::open(db_path)?;
     db.busy_timeout(Duration::from_secs(5))?;
+    initialize(&db)?;
+    apply(&mut db, Some(dir), envelope, clock)
+}
+pub(super) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS leadership(id INTEGER PRIMARY KEY CHECK(id=1),holder TEXT,generation INTEGER NOT NULL DEFAULT 0,expires INTEGER NOT NULL DEFAULT 0,last_progress INTEGER,gap_since INTEGER,last_gap_seconds INTEGER,conflict TEXT,policy TEXT,observing INTEGER NOT NULL DEFAULT 1,seconds INTEGER NOT NULL,clock_floor INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS devices(name TEXT PRIMARY KEY,identity TEXT NOT NULL,enrolled INTEGER NOT NULL DEFAULT 0);
@@ -324,10 +332,26 @@ fn handle_at(dir: &Path, envelope: Envelope, clock: Option<i64>) -> Result<Value
     CREATE TABLE IF NOT EXISTS portable(id INTEGER PRIMARY KEY CHECK(id=1),body BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS ownership_review(id INTEGER PRIMARY KEY CHECK(id=1),previous TEXT,suppressed INTEGER);
     CREATE TABLE IF NOT EXISTS pending_policy(key TEXT PRIMARY KEY,policy TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS dispatch_proofs(token TEXT PRIMARY KEY,operation TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tombstones(key TEXT PRIMARY KEY,route TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS pending_route ON pending(route);
     CREATE TABLE IF NOT EXISTS confirmed(key TEXT PRIMARY KEY,route TEXT NOT NULL,body BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS confirmed_route ON confirmed(route);")?;
+    Ok(())
+}
+pub(super) fn apply(
+    db: &mut Connection,
+    dir: Option<&Path>,
+    envelope: Envelope,
+    clock: Option<i64>,
+) -> Result<Value> {
+    let Envelope {
+        device,
+        secret,
+        request,
+    } = envelope;
+    name(&device)?;
+    valid_policy(&secret)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let hash = fingerprint(&["device-auth-v1", &secret]);
     if let Request::Register { seconds } = request {
@@ -362,6 +386,7 @@ fn handle_at(dir: &Path, envelope: Envelope, clock: Option<i64>) -> Result<Value
     )?;
     tx.execute("UPDATE leadership SET clock_floor=?1,gap_since=CASE WHEN observing=0 AND holder IS NOT NULL AND expires<=?1 THEN COALESCE(gap_since,expires) ELSE gap_since END WHERE id=1",[now])?;
     let s = state(&tx)?;
+    let provider_progress = matches!(request, Request::Finish { .. } | Request::Recover { .. });
     let data = match request {
         Request::Register { .. } | Request::Status => status(&tx, &device, now)?,
         Request::Enroll { name: target } => {
@@ -522,7 +547,7 @@ fn handle_at(dir: &Path, envelope: Envelope, clock: Option<i64>) -> Result<Value
                         "INSERT OR REPLACE INTO policy_owner VALUES(1,?1)",
                         [&device],
                     )?;
-                    tx.execute("UPDATE leadership SET holder=?1,generation=generation+1,expires=?2 WHERE id=1",params![device,now+s.seconds])?;
+                    tx.execute("UPDATE leadership SET holder=?1,generation=generation+1,expires=?2,conflict=NULL WHERE id=1",params![device,now+s.seconds])?;
                 } else if s.holder.as_deref() != Some(&device)
                     && (explicit || generation != s.generation)
                     && !tx.query_row(
@@ -703,7 +728,16 @@ fn handle_at(dir: &Path, envelope: Envelope, clock: Option<i64>) -> Result<Value
             Value::Null
         }
     };
+    // A large initial catch-up can span several leases. Only a verified provider
+    // result extends an active writer here; unsuccessful lookups never do.
+    if provider_progress && !s.observing {
+        tx.execute(
+            "UPDATE leadership SET expires=?1 WHERE id=1 AND holder=?2",
+            params![now + s.seconds, device],
+        )?;
+    }
     tx.execute("DELETE FROM pending_policy WHERE NOT EXISTS(SELECT 1 FROM pending WHERE pending.key=pending_policy.key)",[])?;
+    tx.execute("DELETE FROM dispatch_proofs WHERE NOT EXISTS(SELECT 1 FROM pending WHERE pending.token=dispatch_proofs.token)",[])?;
     tx.commit()?;
     Ok(data)
 }

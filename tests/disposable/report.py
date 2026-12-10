@@ -7,8 +7,13 @@ from pathlib import Path
 
 
 def render(reports, output):
+    transports = {r.get("coordination_transport", "local") for r in reports}
+    if len(transports) != 1:
+        raise ValueError(
+            "Render each coordination transport as a separate walkthrough."
+        )
     runs = {r["interrupted_provider"]: r for r in reports}
-    primary = runs["outlook"]
+    primary = runs.get("outlook", reports[0])
     steps = primary["steps"]
     cells = "".join(
         "<tr><th>"
@@ -34,12 +39,32 @@ def render(reports, output):
         if key in runs
     )
     template = Path(__file__).with_name("walkthrough.html").read_text(encoding="utf-8")
+    google = primary.get("google_coordination")
+    title = "When the home Mac goes offline"
+    introduction = "Two independent worker profiles ran on one Mac. The home worker stopped after a test calendar saved a block. Follow the traveling worker through takeover, recovery and handback."
+    verification = ""
+    if google:
+        title = "Home and Travel share a private Google Doc"
+        introduction = "Three independent profiles used an invented Google account and a loopback Drive and Docs service. Follow the two sync computers through a document outage, a contested edit and calendar recovery. Browser consent on a real Google account is a separate pilot check."
+        verification = (
+            "<section><h2>What the Google document service recorded</h2>"
+            f"<p>Created documents: {google['files_created']}. "
+            f"Encrypted updates with distinct nonces: {google['envelopes_with_distinct_nonces']}. "
+            f"Stale revision rejections: {len(google['stale_responses'])}. "
+            f"Committed updates with a deliberately lost reply: {len(google['lost_responses'])}.</p>"
+            "<details><summary>Independent document revision log</summary><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>"
+            + html.escape(json.dumps(google, indent=2))
+            + "</pre></details></section>"
+        )
     rendered = (
         template.replace("@@TRACE@@", trace)
         .replace("@@OPTIONS@@", options)
         .replace("@@ROWS@@", cells)
         .replace("@@PROOFS@@", proofs)
         .replace("@@ATTEMPTS@@", str(attempts))
+        .replace("@@TITLE@@", html.escape(title))
+        .replace("@@INTRO@@", html.escape(introduction))
+        .replace("@@COORDINATION@@", verification)
     )
     output.write_text(rendered, encoding="utf-8")
 
