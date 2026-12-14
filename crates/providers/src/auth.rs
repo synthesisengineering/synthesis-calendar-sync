@@ -400,6 +400,14 @@ pub(super) struct BrowserCode {
     pub verifier: String,
 }
 
+fn browser_window(scope: &str) -> Duration {
+    if scope == crate::google_coordination::DRIVE_FILE {
+        crate::google_coordination::SIGN_IN_WINDOW
+    } else {
+        Duration::from_secs(240)
+    }
+}
+
 pub(super) fn browser_code(
     kind: ProviderKind,
     authorize: &str,
@@ -440,7 +448,7 @@ pub(super) fn browser_code(
             .append_pair("include_granted_scopes", "false");
     }
     open_browser(url.as_str())?;
-    let deadline = Instant::now() + Duration::from_secs(240);
+    let deadline = Instant::now() + browser_window(scope);
     let code = wait_for_return(listener, &state, &redirect, deadline)?;
     Ok(BrowserCode {
         code,
@@ -586,6 +594,20 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::thread;
+
+    #[test]
+    fn longer_device_approval_window_is_confined_to_drive_sign_in() {
+        assert_eq!(
+            browser_window(crate::google_coordination::DRIVE_FILE).as_secs(),
+            900
+        );
+        for provider in [ProviderKind::Google, ProviderKind::Outlook] {
+            assert_eq!(
+                browser_window(service(provider).unwrap().scope).as_secs(),
+                240
+            );
+        }
+    }
 
     #[test]
     fn idle_browser_does_not_extend_the_authorization_deadline() {

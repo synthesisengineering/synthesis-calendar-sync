@@ -342,6 +342,7 @@ pub fn run(store: &Store, command: Command) -> Result<Value> {
             Ok(
                 json!({"attached":client.is_some(),"device":client.as_ref().map(|c|&c.device),
                 "transport":client.as_ref().map(Client::transport),"google_signed_in":google::signed_in(store)?,
+                "google_sign_in_seconds":calendar_sync_providers::google_coordination::SIGN_IN_WINDOW.as_secs(),
                 "group_fingerprint":client.as_ref().and_then(Client::binding).map(google::Binding::group_fingerprint)}),
             )
         }
