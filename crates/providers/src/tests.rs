@@ -350,6 +350,52 @@ fn partial_source_never_becomes_a_successful_empty_snapshot() {
 }
 
 #[test]
+fn invented_destination_blocks_carry_guidance_in_the_native_title() {
+    for kind in [ProviderKind::Google, ProviderKind::Outlook] {
+        let google = kind == ProviderKind::Google;
+        let title = if google { "summary" } else { "subject" };
+        let list = if google { "items" } else { "value" };
+        for approved in [
+            "Please ask before booking",
+            "Focus time — may book over",
+            "Busy",
+        ] {
+            let mut block = mirror();
+            block.title = approved.into();
+            let mut destination = if google { gevent() } else { mevent() };
+            destination[title] = json!(approved);
+            let server = Mock::new(
+                kind,
+                vec![
+                    json(json!({list:[]})),
+                    json(destination.clone()),
+                    json(json!({list:[destination]})),
+                ],
+            );
+            server.provider.put("dest", &block, None).unwrap();
+            let read = server.provider.events("dest", &window()).unwrap();
+            let calls = server.done();
+            assert_eq!(calls[1].method, "POST");
+            let sent = calls[1].json();
+            assert_eq!(sent[title], approved);
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].title, approved);
+            assert_eq!(read[0].span, block.span);
+            assert!(!read[0].free);
+            for key in ["attendees", "description", "location", "body"] {
+                assert!(sent.get(key).is_none());
+            }
+            if google {
+                assert_eq!(sent["transparency"], "opaque");
+                assert!(calls[1].path.contains("sendUpdates=none"));
+            } else {
+                assert_eq!(sent["showAs"], "busy");
+            }
+        }
+    }
+}
+
+#[test]
 fn both_cloud_providers_create_recover_and_adopt_without_duplicate() {
     for kind in [ProviderKind::Google, ProviderKind::Outlook] {
         let g = kind == ProviderKind::Google;

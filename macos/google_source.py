@@ -51,12 +51,22 @@ def freebusy(text, start, end):
     return windows
 
 
-def events(text, account, start, end, now, windows):
+def review_stamp(key, item):
+    # Bind the decision to the provider occurrence and what was actually inspected.
+    return digest("review-v1\0" + key + "\0" + item)
+
+
+def events(text, account, start, end, now, windows, reviewed=None):
     header, *blocks = text.rstrip().split('\n- "')
     require(header.strip().casefold().endswith("from calendar 'primary' for " + account.casefold() + ":"))
     count = re.search(r"\b(\d+) events? from calendar", header)
     require(count and int(count[1]) == len(blocks) and 0 < len(blocks) < 500)
-    result = {"sourceCount": len(blocks), "copies": 0, "inactive": 0, "review": 0, "rows": [], "held": []}
+    decisions = {} if reviewed is None else reviewed
+    require(isinstance(decisions, dict) and len(decisions) <= 500 and
+            all(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x)
+                for pair in decisions.items() for x in pair))
+    result = {"sourceCount": len(blocks), "copies": 0, "inactive": 0, "review": 0,
+              "applied": [], "covered": 0, "rows": [], "held": []}
     records, keys = [], set()
     for item in blocks:
         times = re.match(r'(.*?)" \(Starts: (\S+)(?: \[[^\]\n]*\])?, Ends: ([^\s)]+)(?: \[[^\]\n]*\])?\)\n  Description:', item, re.S)
@@ -78,8 +88,10 @@ def events(text, account, start, end, now, windows):
                 or any(token in item.casefold() for token in ("notion calendar", "calendar.notion.", "cron.com/calendar",
                     "synthesis-calendar-sync", "synthesis calendar sync", "x-synthesis", "synced from", "blocked by",
                     "calendarbridge", "onecal.io", "reclaim.ai/")))
-        records.append((key, int(a.timestamp()), int(b.timestamp()), day, copy))
-    for key, a, b, day, copy in records:
+        accepted = decisions.get(key) == review_stamp(key, item)
+        records.append((key, int(a.timestamp()), int(b.timestamp()), day, copy, accepted))
+    confirmed = []
+    for key, a, b, day, copy, accepted in records:
         if b <= now:
             result["inactive"] += 1
         elif copy:
@@ -87,12 +99,30 @@ def events(text, account, start, end, now, windows):
             result["held"].append(key)
         elif not any(l <= max(a, start.timestamp()) and min(b, end.timestamp()) <= r for l, r in windows):
             result["inactive"] += 1
-        elif any(k != key and s < b and t > a for k, s, t, _, _ in records):
-            # The connector can't say which of overlapping events accounts for busy time.
-            result["review"] += 1
-            result["held"].append(key)
+        elif any(k != key and s < b and t > a for k, s, t, *_ in records):
+            # Combined availability cannot identify an original. Require explicit evidence
+            # for every non-copy sharing the time before partitioning it.
+            if accepted and not day and all(is_copy or (approved and not all_day)
+                    for k, s, t, all_day, is_copy, approved in records if s < b and t > a):
+                confirmed.append((a, -b, key))
+            else:
+                result["review"] += 1
+                result["held"].append(key)
         else:
             result["rows"].append(dict(key=key, uid=key, period=dict(start=a, end=b, day=day)))
+    # Earliest start wins shared minutes. Keep the original occurrence key for
+    # any suffix. Adjacent appointments remain separate. Never expand a slot.
+    through = None
+    for a, negative_end, key in sorted(confirmed):
+        b = -negative_end
+        result["applied"].append(key)
+        left = a if through is None else max(through, a)
+        if left >= b:
+            result["covered"] += 1
+            result["held"].append(key)
+            continue
+        result["rows"].append(dict(key=key, uid=key, period=dict(start=left, end=b, day=False)))
+        through = b
     return result
 
 
@@ -107,7 +137,8 @@ def fetch(request):
     source = query(client, "get_events", dict(common, calendar_id="primary", detailed=True,
                                            single_events=True, max_results=500))
     busy = query(client, "query_freebusy", dict(common, calendar_ids=["primary"]))
-    return events(source, account, start, end, request["now"], freebusy(busy, start, end))
+    return events(source, account, start, end, request["now"], freebusy(busy, start, end),
+                  request.get("reviewed"))
 
 
 if __name__ == "__main__":

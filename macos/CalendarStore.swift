@@ -19,7 +19,8 @@ struct Connector: Codable {
 private struct Imported: Decodable {
     let rows: [Original]
     let held: [String]
-    let sourceCount, copies, inactive, review: Int
+    let sourceCount, copies, inactive, review, covered: Int
+    let applied: [String]
 }
 
 struct Snapshot {
@@ -27,6 +28,8 @@ struct Snapshot {
     var held = Set<String>()
     var targets = [Target]()
     var sourceCount = 0, copies = 0, inactive = 0, unidentified = 0
+    var applied = Set<String>()
+    var coveredBySource = 0
     var destinationEvents = [String: EKEvent]()
 }
 
@@ -86,14 +89,14 @@ final class Reader {
         end = limit
     }
 
-    func readGoogle() throws {
+    func readGoogle(reviewed: [String: String]) throws {
         guard let connector = route.connector else { return }
         guard hash("google-primary/" + connector.account) == route.sourceName,
               route.source == String(route.sourceName.prefix(32)),
               let script = Bundle.main.url(forResource: "google_source", withExtension: "py") else { throw Stop.identity }
         let request: [String: Any] = ["account": connector.account, "checksum": connector.checksum,
             "client": connector.client, "start": Int64(begin.timeIntervalSince1970),
-            "end": Int64(end.timeIntervalSince1970), "now": now, "zone": route.zone]
+            "end": Int64(end.timeIntervalSince1970), "now": now, "zone": route.zone, "reviewed": reviewed]
         let process = Process()
         let input = Pipe(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12")
@@ -108,7 +111,8 @@ final class Reader {
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw Stop.incomplete }
         let response = try JSONDecoder().decode(Imported.self, from: data)
-        guard response.sourceCount == response.copies + response.inactive + response.review + response.rows.count,
+        guard response.sourceCount == response.copies + response.inactive + response.review + response.covered + response.rows.count,
+              response.covered <= response.applied.count, Set(response.applied).isSubset(of: Set(reviewed.keys)),
               response.rows.allSatisfy({ $0.key.count == 64 && $0.period.end > now &&
                                          $0.period.start < Int64(end.timeIntervalSince1970) }) else { throw Stop.incomplete }
         imported = response
@@ -141,6 +145,8 @@ final class Reader {
             result.copies = imported.copies
             result.inactive = imported.inactive
             result.unidentified = imported.review
+            result.applied = Set(imported.applied)
+            result.coveredBySource = imported.covered
         }
         for event in store.events(matching: range) {
             guard let cal = event.calendar else { throw Stop.identity }

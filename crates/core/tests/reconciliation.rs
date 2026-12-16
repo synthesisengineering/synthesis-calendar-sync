@@ -140,6 +140,30 @@ fn unrelated_mirrors_declines_free_time_and_confirmed_legacy_holds_are_excluded(
     Ok(())
 }
 #[test]
+fn destination_guidance_requires_every_title_reader_to_be_approved() {
+    let mut policy = route().policy;
+    let wider = Audience::Readers(vec!["coordinator".into(), "additional-reader".into()]);
+    for (category, title) in [
+        (
+            Category::Family,
+            "Family commitment — please ask before booking",
+        ),
+        (Category::Focus, "Focus time — may book over"),
+    ] {
+        assert_eq!(policy.title(category, &audience()), title);
+        for restricted in [Audience::Readers(vec![]), Audience::Unknown, wider.clone()] {
+            assert_eq!(policy.title(category, &restricted), "Busy");
+        }
+    }
+    policy.reason_readers.clear();
+    assert_eq!(
+        policy.title(Category::Family, &audience()),
+        "Please ask before booking"
+    );
+    assert_eq!(policy.title(Category::Focus, &audience()), "May book over");
+}
+
+#[test]
 fn audience_and_model_failure_cannot_upgrade_a_title() -> Result<()> {
     let mut r = route();
     let all = [

@@ -12,6 +12,16 @@ The agent has distinct permission, preview, first, enable, sync and pause operat
 
 The private ledger binds an original occurrence to its destination identifiers and last verified interval. An in-flight write is recorded before saving. Resolve an interrupted operation by inspecting the destination and its original receipt. Never discard a ledger to force a replay or claim an entry by matching time. Unverified edits, changed destination labels, ambiguous ownership or unexpectedly large batches stop the pass. Cancellation of a future block needs repeated evidence at least ten minutes apart. A held source cannot trigger deletion. Pause stops further writes and retains the blocks already made.
 
+## Reviewing overlapping Google entries
+
+The Google connector holds overlaps for individual review. Combined free/busy cannot identify which event reserves the time. Check the organizer, the series and independent occurrences, availability, invitation response and evidence of existing mirrors before choosing an original. Never treat a matching time as proof of ownership.
+
+The developer workflow accepts an owner-only file named `review-batch.json` in the route directory. It contains the ledger's `routeHash` and a `stamps` dictionary. Its keys are the same hashed account and occurrence identities used by the reader. Its values come from `review_stamp(key, item)` on the exact reviewed connector records. Keep it and the ledger on the device. The file never contains raw event data.
+
+Use `preview-review` on the enabled route and check the proposed times and counts. Only `apply-review` with the matching digest can activate those decisions. A review batch can add at most 12 blocks, with no moves or removals. A changed record cannot reuse its stamp. The agent retains the accepted decisions in its ledger. Archive the batch after verifying the results. Ordinary sync ignores the staging file.
+
+For overlapping approved originals, the earliest start covers shared minutes. The next occurrence reserves only its uncovered remainder. A contained event needs no extra block. The originals retain their separate identities. A changed record with an unresolved overlap needs another review. A generic placeholder, an unavailable source, a free event or an expired event cannot gain eligibility from a review.
+
 ## Verification
 
 PlanTests.swift runs against Plan.swift using invented appointments and no EventKit connection. test_google_source.py covers the local connector format and incomplete responses offline. Building the app has no effect on the user’s calendars or login items.

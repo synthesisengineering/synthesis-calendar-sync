@@ -9,6 +9,7 @@ struct Ledger: Codable {
     var enabled = false
     var pending: String?
     var receipts = [String: Receipt]()
+    var reviewed: [String: String]?
     var lastRead: Int64 = 0
     var lastCount = 0
 }
@@ -22,6 +23,7 @@ struct Report: Codable {
     var proposed = 0, moves = 0, retirements = 0, delayed = 0, targetCount = 0
     var created = 0, updated = 0, retired = 0, verified = 0
     var digest: String?
+    var reviewed: Int?
     var verifiedSources = 0
 }
 
@@ -52,12 +54,15 @@ private func update(_ r: inout Report, _ reader: Reader, _ ledger: inout Ledger,
     r.inactive = x.inactive
     r.review = x.unidentified + plan.review
     r.kept = plan.kept
-    r.covered = plan.covered
+    r.covered = plan.covered + x.coveredBySource
+    r.reviewed = x.applied.count
     r.proposed = plan.changes.filter { $0.kind == .create }.count
     r.moves = plan.changes.filter { $0.kind == .move }.count
     r.retirements = plan.changes.filter { $0.kind == .retire }.count
     r.delayed = plan.missing
-    r.digest = hash(routeHash + plan.fingerprint + String(r.targetCount) + "/" + String(r.total))
+    let reviews = try encoder.encode(ledger.reviewed ?? [:])
+    r.digest = hash(routeHash + hash(reviews.base64EncodedString()) + plan.fingerprint +
+                    String(r.targetCount) + "/" + String(r.total))
     return plan
 }
 
@@ -91,10 +96,42 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
     }
     guard report.mode != "sync" || state.enabled else { throw Stop.paused }
     guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { throw Stop.access }
+    let reviewing = report.mode == "preview-review" || report.mode == "apply-review"
+    var added = Set<String>()
+    if reviewing {
+        struct Batch: Decodable { let routeHash: String; let stamps: [String: String] }
+        let url = root.appendingPathComponent("review-batch.json")
+        let info = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard state.enabled, route.connector != nil, state.pending == nil,
+              url.resolvingSymlinksInPath().path == url.path, info[.type] as? FileAttributeType == .typeRegular,
+              (info[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+              (info[.posixPermissions] as? NSNumber)?.intValue == 0o600,
+              (info[.size] as? NSNumber)?.intValue ?? Int.max < 100_000 else { throw Stop.configuration }
+        let batch = try JSONDecoder().decode(Batch.self, from: Data(contentsOf: url))
+        guard batch.routeHash == pin, !batch.stamps.isEmpty else { throw Stop.identity }
+        var active = state.reviewed ?? [:]
+        for (key, stamp) in batch.stamps {
+            guard active[key] == nil, state.receipts[key] == nil else { throw Stop.conflict }
+            active[key] = stamp
+            added.insert(key)
+        }
+        state.reviewed = active
+    }
     let reader = try Reader(route: route, now: report.at)
     reader.store.refreshSourcesIfNecessary()
-    try reader.readGoogle()
+    try reader.readGoogle(reviewed: state.reviewed ?? [:])
     let plan = try update(&report, reader, &state, pin)
+    if reviewing {
+        let snapshot = try reader.snapshot()
+        guard added.isSubset(of: snapshot.applied), report.delayed == 0,
+              plan.changes.allSatisfy({ $0.kind == .create && added.contains($0.key) }),
+              report.proposed <= 12, report.total >= state.lastCount / 2,
+              plan.changes.allSatisfy({ change in
+                  !snapshot.targets.contains { $0.busy && $0.period.overlaps(change.period) }
+              }) else { throw Stop.changed }
+        if report.mode == "preview-review" { return }
+        guard args.count == 2, args.last == report.digest else { throw Stop.changed }
+    }
     if report.mode == "preview" { return }
     let activation = report.mode == "first" || report.mode == "enable"
     if activation {
@@ -103,7 +140,7 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
         if report.mode == "first" {
             guard report.proposed > 0, state.receipts.isEmpty, plan.changes.first?.kind == .create else { throw Stop.changed }
         }
-    } else {
+    } else if !reviewing {
         guard report.mode == "sync", state.enabled, args.count == 1 else { throw Stop.configuration }
         guard report.total > 0, plan.changes.count <= 12, report.retirements <= 3,
               report.total >= state.lastCount / 2 else { throw Stop.limit }
@@ -117,6 +154,9 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
     for change in batch {
         reader.store.reset()
         let fresh = try reader.snapshot()
+        if reviewing && fresh.targets.contains(where: { $0.busy && $0.period.overlaps(change.period) }) {
+            throw Stop.changed
+        }
         let current = try Plan.make(fresh.rows, fresh.targets, state.receipts, now: report.at, held: fresh.held)
         guard fresh.sourceCount == report.total, current.changes.contains(where: {
             $0.key == change.key && $0.period == change.period && $0.kind == change.kind &&

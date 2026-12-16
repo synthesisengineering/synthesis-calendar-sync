@@ -1,7 +1,7 @@
 """Synthetic inputs only. No account, network, calendar store or subprocess."""
 import datetime as dt
 import unittest
-from google_source import events, freebusy
+from google_source import events, freebusy, digest, review_stamp
 
 start = dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc)
 end = start + dt.timedelta(days=30)
@@ -22,9 +22,43 @@ def slot(uid, a, b, title="Workshop", memo=""):
 
 
 class GoogleSourceTests(unittest.TestCase):
-    def read(self, text):
+    def read(self, text, reviewed=None):
         return events(text, account, start, end, int(start.timestamp()),
-                      [(stamp(8).timestamp(), stamp(12).timestamp())])
+                      [(stamp(8).timestamp(), stamp(12).timestamp())], reviewed)
+
+    def accept(self, uid, row):
+        key = digest("primary\0" + account + "\0" + uid)
+        return {key: review_stamp(key, row[3:])}
+
+    def test_review_matches_only_the_exact_occurrence(self):
+        busy = slot("mirror", 8, 12, title="Busy", memo="Notion Calendar")
+        item = slot("a", 8, 9)
+        pins = self.accept("a", item) | self.accept("mirror", busy)
+        x = self.read(response(busy, item), pins)
+        self.assertEqual((x["review"], x["copies"], len(x["applied"]), len(x["rows"])), (0, 1, 1, 1))
+        for changed in [slot("b", 8, 9), slot("a", 9, 10), slot("a", 8, 9, memo="Changed")]:
+            x = self.read(response(busy, changed), pins)
+            self.assertEqual((x["review"], x["applied"], x["rows"]), (1, [], []))
+        free = slot("f", 12, 13)
+        x = self.read(response(slot("mirror", 8, 14, title="Busy"), free), self.accept("f", free))
+        self.assertEqual((x["inactive"], x["applied"]), (1, []))
+
+    def test_review_uses_only_missing_minutes(self):
+        a, b, c = slot("a", 8, 10), slot("b", 9, 12), slot("c", 10, 11)
+        pins = self.accept("a", a) | self.accept("b", b) | self.accept("c", c)
+        x = self.read(response(c, a, b), pins)
+        self.assertEqual(x, self.read(response(b, c, a), pins))
+        self.assertEqual((x["review"], len(x["applied"]), x["covered"]), (0, 3, 1))
+        self.assertEqual([r["period"] for r in x["rows"]],
+                         [dict(start=int(stamp(i).timestamp()), end=int(stamp(j).timestamp()), day=False)
+                          for i, j in ((8, 10), (10, 12))])
+        self.assertEqual(self.read(response(a, b), self.accept("a", a))["rows"], [])
+        self.assertEqual(self.read(response(b), pins)["rows"][0]["period"]["start"], stamp(9).timestamp())
+
+    def test_invalid_review_is_rejected(self):
+        for decisions in (["a"], {"a": "x"}, {"0"*64: 1}):
+            with self.assertRaises(ValueError):
+                self.read(response(slot("a", 8, 9)), decisions)
 
     def test_one_original_per_identity(self):
         x = self.read(response(slot("a", 8, 9), slot("b", 9, 10, memo="Blocked by Notion Calendar"),
