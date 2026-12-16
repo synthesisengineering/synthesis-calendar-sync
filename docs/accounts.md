@@ -1,5 +1,15 @@
 # Account setup and provider permissions
 
+## Compare calendars already on a Mac
+
+In the packaged Mac app, open **Calendar → Calendars on this Mac → Choose calendars**. Apple requires full Calendar access to read events. This reader uses it only to list calendar names and read events on the calendars you select. It has no save or delete operation. It uses the Mac's local calendar store and never sends events to a model. Check in Apple Calendar that each account is up to date before relying on the results.
+
+Select calendars and choose **View and compare selected calendars**. The date controls set the interval. Each row shows how many distinct busy times on the other calendars have full, partial or missing coverage here. Adjacent blocks can cover a single longer appointment. Free events, cancellations and invitations you declined contribute no busy time. A gap can be intentional. Two unrelated appointments at the same time can also cover one another.
+
+The viewer groups a meeting across calendars only when the external identifier, occurrence, duration and busy status match unambiguously. Expand it to inspect each calendar's title. Unconfirmed matches stay visible. No existing block is claimed, rewritten or deleted. To enable background sync you still need the provider connections below and a separately approved route.
+
+For a local report, `mac list` lists calendar keys without reading events. Use `mac compare --calendar KEY1 --calendar KEY2` for a 30-day count. Set `--from YYYY-MM-DD` and `--days 1` through `--days 93` to choose a different range. Only `--include-agenda` returns private event titles and dates. The packaged reader works with the standard Mac build and is disabled in the test builds. [Apple's calendar permissions](https://developer.apple.com/documentation/eventkit/accessing-the-event-store)
+
 ## Google Calendar
 
 The desktop flow opens Google sign-in and uses PKCE on a temporary loopback port. In observation, Calendar Sync requests read-only access to events, the calendar list and sharing rules. After leaving observation, choose **Authorize writing…** or use `authorize-writes ACCOUNT` for each account that will receive blocks. The app verifies that the browser returned the same Google account before replacing its saved grant. A Workspace administrator may restrict the app. Without evidence for every title reader, a destination uses Busy. [Google desktop OAuth](https://developers.google.com/identity/protocols/oauth2/native-app) · [Calendar permissions](https://developers.google.com/workspace/calendar/api/auth)

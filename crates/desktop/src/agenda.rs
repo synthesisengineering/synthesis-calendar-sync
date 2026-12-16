@@ -51,8 +51,32 @@ struct Event {
 #[derive(Default, Deserialize)]
 struct Page {
     items: Vec<Event>,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    coverage: Vec<Coverage>,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    unconfirmed_matches: usize,
     #[serde(default)]
     errors: Vec<Value>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+struct Coverage {
+    key: String,
+    busy: usize,
+    covered: usize,
+    partial: usize,
+    missing: usize,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct DeviceSelection {
+    names: BTreeMap<String, String>,
+    chosen: std::collections::BTreeSet<String>,
+    error: Option<String>,
 }
 
 fn calendar_view<'a>(items: &'a [Event], selected: Option<&str>) -> Vec<Cow<'a, Event>> {
@@ -87,6 +111,9 @@ fn calendar_view<'a>(items: &'a [Event], selected: Option<&str>) -> Vec<Cow<'a, 
 
 pub struct Agenda {
     pub sample: bool,
+    #[cfg(target_os = "macos")]
+    device: DeviceSelection,
+    device_keys: Vec<String>,
     anchor: NaiveDate,
     mode: Mode,
     requested: String,
@@ -108,6 +135,9 @@ impl Default for Agenda {
     fn default() -> Self {
         Self {
             sample: true,
+            #[cfg(target_os = "macos")]
+            device: DeviceSelection::default(),
+            device_keys: vec![],
             anchor: example_date(),
             mode: Mode::Week,
             requested: String::new(),
@@ -130,6 +160,7 @@ impl Agenda {
         self.new_title = None;
     }
     pub fn switch(&mut self, sample: bool) {
+        self.device_keys.clear();
         self.sample = sample;
         self.anchor = if sample {
             example_date()
@@ -188,7 +219,10 @@ impl Agenda {
 
     fn load(&mut self, ctx: &egui::Context, worker: &mut Worker) {
         let (first, days) = self.range();
-        let key = format!("{}-{first}-{days}", self.sample);
+        let mut key = format!("{}-{first}-{days}", self.sample);
+        if !self.device_keys.is_empty() {
+            key.push_str(&self.device_keys.join(","));
+        }
         if self.requested == key {
             return;
         }
@@ -209,10 +243,106 @@ impl Agenda {
         if self.sample {
             args.push("--sample".into());
         }
+        if !self.device_keys.is_empty() {
+            args.splice(0..1, words(&["mac", "compare", "--include-agenda"]));
+            for id in &self.device_keys {
+                args.extend(words(&["--calendar", id]));
+            }
+        }
         worker.start(ctx, Job::Agenda(key), "Reading calendar events", args, None);
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn receive_device_list(&mut self, value: Result<Value, String>) {
+        let mut names = BTreeMap::new();
+        self.device.error = match value {
+            Err(message) => Some(message),
+            Ok(v) => {
+                for cal in view::list(&v, "calendars") {
+                    if let (Some(id), Some(account), Some(name)) = (
+                        cal["key"].as_str(),
+                        cal["account"].as_str(),
+                        cal["name"].as_str(),
+                    ) {
+                        names.insert(id.to_owned(), format!("{account} · {name}"));
+                    }
+                }
+                names
+                    .is_empty()
+                    .then(|| "No calendars found. Check Internet Accounts on this Mac.".into())
+            }
+        };
+        self.device.names = names;
+        self.device
+            .chosen
+            .retain(|id| self.device.names.contains_key(id));
+        if self
+            .device_keys
+            .iter()
+            .any(|id| !self.device.names.contains_key(id))
+        {
+            self.switch(true);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn picker(&mut self, ui: &mut Ui, worker: &mut Worker) {
+        ui.collapsing("Calendars on this Mac · read only", |ui| {
+            muted(ui, "macOS asks for full access to let this reader see events. It reads only your selection and never changes a calendar. Nothing is sent to a model.");
+            if ui.add_enabled(!worker.pending.contains_key(&Job::DeviceCalendars),
+                egui::Button::new(if self.device.names.is_empty() { "Choose calendars…" } else { "Refresh calendar list" })).clicked() {
+                worker.start(ui.ctx(), Job::DeviceCalendars, "Reading calendar names", words(&["mac", "list"]), None);
+            }
+            if let Some(err) = &self.device.error {
+                ui.colored_label(Color32::DARK_RED, err);
+            }
+            if self.device.names.is_empty() {
+                return;
+            }
+            let mut choices: Vec<_> = self.device.names.iter().collect();
+            choices.sort_by_key(|(_, name)| *name);
+            egui::ScrollArea::vertical().max_height(170.).id_salt("device-list").show(ui, |ui| {
+                for (id, name) in choices {
+                    let mut selected = self.device.chosen.contains(id);
+                    let duplicate = self.device.names.values().filter(|value| *value == name).nth(1).is_some();
+                    let label = if duplicate { format!("{name} ({})", id.chars().take(8).collect::<String>()) } else { name.clone() };
+                    if ui.checkbox(&mut selected, label).changed() {
+                        if selected {
+                            self.device.chosen.insert(id.clone());
+                        } else {
+                            self.device.chosen.remove(id);
+                        }
+                    }
+                }
+            });
+            if view::primary(ui, "View and compare selected calendars", !self.device.chosen.is_empty()) {
+                self.switch(false);
+                self.device_keys = self.device.chosen.iter().cloned().collect();
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn coverage(&self, ui: &mut Ui) {
+        ui.group(|ui| {
+            ui.strong("Availability on this Mac · read only");
+            muted(ui, "Each row compares this calendar with distinct busy times on the others. Gaps may be intentional. Check calendar freshness in Apple Calendar.");
+            for item in &self.page.coverage {
+                let name = self.device.names.get(&item.key).map(String::as_str).unwrap_or("Calendar");
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(name);
+                    ui.label(format!("{} busy  ·  {} covered  ·  {} partial  ·  {} missing", item.busy, item.covered, item.partial, item.missing));
+                });
+            }
+            if self.page.unconfirmed_matches > 0 {
+                muted(ui, format!("{} matching times have uncertain identities. Those events stay separate.", self.page.unconfirmed_matches));
+            }
+        });
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, worker: &mut Worker, connected: bool) {
+        #[cfg(target_os = "macos")]
+        self.picker(ui, worker);
         ui.horizontal_wrapped(|ui| {
             ui.heading(
                 RichText::new(self.anchor.format("%B %Y").to_string())
@@ -333,7 +463,7 @@ impl Agenda {
                     }
                 });
             muted(ui, "Local time");
-            if connected
+            if (connected || !self.device_keys.is_empty())
                 && ui
                     .button(if self.sample {
                         "Open connected calendars"
@@ -348,6 +478,10 @@ impl Agenda {
         });
         if !self.loaded || self.error.is_some() {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        if !self.device_keys.is_empty() {
+            self.coverage(ui);
         }
         let rows = calendar_view(&self.page.items, self.filter.as_deref());
         let visible: Vec<_> = rows.iter().map(Cow::as_ref).collect();
@@ -378,9 +512,24 @@ impl Agenda {
                             }
                             muted(ui, view::calendar_name(&event.calendar));
                             if event.standalone_copy {
-                                muted(ui, "Synced block");
+                                muted(
+                                    ui,
+                                    if self.device_keys.is_empty() {
+                                        "Synced block"
+                                    } else {
+                                        "Shared meeting"
+                                    },
+                                );
                             } else if !event.copies.is_empty() {
-                                ui.label(format!("{} synced", event.copies.len()));
+                                ui.label(format!(
+                                    "{} {}",
+                                    event.copies.len(),
+                                    if self.device_keys.is_empty() {
+                                        "synced"
+                                    } else {
+                                        "other calendars"
+                                    }
+                                ));
                             }
                         });
                     }
@@ -404,9 +553,10 @@ impl Agenda {
                 muted(ui, view::calendar_name(&event.calendar));
                 ui.label(range_label(&event.start, &event.end, event.all_day));
                 if event.standalone_copy {
-                    muted(ui, "Synced availability. The original is outside the calendars shown here.");
+                    muted(ui, if self.device_keys.is_empty() { "Synced availability. The original is outside the calendars shown here." } else { "This meeting also appears on another selected calendar." });
                 } else if !event.copies.is_empty() {
-                    ui.collapsing(format!("Synced copies ({})", event.copies.len()), |ui| {
+                    let label = if self.device_keys.is_empty() { "Synced copies" } else { "Same meeting on other calendars" };
+                    ui.collapsing(format!("{label} ({})", event.copies.len()), |ui| {
                         for copy in &event.copies {
                             ui.strong(&copy.title);
                             ui.label(view::calendar_name(&copy.calendar));
