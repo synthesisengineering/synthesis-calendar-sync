@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -173,7 +174,67 @@ def audit(view, config, zone, now, before, states):
     return out
 
 
-def changes(i, view, sources, state, config, zone, now):
+def review_copy(config, view, services, zone, digest):
+    """Verify a copy seen between the initial snapshot and the first switch."""
+    stage = load(ROOT / "stage-1.json")
+    for i, (rows, _) in enumerate(view[:2]):
+        for eid, item in rows.items():
+            if not g.notion(item) or not g.opaque(item):
+                continue
+            a, b = g.period(item, zone)
+            if hashlib.sha256(f"{eid}|{a}|{b}".encode()).hexdigest() != digest:
+                continue
+            # This is an observation of a pre-cutover copy, never ownership.
+            stamp = (
+                services[i]
+                .events()
+                .get(
+                    calendarId="primary", eventId=eid, fields="id,etag,created,updated"
+                )
+                .execute()
+            )
+            g.check(
+                stage["review"][LABELS[i]]["new_legacy"] > 0
+                and stamp["id"] == eid
+                and stamp["etag"] == item["etag"]
+                and all(
+                    datetime.fromisoformat(stamp[k]).timestamp() < stage["at"]
+                    for k in ("created", "updated")
+                )
+                and any(
+                    g.opaque(x) and not g.placeholder(x) and g.period(x, zone) == (a, b)
+                    for x in view[1 - i][0].values()
+                ),
+                "copy must predate the transfer and match an original",
+            )
+            return [i, token(config, i, eid), a, b]
+    raise g.Halt("reviewed copy not found")
+
+
+def fit_window(desired, owned, dest, stop):
+    # A final all-day occurrence can extend beyond the last event-list page.
+    # Check only availability for its tail. Never start a block outside the
+    # observed window. The next rolling scan will see any later gaps.
+    fitted = {}
+    for slot, (a, b) in desired.items():
+        if a >= stop:
+            continue
+        if b > stop:
+            g.check(b - stop <= 14 * 86400, "long event requires review")
+            lo = stop
+            previous = owned.get(slot)
+            if previous and previous["span"][0] <= stop:
+                lo = max(lo, previous["span"][1])
+            if lo < b:
+                tail = g.availability(dest, lo, b)
+                if tail:
+                    b = min(b, tail[0][0])
+        if a < b:
+            fitted[slot] = (a, b)
+    return fitted
+
+
+def changes(i, view, sources, state, config, zone, now, dest):
     rows, _ = view[i]
     owned = state["owned"]
     verified = set()
@@ -197,6 +258,8 @@ def changes(i, view, sources, state, config, zone, now):
         )
         others.append(span)
     desired = g.plan(relevant(config, sources, i, now), others)
+    stop = int((datetime.fromtimestamp(now, zone) + timedelta(days=30)).timestamp())
+    desired = fit_window(desired, owned, dest, stop)
     creates, moves, removals = [], [], []
     for slot, pair in sorted(desired.items(), key=lambda kv: kv[1]):
         if slot not in owned:
@@ -419,6 +482,16 @@ def run(args, now):
         for i in ACTIVE[active]:
             settle(states[i], services[i], zone, ledger(i))
     view = read_window(services, zone, now)
+    prior = getattr(args, "prior_copy", None)
+    if prior:
+        g.check(args.action == "pair", "pre-cutover review only during handover")
+        config["reviewed_copy"] = review_copy(config, view, services, zone, prior)
+    if "reviewed_copy" in config:
+        i, key, a, b = config["reviewed_copy"]
+        g.check(key not in before[i], "already present in original snapshot")
+        # Keep the original snapshot immutable. Never exempt a changed interval.
+        if baseline(view, config, zone, now)[i].get(key) == [a, b, True, True]:
+            before[i][key] = [a, b, True, True]
     report = audit(view, config, zone, now, before, states)
     if not write:
         return {
@@ -438,9 +511,15 @@ def run(args, now):
                 not any(report[k]["prior_removed"] for k in LABELS[:2]),
                 "unexpected change outside stage one",
             )
+        for i in ACTIVE[active]:
+            row = report[LABELS[i]]
+            g.check(
+                not row["new_legacy"] and not row["new_duplicate_count"],
+                "unexpected copy before transfer",
+            )
     sources = originals(view, config, zone, now)
     operations = {
-        i: changes(i, view, sources, states[i], config, zone, now)
+        i: changes(i, view, sources, states[i], config, zone, now, services[i])
         for i in ACTIVE[active]
     }
     updates = {LABELS[i]: [len(v) for v in ops] for i, ops in operations.items()}
@@ -501,6 +580,7 @@ def main():
     p.add_argument("--protect", nargs="+")
     p.add_argument("--duration", type=int, default=30)
     p.add_argument("--approve")
+    p.add_argument("--prior-copy")
     args = p.parse_args()
     os.umask(0o077)
     logging.disable(logging.CRITICAL)

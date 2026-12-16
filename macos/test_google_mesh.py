@@ -1,5 +1,6 @@
 """Two-stage Google takeover using disposable calendars."""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -180,6 +181,54 @@ class Transfer(unittest.TestCase):
             self.assertEqual(report[k]["lost_minutes"], 0)
         self.assertEqual(report["third"]["minutes"], 0)
         self.assertEqual(report["personal"]["minutes"], 0)
+
+    def test_last_day_stops_at_first_unseen_busy_then_resumes(self):
+        edge = 29 * 1440
+        self.work.items["whole"] = event("whole", edge - 120, edge + 240)
+        self.personal.items["late"] = event("late", edge + 15, edge + 30)
+        stage = self.run_group("third", "one")
+        self.run_group("pair", stage["approval"])
+        held = [
+            x
+            for x in self.personal.items.values()
+            if g.TAG in x.get("extendedProperties", {}).get("private", {})
+        ]
+        self.assertEqual(len(held), 1)
+        stop = START + edge * 60
+        self.assertEqual(g.period(held[0], ZONE), (stop - 7200, stop + 900))
+        self.assertEqual(self.run_group("sync")["changes"]["personal"], [0, 0, 0])
+        again = mesh.run(SimpleNamespace(action="sync"), NOW + 3600)
+        self.assertEqual(again["changes"]["personal"], [1, 0, 0])
+        self.assertEqual(again["review"]["personal"]["owned_overlap_seconds"], 0)
+
+    def test_no_destination_gap_begins_beyond_horizon(self):
+        self.assertEqual(mesh.fit_window({"late": (100, 120)}, {}, None, 100), {})
+
+    def test_review_one_observed_copy_before_transfer(self):
+        self.work.items["new"] = event("new", 180, 220)
+        copy = block("new_copy", 180, 220)
+        copy.update(created=g.stamp(NOW - 10), updated=g.stamp(NOW - 2))
+        self.personal.items["new_copy"] = copy
+        original = mesh.BEFORE.read_bytes()
+        stage = self.run_group("third", "one")
+        with self.assertRaisesRegex(g.Halt, "unexpected copy"):
+            self.run_group("pair", stage["approval"])
+        self.assertFalse(self.work.writes)
+        a, b = g.period(copy, ZONE)
+        pin = hashlib.sha256(f"new_copy|{a}|{b}".encode()).hexdigest()
+        args = SimpleNamespace(action="pair", approve=stage["approval"], prior_copy=pin)
+        copy["updated"] = g.stamp(NOW + 1)
+        with self.assertRaisesRegex(g.Halt, "predate"):
+            mesh.run(args, NOW)
+        copy["updated"] = g.stamp(NOW - 1)
+        self.personal.items["unexpected"] = block("unexpected", 230, 240)
+        with self.assertRaisesRegex(g.Halt, "unexpected copy"):
+            mesh.run(args, NOW)
+        self.personal.items.pop("unexpected")
+        self.assertEqual(mesh.run(args, NOW)["stage"], 2)
+        self.assertEqual(mesh.BEFORE.read_bytes(), original)
+        self.assertEqual(self.run_group("sync")["review"]["personal"]["new_legacy"], 0)
+        self.assertFalse(self.personal.writes)
 
     def test_inactive_pause_and_original_loss(self):
         self.assertTrue(self.run_group("sync")["waiting"])
