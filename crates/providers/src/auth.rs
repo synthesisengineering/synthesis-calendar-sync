@@ -1,8 +1,8 @@
 use crate::http::{Api, Auth, client, send};
+use crate::vault::Vault;
 use crate::{Account, Provider, ProviderKind};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use keyring::Entry;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,7 +11,6 @@ use std::net::{TcpListener, TcpStream};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use url::Url;
-use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 enum Credentials {
@@ -26,97 +25,32 @@ enum Credentials {
     },
 }
 
-// Rotating chunks also accommodate vaults with small per-item size limits.
-#[derive(Serialize, Deserialize)]
-struct Manifest {
-    version: String,
-    chunks: usize,
-}
-
-fn entry(account: &Account, suffix: &str) -> Result<Entry> {
+pub(super) fn calendar_vault(account: &Account) -> Result<Vault> {
     ensure!(
         !account.id.trim().is_empty(),
         "Provide a local account identifier"
     );
-    let id = format!(
-        "{:x}",
-        Sha256::digest(format!("{:?}:{}", account.provider, account.id))
-    );
-    Ok(Entry::new(
-        "org.synthesiswork.calendar-sync",
-        &format!("{id}/{suffix}"),
-    )?)
-}
-
-fn manifest(account: &Account) -> Result<Option<Manifest>> {
-    match entry(account, "current")?.get_secret() {
-        Ok(data) => {
-            let m: Manifest = serde_json::from_slice(&data)?;
-            ensure!(
-                Uuid::parse_str(&m.version).is_ok() && (1..=256).contains(&m.chunks),
-                "Invalid OS vault record"
-            );
-            Ok(Some(m))
-        }
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(e).context("Unlock the operating system credential vault"),
-    }
-}
-
-fn forget_chunks(account: &Account, m: &Manifest) -> Result<()> {
-    for i in 0..m.chunks {
-        match entry(account, &format!("{}/{i}", m.version))?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
-fn save(account: &Account, credentials: &Credentials) -> Result<()> {
-    let old = manifest(account)?;
-    let raw = serde_json::to_vec(credentials)?;
-    let version = Uuid::new_v4().to_string();
-    let m = Manifest {
-        version,
-        chunks: raw.len().div_ceil(1600),
-    };
-    ensure!(
-        (1..=256).contains(&m.chunks),
-        "Credential exceeds secure storage limits"
-    );
-    let write = || -> Result<()> {
-        for (i, bytes) in raw.chunks(1600).enumerate() {
-            entry(account, &format!("{}/{i}", m.version))?.set_secret(bytes)?;
-        }
-        entry(account, "current")?.set_secret(&serde_json::to_vec(&m)?)?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        let _ = forget_chunks(account, &m);
-        return Err(e);
-    }
-    if let Some(old) = old {
-        forget_chunks(account, &old)?;
-    }
-    Ok(())
+    Ok(Vault {
+        service: "org.synthesiswork.calendar-sync",
+        id: format!(
+            "{:x}",
+            Sha256::digest(format!("{:?}:{}", account.provider, account.id))
+        ),
+    })
 }
 
 fn load(account: &Account) -> Result<Credentials> {
-    let m = manifest(account)?.context("This account has not been connected on this device")?;
-    let mut data = Vec::new();
-    for i in 0..m.chunks {
-        data.extend(entry(account, &format!("{}/{i}", m.version))?.get_secret()?);
-    }
-    Ok(serde_json::from_slice(&data)?)
+    calendar_vault(account)?
+        .read()?
+        .context("This account has not been connected on this device")
+}
+
+fn save(account: &Account, credentials: &Credentials) -> Result<()> {
+    calendar_vault(account)?.save(credentials)
 }
 
 pub fn disconnect(account: &Account) -> Result<()> {
-    if let Some(m) = manifest(account)? {
-        forget_chunks(account, &m)?;
-        entry(account, "current")?.delete_credential()?;
-    }
-    Ok(())
+    calendar_vault(account)?.remove()
 }
 
 struct Service<'a> {
@@ -224,7 +158,7 @@ pub fn connect_oauth(
             account.provider == ProviderKind::Outlook,
             "Individual reader verification is for Microsoft work or school accounts"
         );
-        let prior = manifest(account)?.map(|_| load(account)).transpose()?;
+        let prior = calendar_vault(account)?.read()?;
         return reader_grant(account, client_id, prior.as_ref(), observing, open_browser);
     }
     let s = calendar_grant(account.provider, observing)?;
@@ -362,13 +296,19 @@ fn scopes_granted(tokens: &serde_json::Value, expected: &str) -> bool {
         })
 }
 
-fn grant(
+pub(super) struct BrowserCode {
+    pub code: String,
+    pub redirect: Url,
+    pub verifier: String,
+}
+
+pub(super) fn browser_code(
     kind: ProviderKind,
-    s: &Service<'_>,
+    authorize: &str,
+    scope: &str,
     client_id: &str,
-    google_client_secret: Option<&str>,
     open_browser: impl FnOnce(&str) -> Result<()>,
-) -> Result<(Credentials, Option<String>)> {
+) -> Result<BrowserCode> {
     ensure!(
         !client_id.trim().is_empty(),
         "An OAuth application client ID is required"
@@ -384,12 +324,12 @@ fn grant(
     let state = random();
     let verifier = random();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut url = Url::parse(s.authorize)?;
+    let mut url = Url::parse(authorize)?;
     url.query_pairs_mut().extend_pairs([
         ("client_id", client_id),
         ("response_type", "code"),
         ("redirect_uri", redirect.as_str()),
-        ("scope", s.scope),
+        ("scope", scope),
         ("state", &state),
         ("code_challenge", &challenge),
         ("code_challenge_method", "S256"),
@@ -397,6 +337,10 @@ fn grant(
     if kind == ProviderKind::Google {
         url.query_pairs_mut()
             .extend_pairs([("access_type", "offline"), ("prompt", "consent")]);
+    }
+    if scope == crate::google_coordination::DRIVE_FILE {
+        url.query_pairs_mut()
+            .append_pair("include_granted_scopes", "false");
     }
     open_browser(url.as_str())?;
     let deadline = Instant::now() + Duration::from_secs(240);
@@ -420,6 +364,25 @@ fn grant(
             Err(e) => return Err(e.into()),
         }
     };
+    Ok(BrowserCode {
+        code,
+        redirect,
+        verifier,
+    })
+}
+
+fn grant(
+    kind: ProviderKind,
+    s: &Service<'_>,
+    client_id: &str,
+    google_client_secret: Option<&str>,
+    open_browser: impl FnOnce(&str) -> Result<()>,
+) -> Result<(Credentials, Option<String>)> {
+    let BrowserCode {
+        code,
+        redirect,
+        verifier,
+    } = browser_code(kind, s.authorize, s.scope, client_id, open_browser)?;
     let mut fields = vec![
         ("client_id", client_id),
         ("grant_type", "authorization_code"),

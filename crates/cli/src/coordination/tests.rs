@@ -137,6 +137,44 @@ fn dispatch(f: &Fence, intent: &Intent, token: &str) -> Request {
 }
 
 #[test]
+fn automatic_takeover_discards_an_older_generations_return_prompt() -> Result<()> {
+    let rig = Rig::new()?;
+    let dir = rig.dir.path();
+    rig.home.send(
+        dir,
+        101,
+        Request::Handback {
+            name: "travel".into(),
+        },
+    )?;
+    let home = rig.travel.send(
+        dir,
+        102,
+        Request::Handback {
+            name: "home".into(),
+        },
+    )?;
+    let generation = home["generation"].as_i64().unwrap();
+    let old = rig.travel.send(dir, 103, Request::Presence)?;
+    assert_eq!(old["conflict"]["requester"], "travel");
+    assert_eq!(old["conflict"]["generation"], generation);
+
+    let takeover = rig.travel.send(dir, 113, claim(generation))?;
+    assert_eq!(takeover["holder"], "travel");
+    assert_eq!(takeover["generation"], generation + 1);
+    assert!(takeover["conflict"].is_null());
+    let returned = rig.home.send(dir, 114, Request::Presence)?;
+    assert_eq!(returned["conflict"]["requester"], "home");
+    assert_eq!(returned["conflict"]["holder"], "travel");
+    assert_eq!(returned["conflict"]["generation"], generation + 1);
+    assert_eq!(
+        returned["conflict"],
+        rig.home.send(dir, 115, Request::Presence)?["conflict"]
+    );
+    Ok(())
+}
+
+#[test]
 fn authority_clock_concurrent_cas_and_return_prompt() -> Result<()> {
     let r = Rig::new()?;
     let dir = r.dir.path();

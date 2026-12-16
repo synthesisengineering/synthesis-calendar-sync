@@ -23,6 +23,8 @@ fs2 = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rpassword = "7"
 ring = "0.17"
+base64 = "0.22"
+flate2 = "1"
 webbrowser = "1"
 
 [dev-dependencies]

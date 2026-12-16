@@ -2,9 +2,11 @@
 mod auth;
 mod caldav;
 mod cloud;
+pub mod google_coordination;
 mod http;
 #[cfg(test)]
 mod tests;
+mod vault;
 
 use anyhow::{Result, ensure};
 pub use auth::{authorize_readers, authorize_writes, connect_icloud, connect_oauth, disconnect};

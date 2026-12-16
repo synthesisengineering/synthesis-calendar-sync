@@ -3,6 +3,7 @@
 mod agenda;
 mod app;
 mod client;
+mod device_setup;
 mod migration;
 mod view;
 

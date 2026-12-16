@@ -66,7 +66,7 @@ Use `route policy` for destination visibility, `route override` for one event’
 - **Local information.** Account credentials are stored in macOS Keychain, Windows Credential Manager, or the Linux Secret Service. A local SQLite database holds your account aliases, calendar IDs, policy, owned block receipts, timestamps, and classification fingerprints and categories. Cached decisions expire after 90 days. Original titles and descriptions are not stored in that database. The operating system and provider still govern who can read your calendars.
 - **What a scheduler sees.** An unavailable local model or an uncertain result produces Busy. iCloud destinations always use Busy. Google and Microsoft destinations can show richer labels only when their title readers can be individually verified and meet your policy. Calendar Sync rechecks sharing during sync. Changes made while the device is offline take effect when the next successful pass runs. Access a reader already had cannot be recalled.
 - **Catch-up.** On Windows, Task Scheduler runs a sync at sign-in and every five minutes while you are signed in. Each pass exits when it finishes. On macOS and Linux, a per-user service starts at sign-in and checks every five minutes by default. Calendar Sync covers the preceding 30 days and following 366 days. It follows provider pages before treating any event as absent, preserves date-only events, and tracks recurring occurrences separately. A moved occurrence updates its own block. Other meetings in the same interval retain their identity. Incomplete snapshots preserve the last verified blocks and the status view reports the error.
-- **Device ownership.** A user-controlled authority chooses one sync computer. An enrolled standby takes over when its lease expires and the standby can read the calendars. A returning computer offers a handback choice. Each device keeps its provider credentials locally. If the result of a provider write is uncertain, the new writer checks the exact block before sending another change. An unreachable authority stops new writes. [Set up device failover](docs/coordination.md)
+- **Device ownership.** Use an existing Google account or a private SSH host to coordinate two computers, or keep sync on one computer. The shared authority chooses one sync computer. An enrolled standby takes over when its lease expires and the standby can read the calendars. A returning computer offers a handback choice. Each device keeps its provider credentials locally. If the result of a provider write is uncertain, the new writer checks the exact block before sending another change. An unreachable authority stops new writes. [Set up device failover](docs/coordination.md)
 
 ## Build from source
 
@@ -83,11 +83,12 @@ Calendar Sync is part of the [synthesis work system](https://synthesiswork.org/)
 
 ### Reproduce the failover walkthrough
 
-The acceptance harness launches separate Home, Travel and Viewer profiles, an independent authority process, and three loopback calendar services. The disposable CLI uses invented credentials and accepts calendar traffic only on loopback. Python 3.12 or newer runs the harness. The regular release CLI and your account configuration stay separate.
+The acceptance harness launches separate Home, Travel and Viewer profiles, an independent local authority or a revision-checked Google Docs and Drive fixture, and three loopback calendar services. The disposable CLI uses invented credentials and accepts calendar traffic only on loopback. Python 3.12 or newer runs the harness. The regular release CLI and your account configuration stay separate.
 
 ```sh
 cargo install --locked --path crates/cli --features disposable-providers --root target/fixture-cli
 python3 -B tests/disposable/failover.py --binary target/fixture-cli/bin/synthesis-calendar-sync --report target/outlook.json
+python3 -B tests/disposable/failover.py --transport google --binary target/fixture-cli/bin/synthesis-calendar-sync --report target/google-account.json
 python3 -B tests/disposable/failover.py --binary target/fixture-cli/bin/synthesis-calendar-sync --interrupt-provider google --report target/google.json
 python3 -B tests/disposable/failover.py --binary target/fixture-cli/bin/synthesis-calendar-sync --interrupt-provider icloud --report target/icloud.json
 python3 -B tests/disposable/report.py target/outlook.json target/google.json target/icloud.json --output target/handoff.html

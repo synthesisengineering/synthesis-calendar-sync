@@ -253,19 +253,20 @@ impl Writer for Provider {
         self.lookup_owned(dest, key, r)
     }
 }
-fn recover(
-    store: &Store,
-    route: &Route,
-    api: &impl Writer,
-    lease: &Lease,
-) -> Result<BTreeSet<String>> {
-    let mut unresolved = BTreeSet::new();
+#[derive(Default)]
+struct Recovery {
+    unresolved: BTreeSet<String>,
+    confirmed: BTreeMap<String, Tracked>,
+}
+fn recover(store: &Store, route: &Route, api: &impl Writer, lease: &Lease) -> Result<Recovery> {
+    let mut recovery = Recovery::default();
     let journal = lease.journal(&route.id)?;
     for removed in journal.removed {
         store.forget(&route.id, &removed)?;
     }
     for item in journal.confirmed {
         store.remember(&route.id, &item)?;
+        recovery.confirmed.insert(item.mirror.key.clone(), item);
     }
     for pending in journal.pending {
         if !pending.issued {
@@ -282,17 +283,19 @@ fn recover(
         }
         let proof = event.map(coordination::witness).transpose()?;
         if !coordination::proves(&pending.intent, proof.as_ref(), replaced) {
-            unresolved.insert(key.clone());
+            recovery.unresolved.insert(key.clone());
             continue;
         }
         lease.recover(&pending, proof.clone(), replaced)?;
         if let Some(t) = proof {
-            store.remember(&route.id, &t)?
+            store.remember(&route.id, &t)?;
+            recovery.confirmed.insert(key.clone(), t);
         } else {
+            recovery.confirmed.remove(key);
             store.forget(&route.id, key)?;
         }
     }
-    Ok(unresolved)
+    Ok(recovery)
 }
 fn apply(
     store: &Store,
@@ -300,6 +303,7 @@ fn apply(
     dest: &mut impl Writer,
     changes: &[Change],
     lease: &Lease,
+    confirmed: &BTreeMap<String, Tracked>,
 ) -> Result<()> {
     for item in changes {
         let previous = item.previous.as_ref();
@@ -308,8 +312,15 @@ fn apply(
                 mirror: item.mirror.clone(),
                 receipt: previous.context("Missing observed mirror receipt")?.clone(),
             };
-            lease.adopt(&route.id, &t)?;
-            store.remember(&route.id, &t)?;
+            // The authority's verified journal already contains most unchanged events.
+            // One route-level read suffices even on calendars with thousands of copies.
+            if confirmed
+                .get(&t.mirror.key)
+                .is_none_or(|r| r.mirror != t.mirror || r.receipt != t.receipt)
+            {
+                lease.adopt(&route.id, &t)?;
+                store.remember(&route.id, &t)?;
+            }
             continue;
         }
         let kind = if item.action == Action::Remove {
@@ -446,7 +457,10 @@ fn sync_one(
     );
     let w = sources.window.clone();
     let (mut dest_api, audience) = destination(store, route, true)?;
-    let held = recover(store, route, &dest_api, lease)?;
+    let Recovery {
+        unresolved: held,
+        confirmed,
+    } = recover(store, route, &dest_api, lease)?;
     let mut dest = dest_api.events(&route.to.calendar, &w)?;
     let mut effective = route.clone();
     let mut approval_changed = route.approved.as_deref() != Some(&route.approval(&audience)?);
@@ -475,7 +489,7 @@ fn sync_one(
     }
     let migration_held = migration_holds(store, route, &source, &dest, &mut changes)?;
     changes.retain(|item| !held.contains(&item.mirror.key));
-    apply(store, route, &mut dest_api, &changes, lease)?;
+    apply(store, route, &mut dest_api, &changes, lease, &confirmed)?;
     let mut counts = BTreeMap::from([("create", 0), ("update", 0), ("keep", 0), ("remove", 0)]);
     for c in &changes {
         let key = match c.action {
@@ -620,8 +634,9 @@ pub fn retire(store: &Store, route: &Route) -> Result<()> {
     let lease = Lease::acquire(store, &status)?
         .context("Retiring mirrored blocks requires the elected sync computer")?;
     let (mut api, _) = destination(store, route, true)?;
+    let recovery = recover(store, route, &api, &lease)?;
     ensure!(
-        recover(store, route, &api, &lease)?.is_empty(),
+        recovery.unresolved.is_empty(),
         "Retirement is waiting for exact provider readback"
     );
     let w = window();
@@ -648,5 +663,12 @@ pub fn retire(store: &Store, route: &Route) -> Result<()> {
             status: "Remove route".into(),
         });
     }
-    apply(store, route, &mut api, &changes, &lease)
+    apply(
+        store,
+        route,
+        &mut api,
+        &changes,
+        &lease,
+        &recovery.confirmed,
+    )
 }
