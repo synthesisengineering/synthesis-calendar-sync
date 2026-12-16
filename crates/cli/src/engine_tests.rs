@@ -27,6 +27,46 @@ fn route() -> Result<Route> {
         Policy::default(),
     )
 }
+
+#[test]
+fn busy_only_readers_skip_model_discovery_even_with_private_titles() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(temp.path())?;
+    let mut route = route()?;
+    route.policy.guidance = true;
+    route
+        .policy
+        .guidance_readers
+        .insert("desk@example.invalid".into());
+    let events: Vec<_> = calendar_sync_core::sample::source_events("normal")
+        .into_iter()
+        .map(|(_, e, _)| e)
+        .collect();
+    let mut model = None;
+    for audience in [
+        Audience::Unknown,
+        Audience::Readers(vec!["other@example.invalid".into()]),
+    ] {
+        let changes = projection(
+            &store,
+            &route,
+            &audience,
+            &events,
+            &[],
+            &window(),
+            &mut model,
+        )?;
+        assert_eq!(changes.len(), events.len());
+        assert!(changes.iter().all(|c| c.mirror.title == "Busy"));
+        assert!(model.is_none());
+    }
+    assert!(
+        route
+            .policy
+            .uses_classification(&Audience::Readers(vec!["desk@example.invalid".into()]))
+    );
+    Ok(())
+}
 struct Interrupted {
     calls: Cell<usize>,
     guard: Option<Rc<dyn Fn() -> Result<()>>>,

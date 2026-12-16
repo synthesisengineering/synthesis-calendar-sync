@@ -91,6 +91,12 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub fn uses_classification(&self, audience: &Audience) -> bool {
+        [Category::Family, Category::Flexible, Category::Focus]
+            .into_iter()
+            .any(|category| self.title(category, audience) != "Busy")
+    }
+
     pub fn title(&self, category: Category, audience: &Audience) -> &'static str {
         let Audience::Readers(readers) = audience else {
             return "Busy";

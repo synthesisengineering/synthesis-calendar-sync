@@ -192,9 +192,29 @@ def consumer(bin_dir, data, screenshot):
         raise ValueError(
             "Expected originals and linked destination copies from the packaged owner calendar"
         )
+    command(*args, "migration", "baseline", "--sample", capture_output=True)
+    comparison = json.loads(
+        command(
+            *args,
+            "migration",
+            "compare",
+            "--sample",
+            "--simulate-unblock",
+            capture_output=True,
+        ).stdout
+    )
+    if (
+        comparison["summary"]["coverage_changed"] != 1
+        or comparison["summary"]["unchanged"] != 5
+        or comparison["provider_writes"] != 0
+    ):
+        raise ValueError(
+            "Packaged migration comparison missed the invented block change"
+        )
     for view, path in [
         ("calendar", screenshot),
         ("assistant", screenshot.with_name(screenshot.stem + "-assistant.png")),
+        ("coverage-example", screenshot.with_name(screenshot.stem + "-migration.png")),
     ]:
         command(
             desktop,

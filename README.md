@@ -22,9 +22,11 @@ You can [build from source](#build-from-source) today. Desktop packages contain 
 
 Open **Migration** and compare one source and destination. Practice with the invented calendars or select a connected route. The report shows the original, the actual destination title, uncovered times, and possible duplicate or stale blocks. Overlapping appointments and shared invitations remain visible. You can ask the local model which entry to inspect, confirm a copy, mark an independent appointment, or undo a decision. Confirmation groups the events locally. A confirmed foreign copy remains under its original owner. While observing, the desktop, CLI and scheduled worker issue no new calendar changes, including for previously enabled routes.
 
-Keep the existing Notion blocking rule active during comparison. When you are ready to switch one direction, review its matches and gaps, change that rule in Notion yourself, and explicitly enable the destination in Calendar Sync. Inspect the destination again after changing the rule. [Notion Calendar event blocking](https://www.notion.com/help/blocking)
+In **Migration → Coverage over time**, save a baseline while your existing blocking rule is active. Choose **Compare** after changing one direction in your blocking tool. Calendar Sync rereads both calendars over the saved dates and time zone. The report shows which originals appeared, moved or disappeared and which gained or lost a destination block. A simultaneous invitation can be marked independent. In the invented example, simulate the loss of a block to practice the comparison. [Notion Calendar event blocking](https://www.notion.com/help/blocking)
 
-To stop a route, pause it. Pausing keeps the existing blocks. To remove its owned blocks, pause the route and choose removal while the destination is still connected. Disconnecting an account removes its saved credentials after its routes are removed. You can also revoke the app with the provider.
+The baseline stays on the computer where you saved it. It holds times, coverage states and hashed event references. The app fetches current titles when you open the comparison. If either calendar cannot return every page, the app keeps the previous baseline and reports the failed read.
+
+To switch, review the matches and gaps, turn off the old rule for that direction, and compare again before enabling the reviewed Calendar Sync direction. To switch back, pause the direction. **Preview route retirement** lists the owned destination blocks and shows whether each has a visible marker or a saved receipt. The preview works in observation as well. After checking any pending operations, use `route remove ROUTE --confirm --keep-route` while the destination is connected. This removes Synthesis’s blocks and keeps the paused direction, its reviewed relationships and its baseline. Restore your old rule and choose **Compare current coverage** to check those same dates. A fresh preview is required before Synthesis can resume writing. Existing invitations and confirmed foreign blocks remain with their original owner.
 
 ## Command line
 
@@ -38,6 +40,8 @@ synthesis-calendar-sync demo --fresh
 synthesis-calendar-sync --json agenda --sample --from 2027-03-15 --days 7
 synthesis-calendar-sync migration review --sample
 synthesis-calendar-sync migration review --sample --suggest
+synthesis-calendar-sync migration baseline --sample
+synthesis-calendar-sync migration compare --sample --simulate-unblock
 synthesis-calendar-sync agenda
 synthesis-calendar-sync model status
 synthesis-calendar-sync model setup --model qwen2.5:1.5b
@@ -50,6 +54,9 @@ synthesis-calendar-sync route add --from studio/source-id --to office/destinatio
 synthesis-calendar-sync route mesh --calendar studio/source-id --calendar office/destination-id --calendar home/home-id
 synthesis-calendar-sync --json preview ROUTE
 synthesis-calendar-sync preview ROUTE --viewer availability
+synthesis-calendar-sync migration baseline ROUTE --days 30
+synthesis-calendar-sync migration compare ROUTE
+synthesis-calendar-sync route remove ROUTE --dry-run
 synthesis-calendar-sync migration leave --confirm --single-computer home
 synthesis-calendar-sync authorize-writes office
 synthesis-calendar-sync enable ROUTE --approval TOKEN_FROM_PREVIEW

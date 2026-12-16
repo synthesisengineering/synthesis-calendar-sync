@@ -197,6 +197,40 @@ impl Client {
             _ => None,
         }
     }
+    #[cfg(any(
+        feature = "google-coordination-pilot",
+        feature = "disposable-providers"
+    ))]
+    pub fn verify_google_retirement(&self, store: &Store, group: &str, device: &str) -> Result<()> {
+        let binding = self
+            .binding()
+            .context("The pilot requires an enrolled Google coordination profile")?;
+        ensure!(
+            self.device == device
+                && binding.group_fingerprint() == group
+                && binding.matches_profile(store)?,
+            "The completed pilot belongs to a different Google group, device or vault."
+        );
+        let matches: bool = store.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key='google_coord_identity' AND value=?1)",
+            [&self.secret],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            matches,
+            "The completed pilot differs from the locally registered device identity."
+        );
+        let pending: bool = database(&store.dir)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM unsent_google)",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !pending,
+            "Settle outstanding Google dispatches before verifying pilot retirement."
+        );
+        Ok(())
+    }
     pub fn transport(&self) -> &'static str {
         match self.transport {
             Transport::Local(_) => "local",

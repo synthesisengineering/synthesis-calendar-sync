@@ -65,6 +65,15 @@ impl Api {
             url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
             "Invalid credential destination"
         );
+        if crate::BUILD_MODE.disposable_calendars() {
+            ensure!(
+                url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.origin() == self.root.origin(),
+                "Invented calendars require the same literal loopback service"
+            );
+            return Ok(());
+        }
         if url.origin() == self.root.origin() {
             return Ok(());
         }

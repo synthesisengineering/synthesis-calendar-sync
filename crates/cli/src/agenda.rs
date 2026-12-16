@@ -11,14 +11,17 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub fn date_window(date: NaiveDate, days: u64) -> Result<Window> {
+    date_window_in(date, days, &Local)
+}
+
+pub(crate) fn date_window_in<T: TimeZone>(date: NaiveDate, days: u64, zone: &T) -> Result<Window> {
     let until = date
         .checked_add_days(Days::new(days))
         .context("End date is out of range")?;
     let first = |d: NaiveDate| {
         (0..24)
             .find_map(|h| {
-                Local
-                    .from_local_datetime(&d.and_hms_opt(h, 0, 0)?)
+                zone.from_local_datetime(&d.and_hms_opt(h, 0, 0)?)
                     .earliest()
             })
             .map(|d| d.with_timezone(&Utc))

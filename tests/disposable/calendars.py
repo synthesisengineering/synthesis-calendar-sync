@@ -67,8 +67,8 @@ def marker(event):
 class Calendars(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self):
-        super().__init__(("127.0.0.1", 0), Handler)
+    def __init__(self, port=0, handler=None):
+        super().__init__(("127.0.0.1", port), handler or Handler)
         self.lock = threading.RLock()
         self.records = {"google": {}, "icloud": {}, "outlook": {}}
         self.history = []

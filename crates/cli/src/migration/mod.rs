@@ -1,5 +1,6 @@
 //! Owner-side, read-only comparison of calendars managed by another blocker.
 //! A display relationship never becomes an ownership marker or provider write receipt.
+mod baseline;
 mod review;
 mod storage;
 mod suggestions;
@@ -7,17 +8,193 @@ mod suggestions;
 mod tests;
 
 use crate::store::Store;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use calendar_sync_core::{Endpoint, Route, agenda, fingerprint};
 use calendar_sync_providers::{Event, Provider, Window};
-use chrono::{Days, Local};
-use clap::Subcommand;
+use chrono::{NaiveDate, Utc};
+use chrono_tz::Tz;
+use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn print_human(value: &Value) -> bool {
+    let string = |v: &Value| v.as_str().unwrap_or_default().replace('_', " ");
+    if let Some(blocks) = value["would_remove"].as_array() {
+        println!(
+            "Retirement preview · {} owned blocks · 0 calendar writes",
+            blocks.len()
+        );
+        for block in blocks {
+            println!(
+                "  {} – {}   {}   ({}, ID {})",
+                string(&block["start"]),
+                string(&block["end"]),
+                block["title"].as_str().unwrap_or("Busy"),
+                string(&block["verification"]),
+                block["id"].as_str().unwrap_or("?")
+            );
+        }
+        if value["coverage_complete"] != true {
+            if let Some(warning) = value["warning"].as_str() {
+                println!("{warning}");
+            } else {
+                println!(
+                    "{} pending operations need verification before removal.",
+                    value["pending_work"]
+                );
+            }
+        }
+        return true;
+    }
+    if let Some(rows) = value["rows"].as_array()
+        && value.get("unmatched_destination").is_some()
+    {
+        for row in rows {
+            println!(
+                "{} – {}   {}   ({})",
+                string(&row["start"]),
+                string(&row["end"]),
+                row["title"].as_str().unwrap_or("Busy"),
+                string(&row["state"])
+            );
+            for candidate in row["candidates"].as_array().into_iter().flatten() {
+                println!(
+                    "    {} · {}",
+                    candidate["title"].as_str().unwrap_or("Busy"),
+                    string(&candidate["kind"])
+                );
+            }
+        }
+        return true;
+    }
+    let saved = &value["baseline"];
+    if !saved.is_object() || value.get("provider_writes").is_none() {
+        return false;
+    }
+    println!(
+        "Baseline saved {} · {} originals",
+        string(&saved["saved_at"]),
+        saved["occurrence_count"]
+    );
+    let w = &saved["window"];
+    println!(
+        "{} through {} (exclusive), {} · 0 calendar writes",
+        string(&w["start_date"]),
+        string(&w["end_date_exclusive"]),
+        w["timezone"].as_str().unwrap_or("")
+    );
+    if let Some(changes) = value["changes"].as_array() {
+        let counts = &value["summary"];
+        println!(
+            "{} unchanged, {} added, {} removed, {} moved, {} with changed coverage",
+            counts["unchanged"],
+            counts["added"],
+            counts["removed"],
+            counts["moved"],
+            counts["coverage_changed"]
+        );
+        for row in changes.iter().filter(|r| r["change"] != "unchanged") {
+            let describe = |part: &Value| {
+                if part.is_null() {
+                    return "outside the saved interval".into();
+                }
+                format!(
+                    "{} – {} · {} · {} matched, {} possible",
+                    string(&part["start"]),
+                    string(&part["end"]),
+                    string(&part["state"]),
+                    part["matched_blocks"],
+                    part["possible_blocks"]
+                )
+            };
+            let title = row["title"]
+                .as_str()
+                .unwrap_or("Original no longer present");
+            println!(
+                "  {} · {}\n    {} → {}",
+                title,
+                string(&row["change"]),
+                describe(&row["before"]),
+                describe(&row["after"])
+            );
+            let delta = &row["destination_changes"];
+            println!(
+                "    Destination blocks · {} added, {} removed, {} changed",
+                delta["added"], delta["removed"], delta["changed"]
+            );
+        }
+    }
+    true
+}
 pub use storage::{
     export_confirmations, initialize, is_linked_destination, observing, replace_confirmations,
     set_observing, status,
 };
+
+#[derive(Args)]
+pub struct Direction {
+    /// Saved calendar direction to examine.
+    #[arg(required_unless_present = "sample", conflicts_with = "sample")]
+    route: Option<String>,
+    /// Use only the built-in invented calendars.
+    #[arg(long)]
+    sample: bool,
+}
+
+fn calendar_zone(sample: bool) -> Result<Tz> {
+    if sample {
+        return Ok(chrono_tz::UTC);
+    }
+    std::env::var("TZ")
+        .ok()
+        .and_then(|name| name.trim_start_matches(':').parse().ok())
+        .or_else(|| iana_time_zone::get_timezone().ok()?.parse().ok())
+        .context("Could not identify the time zone. Check this computer’s date and time settings.")
+}
+
+impl Direction {
+    fn route(&self, store: &Store) -> Result<Route> {
+        if self.sample {
+            review::example_route()
+        } else {
+            store.route(
+                self.route
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("Choose a calendar direction"))?,
+            )
+        }
+    }
+
+    fn window(&self, days: u32, zone: &Tz) -> Result<Window> {
+        let date = if self.sample {
+            NaiveDate::from_ymd_opt(2027, 3, 16).unwrap()
+        } else {
+            Utc::now().with_timezone(zone).date_naive()
+        };
+        crate::agenda::date_window_in(date, u64::from(days), zone)
+    }
+
+    fn events(
+        &self,
+        store: &Store,
+        route: &Route,
+        w: &Window,
+        simulate_unblock: bool,
+    ) -> Result<(Vec<Event>, Vec<Event>)> {
+        if self.sample {
+            let (_, originals, mut copies) = review::example()?;
+            if simulate_unblock {
+                copies.retain(|event| event.id != "legacy-band");
+            }
+            return Ok((originals, copies));
+        }
+        ensure!(
+            !simulate_unblock,
+            "The unblock demonstration requires invented calendars."
+        );
+        Ok((read(store, &route.from, w)?, read(store, &route.to, w)?))
+    }
+}
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -35,15 +212,31 @@ pub enum Command {
     },
     /// Compare one source and destination direction, or practice on invented events.
     Review {
-        #[arg(required_unless_present = "sample", conflicts_with = "sample")]
-        route: Option<String>,
-        #[arg(long)]
-        sample: bool,
+        #[command(flatten)]
+        direction: Direction,
         /// Ask the local model to rank unresolved candidates without changing a relationship.
         #[arg(long)]
         suggest: bool,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=366))]
         days: u32,
+    },
+    /// Save a private, read-only record of coverage before changing a blocker.
+    Baseline {
+        #[command(flatten)]
+        direction: Direction,
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=366))]
+        days: u32,
+        /// Replace this direction’s previous saved baseline.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Read both calendars again over the exact dates in the saved baseline.
+    Compare {
+        #[command(flatten)]
+        direction: Direction,
+        /// Show what would change if the example's legacy Busy block disappeared.
+        #[arg(long, requires = "sample")]
+        simulate_unblock: bool,
     },
     /// Group a reviewed foreign copy with its original on this profile.
     Confirm {
@@ -102,26 +295,35 @@ pub fn run(store: &Store, cmd: Command) -> Result<Value> {
             status(store)
         }
         Command::Review {
-            route,
-            sample,
+            direction,
             days,
             suggest,
         } => {
-            if sample {
-                let (route, source, destination) = review::example()?;
-                let report = review::report(store, &route, &source, &destination, true, None)?;
-                return Ok(suggestions::apply(report, suggest));
-            }
-            let route = store.route(&route.ok_or_else(|| anyhow::anyhow!("Choose a route"))?)?;
-            let today = Local::now().date_naive();
-            let window = crate::agenda::date_window(today, u64::from(days))?;
-            let source = read(store, &route.from, &window)?;
-            let destination = read(store, &route.to, &window)?;
-            let mut report =
-                review::report(store, &route, &source, &destination, false, Some(&window))?;
-            report["through_exclusive"] = json!(today + Days::new(u64::from(days)));
+            let route = direction.route(store)?;
+            let zone = calendar_zone(direction.sample)?;
+            let window = direction.window(days, &zone)?;
+            let (source, destination) = direction.events(store, &route, &window, false)?;
+            let mut report = review::report(
+                store,
+                &route,
+                &source,
+                &destination,
+                direction.sample,
+                Some(&window),
+            )?;
+            report["through_exclusive"] = json!(window.end.with_timezone(&zone).date_naive());
+            report["baseline"] = baseline::metadata(store, &route.id, direction.sample)?;
             Ok(suggestions::apply(report, suggest))
         }
+        Command::Baseline {
+            direction,
+            days,
+            replace,
+        } => baseline::save(store, &direction, days, replace),
+        Command::Compare {
+            direction,
+            simulate_unblock,
+        } => baseline::compare(store, &direction, simulate_unblock),
         Command::Confirm { candidate, sample } => {
             storage::decide(store, &candidate, sample, "linked")
         }

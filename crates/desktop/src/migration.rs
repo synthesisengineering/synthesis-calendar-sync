@@ -1,6 +1,10 @@
-use crate::client::{Job, Worker, words};
+mod coverage;
+
+use crate::client::{Job, StartView, Worker, words};
 use crate::device_setup::DeviceSetup;
+use crate::retirement::Retirement;
 use crate::view::{Slot, card, dated_interval, field, human, list, muted, primary, title};
+use coverage::Coverage;
 use eframe::egui::{self, Context, Ui};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -33,32 +37,50 @@ fn label_input(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
 #[derive(Default)]
 pub struct Migration {
     route: String,
-    requested: Option<String>,
+    generation: u64,
+    requested: bool,
     report: Option<Value>,
     error: Option<String>,
+    coverage_open: bool,
+    coverage: Coverage,
     confirm_leave: bool,
     local_name: String,
 }
 impl Migration {
-    pub fn review_route(&mut self, route: &str, ctx: &Context, worker: &mut Worker) {
-        self.route = route.into();
-        self.load(ctx, worker);
-    }
-    fn key(&self) -> String {
-        if self.route.is_empty() {
-            "sample".into()
-        } else {
-            self.route.clone()
+    pub fn new(view: StartView) -> Self {
+        Self {
+            coverage_open: matches!(view, StartView::Coverage | StartView::CoverageExample),
+            coverage: Coverage::new(matches!(view, StartView::CoverageExample)),
+            ..Default::default()
         }
+    }
+    fn select(&mut self, route: String) {
+        if self.route == route {
+            return;
+        }
+        self.route = route;
+        self.generation += 1;
+        self.requested = false;
+        self.report = None;
+        self.error = None;
+        self.coverage = Coverage::new(false);
+    }
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+    pub fn review_route(&mut self, route: &str, ctx: &Context, worker: &mut Worker) {
+        self.select(route.into());
+        self.coverage_open = false;
+        self.load(ctx, worker);
     }
     pub fn load(&mut self, ctx: &Context, worker: &mut Worker) {
         self.request(ctx, worker, false);
     }
     fn request(&mut self, ctx: &Context, worker: &mut Worker, suggest: bool) {
-        let key = self.key();
         if worker
             .pending
-            .contains_key(&Job::MigrationReview(key.clone()))
+            .contains_key(&Job::MigrationReview(self.generation))
+            || self.coverage.busy()
         {
             return;
         }
@@ -71,12 +93,12 @@ impl Migration {
         if suggest {
             args.push("--suggest".into());
         }
-        self.requested = Some(key.clone());
+        self.requested = true;
         self.report = None;
         self.error = None;
         worker.start(
             ctx,
-            Job::MigrationReview(key),
+            Job::MigrationReview(self.generation),
             if suggest {
                 "Asking the local model to rank review candidates"
             } else {
@@ -86,29 +108,74 @@ impl Migration {
             None,
         );
     }
-    pub fn accept(&mut self, key: &str, result: Result<Value, String>) {
-        if self.requested.as_deref() != Some(key) || key != self.key() {
+    pub fn accept(&mut self, generation: u64, result: Result<Value, String>) {
+        if !self.requested || !self.is_current(generation) {
             return;
         }
         match result {
-            Ok(v) => self.report = Some(v),
+            Ok(v) => {
+                self.coverage.reviewed(&v["baseline"]);
+                self.report = Some(v);
+            }
             Err(e) => self.error = Some(e),
+        }
+    }
+    pub fn accept_coverage(&mut self, generation: u64, result: Result<Value, String>) {
+        if self.is_current(generation)
+            && let Some(report) = &self.report
+        {
+            self.coverage
+                .accept(field(report, "route_id"), self.route.is_empty(), result);
         }
     }
     pub fn checked(&self) -> Result<bool, String> {
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
+        if self.coverage_open && self.report.is_some() {
+            return self.coverage.checked();
+        }
         Ok(self.report.as_ref().is_some_and(|v| v["rows"].is_array()))
     }
-    pub fn ui(&mut self, ui: &mut Ui, status: &Value, worker: &mut Worker) {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        status: &Value,
+        worker: &mut Worker,
+        retirement: &mut Retirement,
+    ) {
         title(
             ui,
-            "Migration review",
-            "Compare one calendar direction while your existing blocker continues to run.",
+            if self.coverage_open {
+                "Coverage over time"
+            } else {
+                "Migration review"
+            },
+            if self.coverage_open {
+                "Compare availability on one destination calendar with a saved baseline."
+            } else {
+                "Compare one calendar direction while your existing blocker continues to run."
+            },
         );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(!self.coverage_open, "Evidence and decisions")
+                .clicked()
+            {
+                self.coverage_open = false;
+                self.coverage.cancel_replace();
+            }
+            if ui
+                .selectable_label(self.coverage_open, "Coverage over time")
+                .clicked()
+            {
+                self.coverage_open = true;
+            }
+        });
         let mode = &status["migration"];
-        if let Some(observing) = mode["observation"].as_bool() {
+        if !self.coverage_open
+            && let Some(observing) = mode["observation"].as_bool()
+        {
             card().show(ui, |ui| {
                 ui.strong(if observing {
                     "Observation · read only"
@@ -180,41 +247,65 @@ impl Migration {
             .map(label)
             .unwrap_or_else(|| "Invented calendars".into());
         ui.horizontal_wrapped(|ui| {
-            let previous = self.route.clone();
+            let mut selected = self.route.clone();
             egui::ComboBox::from_label("Calendar direction").selected_text(chosen).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.route, String::new(), "Invented calendars");
+                ui.selectable_value(&mut selected, String::new(), "Invented calendars");
                 for route in routes {
-                    ui.selectable_value(&mut self.route, field(route, "id").into(), label(route));
+                    ui.selectable_value(&mut selected, field(route, "id").into(), label(route));
                 }
             });
-            if previous != self.route {
-                self.report = None;
-                self.requested = None;
-                self.error = None;
+            if self.route != selected {
+                self.select(selected);
+                retirement.clear();
+            }
+            if !self.route.is_empty() && routes.iter().any(|row| row["id"] == self.route) {
+                retirement.control(ui, &self.route, worker);
+            }
+            if self.coverage_open {
+                if !self.route.is_empty() && (self.report.is_none() || self.error.is_some()) &&
+                    ui.add_enabled(!worker.pending.contains_key(&Job::MigrationReview(self.generation)), egui::Button::new("Read this direction")).clicked() {
+                    self.load(ui.ctx(), worker);
+                }
+                return;
             }
             if ui
-                .button(if self.route.is_empty() {
+                .add_enabled(!self.coverage.busy(), egui::Button::new(if self.route.is_empty() {
                     "Review example"
                 } else {
                     "Read calendars"
-                })
+                }))
                 .clicked()
             {
                 self.load(ui.ctx(), worker);
             }
-            if ui.add_enabled(!worker.pending.contains_key(&Job::MigrationReview(self.key())), egui::Button::new("Ask local model")).on_hover_text("Rank up to eight unresolved originals and twelve candidates each using titles and observed evidence on this computer.").clicked() {
+            if ui.add_enabled(!self.coverage.busy() && !worker.pending.contains_key(&Job::MigrationReview(self.generation)), egui::Button::new("Ask local model")).on_hover_text("Rank up to eight unresolved originals and twelve candidates each using titles and observed evidence on this computer.").clicked() {
                 self.request(ui.ctx(), worker, true);
             }
         });
-        if self.route.is_empty() && self.requested.is_none() {
+        retirement.details(ui, &self.route);
+        if self.route.is_empty() && !self.requested {
             self.load(ui.ctx(), worker);
         }
         if let Some(e) = &self.error {
             ui.label(e);
+            if self.coverage_open && self.route.is_empty() && ui.button("Retry example").clicked() {
+                self.load(ui.ctx(), worker);
+            }
         }
         let Some(report) = &self.report else {
             return;
         };
+        if self.coverage_open {
+            ui.strong(format!(
+                "{} to {}",
+                crate::view::calendar_name(field(report, "from")),
+                crate::view::calendar_name(field(report, "to"))
+            ));
+            if self.coverage.ui(ui, &self.route, self.generation, worker) {
+                self.load(ui.ctx(), worker);
+            }
+            return;
+        }
         let sample = report["sample"] == true;
         muted(
             ui,
@@ -269,7 +360,10 @@ impl Migration {
             .unwrap_or_default();
         muted(ui, summary);
         let mut change: Option<Vec<String>> = None;
-        let busy = worker.pending.contains_key(&Job::MigrationChange);
+        let busy = self.coverage.busy()
+            || worker
+                .pending
+                .contains_key(&Job::MigrationChange(self.generation));
         for (i, row) in list(report, "rows").iter().enumerate() {
             egui::CollapsingHeader::new(format!("{}   ·   {}", field(row, "title"), human(field(row, "state")))).id_salt(("migration-row", field(row, "id"))).default_open(i == 0).show(ui, |ui| {
                 muted(ui, interval(row));
@@ -368,7 +462,7 @@ impl Migration {
         if let Some(args) = change {
             worker.start(
                 ui.ctx(),
-                Job::MigrationChange,
+                Job::MigrationChange(self.generation),
                 "Recording a local review decision",
                 args,
                 None,
@@ -627,15 +721,18 @@ mod tests {
     use super::*;
     #[test]
     fn review_replies_do_not_cross_calendar_directions() {
-        let mut review = Migration {
-            route: "current".into(),
-            requested: Some("current".into()),
-            ..Default::default()
-        };
-        review.accept("sample", Ok(serde_json::json!({"rows":[]})));
+        let mut review = Migration::default();
+        review.select("current".into());
+        let stale = review.generation;
+        review.select("another".into());
+        review.select("current".into());
+        review.requested = true;
+        review.accept(stale, Ok(serde_json::json!({"rows":[]})));
         assert!(!review.checked().unwrap());
-        review.accept("current", Ok(serde_json::json!({"rows":[]})));
+        review.accept(review.generation, Ok(serde_json::json!({"rows":[]})));
         assert!(review.checked().unwrap());
+        review.accept_coverage(stale, Err("An old route reply".into()));
+        assert!(review.coverage.checked().unwrap());
         assert_eq!(
             decision_args("confirm", "e", true),
             words(&["migration", "confirm", "e", "--sample"])

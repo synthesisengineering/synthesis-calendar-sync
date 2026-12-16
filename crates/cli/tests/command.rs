@@ -125,3 +125,107 @@ fn empty_install_roundtrips_status_and_declines_unknown_routes() {
     assert!(!err.status.success());
     assert!(String::from_utf8_lossy(&err.stderr).contains("Route not found"));
 }
+
+#[test]
+fn build_reports_the_calendar_and_coordination_modes_separately() {
+    let root = tempfile::tempdir().unwrap();
+    let status = invoke(&[
+        "--data-dir",
+        root.path().to_str().unwrap(),
+        "--json",
+        "status",
+    ]);
+    let pilot = cfg!(feature = "google-coordination-pilot");
+    let disposable = cfg!(feature = "disposable-providers");
+    assert_eq!(
+        status["build_mode"],
+        if pilot {
+            "google_coordination_pilot"
+        } else if disposable {
+            "disposable"
+        } else {
+            "standard"
+        }
+    );
+    assert_eq!(status["disposable_providers"], disposable);
+    assert_eq!(status["disposable_calendars"], pilot || disposable);
+}
+
+#[cfg(any(
+    feature = "disposable-providers",
+    feature = "google-coordination-pilot"
+))]
+#[test]
+fn fixture_cli_rejects_calendar_credentials_before_prompting() {
+    let root = tempfile::tempdir().unwrap();
+    for args in [
+        &["connect", "google", "--name", "invented"][..],
+        &["connect", "outlook", "--name", "invented"],
+        &["connect", "icloud", "--name", "invented"],
+        &["authorize-writes", "invented"],
+        &["authorize-readers", "invented"],
+        &["disconnect", "invented"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_synthesis-calendar-sync"))
+            .arg("--data-dir")
+            .arg(root.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("credential changes are disabled")
+        );
+    }
+}
+
+#[test]
+fn pilot_profile_cannot_be_mistaken_for_an_installed_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = || Command::new(env!("CARGO_BIN_EXE_synthesis-calendar-sync"));
+    if cfg!(feature = "google-coordination-pilot") {
+        let output = cli().args(["status", "--json"]).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--data-dir"));
+        std::fs::write(root.path().join("state.sqlite"), b"existing installation").unwrap();
+        let output = cli()
+            .arg("--data-dir")
+            .arg(root.path())
+            .args(["status", "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("already contains a calendar database")
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("state.sqlite")).unwrap(),
+            b"existing installation"
+        );
+        let profile = root.path().join("pilot");
+        let args = profile.to_str().unwrap();
+        invoke(&["--data-dir", args, "--json", "status"]);
+        assert!(profile.join(".google-coordination-pilot").is_file());
+        for action in ["install", "uninstall"] {
+            let output = cli()
+                .args(["--data-dir", args, "service", action])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Use watch"));
+        }
+    } else {
+        std::fs::write(root.path().join(".google-coordination-pilot"), []).unwrap();
+        let output = cli()
+            .arg("--data-dir")
+            .arg(root.path())
+            .arg("status")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("pilot build"));
+        assert!(!root.path().join("state.sqlite").exists());
+    }
+}

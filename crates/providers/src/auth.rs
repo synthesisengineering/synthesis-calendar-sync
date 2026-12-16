@@ -50,6 +50,7 @@ fn save(account: &Account, credentials: &Credentials) -> Result<()> {
 }
 
 pub fn disconnect(account: &Account) -> Result<()> {
+    crate::require_calendar_credentials()?;
     calendar_vault(account)?.remove()
 }
 
@@ -153,6 +154,7 @@ pub fn connect_oauth(
     observing: bool,
     open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
+    crate::require_calendar_credentials()?;
     if verify_readers {
         ensure!(
             account.provider == ProviderKind::Outlook,
@@ -177,6 +179,7 @@ pub fn authorize_readers(
     observing: bool,
     open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
+    crate::require_calendar_credentials()?;
     ensure!(
         account.provider == ProviderKind::Outlook,
         "Individual reader verification is for Microsoft work or school accounts"
@@ -245,6 +248,7 @@ fn reader_grant(
 
 /// Upgrade an existing OAuth connection only after both grants identify the same account.
 pub fn authorize_writes(account: &Account, launch: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    crate::require_calendar_credentials()?;
     let existing = load(account)?;
     let Credentials::OAuth {
         client_id,
@@ -416,6 +420,7 @@ fn grant(
 }
 
 pub fn connect_icloud(account: &Account, apple_id: &str, app_password: &str) -> Result<()> {
+    crate::require_calendar_credentials()?;
     ensure!(
         account.provider == ProviderKind::Icloud,
         "Expected an iCloud account"
@@ -432,7 +437,10 @@ pub fn connect_icloud(account: &Account, apple_id: &str, app_password: &str) -> 
     save(account, &credentials)
 }
 
-#[cfg(not(feature = "disposable-providers"))]
+#[cfg(not(any(
+    feature = "disposable-providers",
+    feature = "google-coordination-pilot"
+)))]
 pub(super) fn open(account: &Account) -> Result<Provider> {
     from_credentials(account, &load(account)?, true)
 }

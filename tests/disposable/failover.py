@@ -298,6 +298,14 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
                 and "pairing_code" not in joined,
                 "Joining must attach the device as a viewer and keep its key private",
             )
+        groups = [
+            device.run("coordination", "profile")["group_fingerprint"] for device in profiles
+        ]
+        check(
+            all(isinstance(group, str) and len(group) == 64 for group in groups)
+            and len(set(groups)) == 1,
+            "Enrolled computers could not verify the same Google group without revealing its key",
+        )
         refused = viewer.run("coordination", "google-pair-code", ok=False)
         check(
             "error" in refused and code not in json.dumps(refused),

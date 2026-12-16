@@ -6,18 +6,18 @@ use crate::store::Store;
 use anyhow::{Result, ensure};
 use calendar_sync_core::{Endpoint, Policy, Route, bounds, fingerprint, sample};
 use calendar_sync_providers::{Event, Span, Window};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 type TimeRange = (DateTime<Utc>, DateTime<Utc>);
-fn times(span: &Span) -> Result<TimeRange> {
+fn times(span: &Span, zone: &impl TimeZone) -> Result<TimeRange> {
     span.validate()?;
     match span {
         Span::Timed { start, end } => Ok((*start, *end)),
         Span::AllDay { start, end } => {
-            let w = crate::agenda::date_window(*start, (*end - *start).num_days() as u64)?;
+            let w = crate::agenda::date_window_in(*start, (*end - *start).num_days() as u64, zone)?;
             Ok((w.start, w.end))
         }
     }
@@ -48,6 +48,8 @@ fn label(event: &Event) -> &str {
 #[derive(Serialize)]
 struct Candidate {
     id: String,
+    destination_ref: String,
+    busy: bool,
     relation_id: Option<String>,
     kind: &'static str,
     title: String,
@@ -77,6 +79,45 @@ pub(super) struct Analysis {
     relations: Vec<Value>,
     pub held: BTreeSet<String>,
 }
+
+impl Analysis {
+    /// Titles are available only for the current display. The stored projection has
+    /// stable occurrence references and availability evidence, independent of titles.
+    pub(super) fn into_projection(self) -> super::baseline::Projection {
+        use super::baseline::{Block, Occurrence, Projection};
+        let mut projection = Projection::default();
+        for row in self.rows {
+            let blocks = row
+                .candidates
+                .into_iter()
+                .map(|c| {
+                    (
+                        c.destination_ref,
+                        Block {
+                            kind: c.kind.into(),
+                            start: c.start,
+                            end: c.end,
+                            all_day: c.all_day,
+                            busy: c.busy,
+                        },
+                    )
+                })
+                .collect();
+            projection.titles.insert(row.id.clone(), row.title);
+            projection.occurrences.insert(
+                row.id,
+                Occurrence {
+                    state: row.state.into(),
+                    start: row.start,
+                    end: row.end,
+                    all_day: row.all_day,
+                    blocks,
+                },
+            );
+        }
+        projection
+    }
+}
 struct Indexed<'a> {
     event: &'a Event,
     key: String,
@@ -89,6 +130,24 @@ pub(super) fn analyze(
     destination: &[Event],
     decisions: &[Relation],
     sample: bool,
+) -> Result<Analysis> {
+    analyze_in(
+        route,
+        source,
+        destination,
+        decisions,
+        sample,
+        &super::calendar_zone(sample)?,
+    )
+}
+
+pub(super) fn analyze_in(
+    route: &Route,
+    source: &[Event],
+    destination: &[Event],
+    decisions: &[Relation],
+    sample: bool,
+    zone: &impl TimeZone,
 ) -> Result<Analysis> {
     let mut rows = Vec::new();
     let mut evidence = Vec::new();
@@ -130,7 +189,7 @@ pub(super) fn analyze(
         dest.push(Indexed {
             event,
             key,
-            range: times(&event.span)?,
+            range: times(&event.span, zone)?,
             notion,
         });
     }
@@ -152,7 +211,7 @@ pub(super) fn analyze(
             seen_source.insert(&event.id),
             "Source snapshot contains duplicate occurrence identities. Review again."
         );
-        originals.push((times(&event.span)?, event));
+        originals.push((times(&event.span, zone)?, event));
     }
     originals.sort_by(|a, b| (a.0, &a.1.id).cmp(&(b.0, &b.1.id)));
     let mut labels: BTreeMap<String, String> = dest
@@ -310,6 +369,8 @@ pub(super) fn analyze(
             let (ds, de, ad) = bounds(&e.span);
             list.push(Candidate {
                 id: token,
+                destination_ref: d.key.clone(),
+                busy: !e.free && !e.declined,
                 relation_id: prior.map(|r| r.id.clone()),
                 kind,
                 title: label(e).into(),
@@ -414,16 +475,20 @@ pub(super) fn report(
     )
 }
 
+pub(super) fn example_route() -> Result<Route> {
+    Route::new(
+        Endpoint::parse("google/example-household")?,
+        Endpoint::parse("outlook/example-desk")?,
+        Policy::default(),
+    )
+}
+
 pub(super) fn example() -> Result<(Route, Vec<Event>, Vec<Event>)> {
     let mut original: Vec<_> = sample::source_events("normal")
         .into_iter()
         .map(|(_, e, _)| e)
         .collect();
-    let route = Route::new(
-        Endpoint::parse("google/example-household")?,
-        Endpoint::parse("outlook/example-desk")?,
-        Policy::default(),
-    )?;
+    let route = example_route()?;
     original[0].ical_uid = Some("school-fitting@example.invalid".into());
     original[0].open_url =
         Some("https://calendar.google.com/calendar/event?eid=example-fitting".into());

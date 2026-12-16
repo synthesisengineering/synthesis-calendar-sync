@@ -385,3 +385,19 @@ fn disposable_entry_points_use_only_the_supplied_loopback_port() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(not(feature = "disposable-providers"))]
+#[test]
+fn live_coordination_uses_the_fixed_google_origins() -> Result<()> {
+    let network = Transport::configured()?;
+    assert_eq!(
+        network.docs.as_str(),
+        "https://docs.googleapis.com/v1/documents/"
+    );
+    assert_eq!(
+        network.drive.as_str(),
+        "https://www.googleapis.com/drive/v3/"
+    );
+    assert_eq!(DRIVE_FILE, "https://www.googleapis.com/auth/drive.file");
+    Ok(())
+}

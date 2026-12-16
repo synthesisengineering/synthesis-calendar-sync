@@ -74,9 +74,14 @@ fn projection(
     source: &[Event],
     dest: &[Event],
     w: &Window,
-    model: &mut Model,
+    model: &mut Option<Model>,
 ) -> Result<Vec<Change>> {
     let tracked = store.tracked(&route.id)?;
+    if !route.policy.uses_classification(audience) {
+        return reconcile(route, audience, source, dest, &tracked, w, |_| {
+            Decision::unknown("Busy-only visibility")
+        });
+    }
     let mut decisions = BTreeMap::new();
     for event in source.iter().filter(|e| {
         !e.free
@@ -84,6 +89,10 @@ fn projection(
             && e.mirror_key.is_none()
             && !route.excluded.contains(&route.source_ref(&e.id))
     }) {
+        let model = match &mut *model {
+            Some(existing) => existing,
+            slot @ None => slot.insert(Model::discover()?),
+        };
         let key = model.persistent_key(event);
         let cached = match &key {
             Some(key) => store.decision(key)?,
@@ -129,7 +138,7 @@ fn migration_holds(
 fn read_preview(
     store: &Store,
     route: &Route,
-    model: &mut Model,
+    model: &mut Option<Model>,
     viewer: Option<Viewer>,
     sources: &mut SourceSnapshots,
 ) -> Result<Value> {
@@ -148,7 +157,7 @@ fn read_preview(
     let token = store.preview_receipt(&route.id, &digest)?;
     Ok(
         json!({"route_id":route.id,"approval":token,"approval_valid_minutes":30,"window":w,
-        "audience":audience,"rows":rows(route,&changes),"model":model.name,"enabled":route.enabled,
+        "audience":audience,"rows":rows(route,&changes),"model":model.as_ref().filter(|_| route.policy.uses_classification(&audience)).and_then(|m| m.name.as_deref()),"enabled":route.enabled,
         "held_for_migration":held,"possible_existing_blocks":existing_blocks(route,&source,&dest)}),
     )
 }
@@ -204,7 +213,7 @@ fn viewer_projection(changes: &[Change], viewer: Viewer) -> Value {
     json!({"rows":output.into_iter().map(|(day,start,end,title)|json!({"start":start,"end":end,"all_day":day,"title":title})).collect::<Vec<_>>()})
 }
 pub fn preview(store: &Store, id: Option<&str>, viewer: Option<Viewer>) -> Result<Value> {
-    let mut model = Model::discover()?;
+    let mut model = None;
     let mut sources = SourceSnapshots::new();
     if let Some(id) = id {
         return read_preview(store, &store.route(id)?, &mut model, viewer, &mut sources);
@@ -447,7 +456,7 @@ fn suspend_rich_titles(store: &Store, route: &mut Route) -> Result<()> {
 fn sync_one(
     store: &Store,
     route: &Route,
-    model: &mut Model,
+    model: &mut Option<Model>,
     sources: &mut SourceSnapshots,
     lease: &mut Lease,
 ) -> Result<Value> {
@@ -593,7 +602,7 @@ pub fn sync(store: &Store, id: Option<&str>) -> Result<Value> {
     if routes.is_empty() {
         return Ok(json!({"synced": [], "errors": []}));
     }
-    let mut model = Model::discover()?;
+    let mut model = None;
     let mut complete = Vec::new();
     let mut sources = SourceSnapshots::new();
     let mut errors = Vec::new();
@@ -641,20 +650,41 @@ pub fn retire(store: &Store, route: &Route) -> Result<()> {
     );
     let w = window();
     let destination = api.events(&route.to.calendar, &w)?;
-    let mut tracked = store.tracked(&route.id)?;
+    let changes = retirement_changes(route, &destination, store.tracked(&route.id)?, &w)?;
+    apply(
+        store,
+        route,
+        &mut api,
+        &changes,
+        &lease,
+        &recovery.confirmed,
+    )
+}
+
+fn retirement_changes(
+    route: &Route,
+    destination: &[Event],
+    mut tracked: BTreeMap<String, Tracked>,
+    w: &Window,
+) -> Result<Vec<Change>> {
     let mut changes = reconcile(
         route,
         &Audience::Unknown,
         &[],
-        &destination,
+        destination,
         &tracked,
-        &w,
+        w,
         |_| Decision::unknown("Cleanup"),
     )?;
     for c in &changes {
         tracked.remove(&c.mirror.key);
     }
-    for t in tracked.into_values() {
+    let prefix = format!("scs1-{}-", route.id);
+    for (key, t) in tracked {
+        ensure!(
+            key == t.mirror.key && key.starts_with(&prefix),
+            "Saved ownership evidence belongs to another direction"
+        );
         changes.push(Change {
             action: Action::Remove,
             mirror: t.mirror,
@@ -663,12 +693,52 @@ pub fn retire(store: &Store, route: &Route) -> Result<()> {
             status: "Remove route".into(),
         });
     }
-    apply(
-        store,
-        route,
-        &mut api,
-        &changes,
-        &lease,
-        &recovery.confirmed,
+    Ok(changes)
+}
+
+pub fn retirement_preview(store: &Store, route: &Route) -> Result<Value> {
+    let w = window();
+    let (api, _) = destination(store, route, false)?;
+    let events = api.events(&route.to.calendar, &w)?;
+    let visible: BTreeSet<_> = events
+        .iter()
+        .filter_map(|e| e.mirror_key.as_deref())
+        .collect();
+    let mut tracked = store.tracked(&route.id)?;
+    let (pending, warning) = match coordination::retirement_evidence(store, &route.id) {
+        Ok(shared) => {
+            for key in shared.removed {
+                tracked.remove(&key);
+            }
+            for t in shared.confirmed {
+                tracked.insert(t.mirror.key.clone(), t);
+            }
+            (Some(shared.pending), None)
+        }
+        Err(error) => (
+            None,
+            Some(format!("Shared receipts could not be checked: {error}")),
+        ),
+    };
+    let mut rows = Vec::new();
+    for c in retirement_changes(route, &events, tracked, &w)? {
+        let receipt = c.previous.context("Missing destination evidence")?;
+        let (start, end, all_day) = calendar_sync_core::bounds(&c.mirror.span);
+        let verification = if visible.contains(c.mirror.key.as_str()) {
+            "visible_marker"
+        } else {
+            "saved_receipt"
+        };
+        rows.push(
+            json!({"key":c.mirror.key,"id":receipt.id,"title":c.mirror.title,
+            "start":start,"end":end,"all_day":all_day,"verification":verification}),
+        );
+    }
+    rows.sort_by(|a, b| {
+        (a["start"].as_str(), a["key"].as_str()).cmp(&(b["start"].as_str(), b["key"].as_str()))
+    });
+    Ok(
+        json!({"route_id":route.id,"dry_run":true,"provider_writes":0,"count":rows.len(),
+        "would_remove":rows,"window":w,"pending_work":pending,"coverage_complete":pending==Some(0),"warning":warning}),
     )
 }
