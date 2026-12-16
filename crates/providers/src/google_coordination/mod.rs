@@ -20,6 +20,8 @@ pub use document::Document;
 pub use grant::{reconnect, sign_in};
 
 pub(super) const DRIVE_FILE: &str = "https://www.googleapis.com/auth/drive.file";
+/// Time for the device owner to finish the Drive consent prompt in their browser.
+pub const SIGN_IN_WINDOW: Duration = Duration::from_secs(15 * 60);
 const TITLE: &str = "Synthesis Calendar Sync - Device Coordination";
 const DOC_TYPE: &str = "application/vnd.google-apps.document";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;

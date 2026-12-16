@@ -83,6 +83,14 @@ def macos(binary, out, staging, version, stem):
     resources = contents / "Resources"
     resources.mkdir(parents=True)
     include_binaries(binary, mac)
+    reader = mac / "MacCalendarReader"
+    arch = "arm64" if stem.endswith("aarch64-apple-darwin") else "x86_64"
+    run(
+        "xcrun", "swiftc", "-O", "-parse-as-library",
+        "-target", arch + "-apple-macosx13.0",
+        HERE / "MacCalendarReader.swift", "-o", reader,
+    )
+    run(reader, "self-check")
     shutil.copy2(ROOT / "LICENSE", resources)
     with (contents / "Info.plist").open("wb") as dest:
         plistlib.dump(
@@ -94,11 +102,13 @@ def macos(binary, out, staging, version, stem):
                 "CFBundlePackageType": "APPL",
                 "CFBundleIconFile": "CalendarSync.icns",
                 "CFBundleInfoDictionaryVersion": "6.0",
-                "CFBundleShortVersionString": version,
+                "CFBundleShortVersionString": version.split("-")[0],
                 "CFBundleVersion": version.split("-")[0],
                 "LSMinimumSystemVersion": "13.0",
                 "NSHighResolutionCapable": True,
                 "NSPrincipalClass": "NSApplication",
+                "NSCalendarsFullAccessUsageDescription": "Compare busy times and view events on calendars you select. This device reader never changes calendar events.",
+                "NSCalendarsUsageDescription": "Read selected calendars to compare availability on this Mac.",
             },
             dest,
         )
@@ -112,7 +122,7 @@ def macos(binary, out, staging, version, stem):
     sign = ["codesign", "--force", "--sign", identity]
     if identity != "-":
         sign.extend(["--timestamp", "--options", "runtime"])
-    for path in [mac / CLI, mac / GUI, app]:
+    for path in [reader, mac / CLI, mac / GUI, app]:
         run(*sign, path)
     run("codesign", "--verify", "--deep", "--strict", app)
     link = root / "usr/local/bin" / CLI

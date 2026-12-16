@@ -6,7 +6,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -101,12 +102,23 @@ fn random() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn callback(stream: &mut TcpStream, state: &str, redirect: &Url) -> Result<Option<String>> {
-    // Accepted sockets can inherit the listener's nonblocking flag on BSDs.
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let mut request = String::new();
-    BufReader::new(stream.try_clone()?.take(8192)).read_line(&mut request)?;
+// The browser can connect speculatively, then return the grant on a different
+// connection. No one socket owns the sign-in deadline.
+const MAX_PENDING: usize = 8;
+const REQUEST_LIMIT: usize = 8192;
+
+struct BrowserConnection {
+    stream: TcpStream,
+    request: Vec<u8>,
+    expires: Instant,
+}
+
+fn callback(
+    request: &str,
+    stream: &mut TcpStream,
+    state: &str,
+    redirect: &Url,
+) -> Result<Option<String>> {
     let mut parts = request.split_whitespace();
     if parts.next() != Some("GET") {
         return Ok(None);
@@ -114,35 +126,117 @@ fn callback(stream: &mut TcpStream, state: &str, redirect: &Url) -> Result<Optio
     let Some(path) = parts.next() else {
         return Ok(None);
     };
-    if !path.starts_with("/?") {
+    if !path.starts_with("/?") || !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
         return Ok(None);
     }
-    let url = redirect.join(path)?;
+    let Ok(url) = redirect.join(path) else {
+        return Ok(None);
+    };
     let param = |key: &str| {
-        url.query_pairs()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.into_owned())
+        let mut fields = url.query_pairs().filter(|(k, _)| k == key);
+        let value = fields.next()?.1.into_owned();
+        fields.next().is_none().then_some(value)
     };
     if param("state").as_deref() != Some(state) {
         return Ok(None);
     }
-    let code = param("code").filter(|v| !v.is_empty());
+    let code =
+        param("code").filter(|v| !v.is_empty() && !url.query_pairs().any(|(k, _)| k == "error"));
     let message = if code.is_some() {
         "You may close this tab and return to Calendar Sync."
     } else {
         "Sign-in was cancelled. Return to Calendar Sync."
     };
-    write!(
+    // A browser closing its tab cannot invalidate an already received grant.
+    let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
         message.len(),
         message
-    )?;
+    );
     ensure!(
         code.is_some(),
         "The provider did not authorize this account"
     );
     Ok(code)
+}
+
+fn wait_for_return(
+    listener: TcpListener,
+    state: &str,
+    redirect: &Url,
+    deadline: Instant,
+) -> Result<String> {
+    listener.set_nonblocking(true)?;
+    let mut pending = VecDeque::with_capacity(MAX_PENDING);
+    while Instant::now() < deadline {
+        // Bound the work per iteration so existing clients and expiry always run.
+        for _ in 0..MAX_PENDING {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    if pending.len() == MAX_PENDING {
+                        pending.pop_front();
+                    }
+                    pending.push_back(BrowserConnection {
+                        stream,
+                        request: Vec::new(),
+                        expires: Instant::now() + Duration::from_secs(3),
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Interrupted | ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        for _ in 0..pending.len() {
+            let Some(mut peer) = pending.pop_front() else {
+                break;
+            };
+            if Instant::now() >= peer.expires {
+                continue;
+            }
+            let mut buf = [0; REQUEST_LIMIT];
+            match peer
+                .stream
+                .read(&mut buf[..REQUEST_LIMIT - peer.request.len()])
+            {
+                Ok(0) => continue,
+                Ok(n) => peer.request.extend_from_slice(&buf[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    pending.push_back(peer);
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            let Some(end) = peer.request.iter().position(|b| *b == b'\n') else {
+                if peer.request.len() < REQUEST_LIMIT {
+                    pending.push_back(peer);
+                }
+                continue;
+            };
+            let Ok(line) = std::str::from_utf8(&peer.request[..end]) else {
+                continue;
+            };
+            if let Some(code) = callback(line, &mut peer.stream, state, redirect)? {
+                return Ok(code);
+            }
+            let _ = peer.stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            );
+        }
+        sleep(Duration::from_millis(25));
+    }
+    bail!("Timed out waiting for browser authorization. Start a new sign-in in Calendar Sync.")
 }
 
 /// Launch the OS browser in the callback. Never collect an identity password in the app.
@@ -306,6 +400,14 @@ pub(super) struct BrowserCode {
     pub verifier: String,
 }
 
+fn browser_window(scope: &str) -> Duration {
+    if scope == crate::google_coordination::DRIVE_FILE {
+        crate::google_coordination::SIGN_IN_WINDOW
+    } else {
+        Duration::from_secs(240)
+    }
+}
+
 pub(super) fn browser_code(
     kind: ProviderKind,
     authorize: &str,
@@ -318,7 +420,6 @@ pub(super) fn browser_code(
         "An OAuth application client ID is required"
     );
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    listener.set_nonblocking(true)?;
     let host = if kind == ProviderKind::Outlook {
         "localhost"
     } else {
@@ -347,27 +448,8 @@ pub(super) fn browser_code(
             .append_pair("include_granted_scopes", "false");
     }
     open_browser(url.as_str())?;
-    let deadline = Instant::now() + Duration::from_secs(240);
-    let code = loop {
-        ensure!(
-            Instant::now() < deadline,
-            "Timed out waiting for browser authorization"
-        );
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                if let Some(code) = callback(&mut stream, &state, &redirect)? {
-                    break code;
-                }
-                let _ = stream.write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                sleep(Duration::from_millis(50))
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let deadline = Instant::now() + browser_window(scope);
+    let code = wait_for_return(listener, &state, &redirect, deadline)?;
     Ok(BrowserCode {
         code,
         redirect,
@@ -512,6 +594,98 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::thread;
+
+    #[test]
+    fn longer_device_approval_window_is_confined_to_drive_sign_in() {
+        assert_eq!(
+            browser_window(crate::google_coordination::DRIVE_FILE).as_secs(),
+            900
+        );
+        for provider in [ProviderKind::Google, ProviderKind::Outlook] {
+            assert_eq!(
+                browser_window(service(provider).unwrap().scope).as_secs(),
+                240
+            );
+        }
+    }
+
+    #[test]
+    fn idle_browser_does_not_extend_the_authorization_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _idle = TcpStream::connect(addr).unwrap();
+        let redirect = Url::parse(&format!("http://{addr}/")).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let error = wait_for_return(listener, "fixture", &redirect, deadline).unwrap_err();
+        assert!(error.to_string().contains("Timed out waiting"));
+        assert!(Instant::now() >= deadline);
+    }
+
+    #[test]
+    fn a_duplicate_state_or_an_unfinished_request_cannot_complete_sign_in() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirect = Url::parse(&format!("http://{addr}/")).unwrap();
+        let mut partial = TcpStream::connect(addr).unwrap();
+        partial
+            .write_all(b"GET /?state=fixture&code=partial HTTP/1.1")
+            .unwrap();
+        drop(partial);
+        let mut repeated = TcpStream::connect(addr).unwrap();
+        repeated
+            .write_all(b"GET /?state=fixture&state=unrelated&code=unexpected HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut valid = TcpStream::connect(addr).unwrap();
+        valid
+            .write_all(b"GET /?state=fixture&code=complete HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(
+            wait_for_return(listener, "fixture", &redirect, deadline).unwrap(),
+            "complete"
+        );
+        let mut response = String::new();
+        repeated.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 400"));
+    }
+
+    #[test]
+    fn browser_return_survives_an_idle_preconnection_and_split_request() {
+        let mut idle = None;
+        let mut browser = None;
+        let result = browser_code(
+            ProviderKind::Google,
+            service(ProviderKind::Google).unwrap().authorize,
+            crate::google_coordination::DRIVE_FILE,
+            "fixture-client",
+            |url| {
+                let params: HashMap<_, _> = Url::parse(url)?.query_pairs().into_owned().collect();
+                let target = Url::parse(&params["redirect_uri"])?;
+                let address = ("127.0.0.1", target.port().unwrap());
+                idle = Some(TcpStream::connect(address)?);
+                let mut returning = TcpStream::connect(address)?;
+                returning.set_read_timeout(Some(Duration::from_secs(5)))?;
+                browser = Some(thread::spawn(move || -> std::io::Result<String> {
+                    returning.write_all(b"GET /?state=")?;
+                    sleep(Duration::from_millis(100));
+                    write!(
+                        returning,
+                        "{}&code=fixture-code HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                        params["state"]
+                    )?;
+                    let mut response = String::new();
+                    returning.read_to_string(&mut response)?;
+                    Ok(response)
+                }));
+                Ok(())
+            },
+        );
+        let reply = browser.unwrap().join().unwrap();
+        assert_eq!(result.unwrap().code, "fixture-code");
+        let reply = reply.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"));
+        assert!(!reply.contains("fixture-code"));
+    }
 
     #[test]
     fn native_sign_in_exchanges_a_state_bound_pkce_code() {

@@ -122,6 +122,8 @@ impl Client {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Job {
+    #[cfg(target_os = "macos")]
+    DeviceCalendars,
     Agenda(String),
     Rename,
     Demo,

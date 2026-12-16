@@ -1,6 +1,8 @@
 mod agenda;
 mod coordination;
 mod engine;
+#[cfg(target_os = "macos")]
+mod mac;
 mod migration;
 mod pilot;
 mod portable;
@@ -41,6 +43,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Read selected calendars already on this Mac without adding accounts or routes.
+    #[cfg(target_os = "macos")]
+    Mac {
+        #[command(subcommand)]
+        action: mac::Action,
+    },
     /// Finish a retired two-computer calendar pilot on this computer.
     Pilot {
         #[command(subcommand)]
@@ -533,6 +541,14 @@ fn valid_source_ref(value: &str) -> Result<()> {
 
 fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     match command {
+        #[cfg(target_os = "macos")]
+        Command::Mac { action } => {
+            ensure!(
+                BUILD_MODE == BuildMode::Standard,
+                "Device calendars are disabled in test builds"
+            );
+            return mac::read(action);
+        }
         Command::Agenda {
             from,
             days,

@@ -290,6 +290,11 @@ impl Desktop {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        if let Job::DeviceCalendars = &reply.job {
+            self.agenda.receive_device_list(reply.value);
+            return;
+        }
         if let Job::Agenda(request) = &reply.job {
             self.agenda.accept(request, reply.value);
             return;
@@ -339,6 +344,8 @@ impl Desktop {
                 self.initial_status = false;
                 self.status = value;
             }
+            #[cfg(target_os = "macos")]
+            Job::DeviceCalendars => unreachable!(),
             Job::Agenda(_)
             | Job::Rename
             | Job::MigrationReview(_)

@@ -437,6 +437,48 @@ pub(super) fn apply(
     let s = state(&tx)?;
     let provider_progress = matches!(request, Request::Finish { .. } | Request::Recover { .. });
     let data = match request {
+        #[cfg(any(
+            feature = "google-coordination-pilot",
+            feature = "disposable-providers"
+        ))]
+        Request::RetireFixture {
+            generation,
+            expected,
+            evidence,
+        } => {
+            // Google only. Re-check the current revision inside every CAS attempt.
+            ensure!(
+                dir.is_none(),
+                "Interrupted fixtures require Google coordination"
+            );
+            let current = status(&tx, &device, now)?;
+            super::interrupted::idle(&current, generation)?;
+            can_publish(&tx, &s, &device, Some(&expected), now)?;
+            let cipher = key(dir, &tx)?;
+            let data: Vec<u8> =
+                tx.query_row("SELECT body FROM portable WHERE id=1", [], |r| r.get(0))?;
+            let snapshot: Value = open(&cipher, &expected, data)?;
+            let route = super::interrupted::fixture(&snapshot, &expected)?;
+            let journal = settled_journal(&tx, dir, &route.id)?;
+            let count: i64 = tx.query_row("SELECT count(*) FROM confirmed", [], |r| r.get(0))?;
+            ensure!(
+                count == 2 && journal.removed.is_empty(),
+                "Unexpected ownership records"
+            );
+            let keys = super::interrupted::owned(&route, &journal.confirmed, &evidence)?;
+            for k in keys {
+                identity(&route.id, &k)?;
+                track(&tx, &cipher, &route.id, &k, None)?;
+            }
+            let empty = super::interrupted::empty();
+            let policy = super::snapshot_digest(&empty)?;
+            tx.execute(
+                "UPDATE portable SET body=?1 WHERE id=1",
+                [seal(&cipher, &policy, &empty)?],
+            )?;
+            tx.execute("UPDATE leadership SET policy=?1 WHERE id=1", [policy])?;
+            status(&tx, &device, now)?
+        }
         Request::RetirementEvidence { .. } => unreachable!("handled before state transitions"),
         Request::Register { .. } | Request::Status => status(&tx, &device, now)?,
         Request::Enroll { name: target } => {

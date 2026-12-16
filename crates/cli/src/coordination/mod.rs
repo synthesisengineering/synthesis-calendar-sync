@@ -1,6 +1,11 @@
 mod authority;
 mod client;
 mod google;
+#[cfg(any(
+    feature = "google-coordination-pilot",
+    feature = "disposable-providers"
+))]
+pub(crate) mod interrupted;
 mod snapshot;
 
 use crate::store::Store;
@@ -124,6 +129,15 @@ struct Envelope {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
+    #[cfg(any(
+        feature = "google-coordination-pilot",
+        feature = "disposable-providers"
+    ))]
+    RetireFixture {
+        generation: i64,
+        expected: String,
+        evidence: String,
+    },
     Register {
         seconds: u32,
     },
@@ -342,6 +356,7 @@ pub fn run(store: &Store, command: Command) -> Result<Value> {
             Ok(
                 json!({"attached":client.is_some(),"device":client.as_ref().map(|c|&c.device),
                 "transport":client.as_ref().map(Client::transport),"google_signed_in":google::signed_in(store)?,
+                "google_sign_in_seconds":calendar_sync_providers::google_coordination::SIGN_IN_WINDOW.as_secs(),
                 "group_fingerprint":client.as_ref().and_then(Client::binding).map(google::Binding::group_fingerprint)}),
             )
         }
