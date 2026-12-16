@@ -110,6 +110,7 @@ jobs:
           python -B tests/disposable/physical_pair.py rehearse --binary fixture-cli/bin/synthesis-calendar-sync --output captures/paired-fixture --tls --repeat
           cargo build --locked --offline --release -p synthesis-calendar-sync
           python -B tests/disposable/pilot_transition.py --binary fixture-cli/bin/synthesis-calendar-sync --standard-binary target/release/synthesis-calendar-sync
+          python -B tests/disposable/interrupted_pilot.py --binary fixture-cli/bin/synthesis-calendar-sync
       - name: Build release binaries
         env:
           SCS_GOOGLE_CLIENT_ID: ${{ vars.SCS_GOOGLE_CLIENT_ID }}
