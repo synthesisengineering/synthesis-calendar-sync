@@ -2,7 +2,7 @@
 
 See the original invitation once, then expand it to inspect the labels your other calendars actually received. The native SwiftUI app opens with an invented day. Switch among Day, Week and Agenda, choose a date or a calendar, or turn on **Show availability copies**.
 
-**Use my calendars** requests access to the calendars already configured in iOS. You can include Google, iCloud and Microsoft accounts that the device has synchronized. The app reads and edits through Apple's EventKit. Select **Edit original event** to open Apple's editor, which handles the person's permissions, invitations and recurrence choices. Closing the editor without saving leaves the event alone.
+**Use my calendars** requests access to the calendars already configured in iOS. You can include Google, iCloud and Microsoft accounts that the device has synchronized. The phone starts read-only, including when Apple grants full EventKit access. To edit an original, turn off **Read-only on this device** in Calendars and settings, then select **Edit original event**. The phone’s preference is local. Keep it on while comparing Notion blocks. Apple’s editor handles permissions, invitations and recurrence choices.
 
 ## How grouping works
 

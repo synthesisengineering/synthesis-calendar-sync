@@ -41,6 +41,7 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
          CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS account_proofs(account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,digest TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS routes(id TEXT PRIMARY KEY,value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS tracked(route TEXT NOT NULL REFERENCES routes(id) ON DELETE CASCADE,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(route,key));
          CREATE TABLE IF NOT EXISTS health(route TEXT PRIMARY KEY REFERENCES routes(id) ON DELETE CASCADE,value TEXT NOT NULL);
@@ -48,10 +49,14 @@ impl Store {
          CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
          INSERT OR IGNORE INTO settings VALUES('vault_namespace',lower(hex(randomblob(16))));
          CREATE TABLE IF NOT EXISTS classifications(key TEXT PRIMARY KEY,value TEXT NOT NULL,seen INTEGER NOT NULL);")?;
+        crate::migration::initialize(&db)?;
         Ok(Self {
             db,
             dir: dir.to_path_buf(),
         })
+    }
+    pub(crate) fn db(&self) -> &Connection {
+        &self.db
     }
     pub fn lock(&self) -> Result<File> {
         let f = OpenOptions::new()
@@ -96,6 +101,30 @@ impl Store {
     }
     pub fn provider_account(&self, id: &str) -> Result<Account> {
         self.vault(&self.account(id)?)
+    }
+    /// Compare the same provider principal on both computers without exporting its identity.
+    pub(crate) fn account_proof(&self, alias: &str) -> Result<String> {
+        let cached: Option<String> = self
+            .db
+            .query_row(
+                "SELECT digest FROM account_proofs WHERE account=?1",
+                [alias],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(digest) = cached {
+            return Ok(digest);
+        }
+        let account = self.provider_account(alias)?;
+        let identity = calendar_sync_providers::Provider::open(&account)?.account_identity()?;
+        let provider = serde_json::to_string(&account.provider)?;
+        let digest =
+            calendar_sync_core::fingerprint(&["provider-principal-v1", &provider, &identity]);
+        self.db.execute(
+            "INSERT INTO account_proofs(account,digest) VALUES(?1,?2)",
+            params![alias, digest],
+        )?;
+        Ok(digest)
     }
     pub fn decision(&self, key: &str) -> Result<Option<calendar_sync_core::Decision>> {
         let v: Option<String> = self

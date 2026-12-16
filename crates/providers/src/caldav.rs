@@ -95,7 +95,7 @@ fn href(row: Node<'_, '_>, base: &Url) -> Result<Url> {
     )?)
 }
 
-pub fn calendars(api: &Api) -> Result<Vec<Calendar>> {
+pub(super) fn principal(api: &Api) -> Result<Url> {
     let (base, reply) = propfind(api, api.root.clone(), "0", "<D:current-user-principal/>")?;
     let doc = xml(&reply.body)?;
     let principal = rows(&doc)
@@ -103,7 +103,13 @@ pub fn calendars(api: &Api) -> Result<Vec<Calendar>> {
         .and_then(|p| child(p, D, "href"))
         .and_then(|v| v.text())
         .context("CalDAV did not return its current principal")?;
-    let (base, reply) = propfind(api, base.join(principal)?, "0", "<C:calendar-home-set/>")?;
+    let url = base.join(principal)?;
+    api.trusted(&url)?;
+    Ok(url)
+}
+
+pub fn calendars(api: &Api) -> Result<Vec<Calendar>> {
+    let (base, reply) = propfind(api, principal(api)?, "0", "<C:calendar-home-set/>")?;
     let doc = xml(&reply.body)?;
     let mut result = Vec::new();
     let mut homes = rows(&doc)
@@ -576,6 +582,20 @@ fn read_owned(api: &Api, url: &Url, key: &str) -> Result<Option<(Receipt, Event,
     Ok(Some((receipt, event, raw)))
 }
 
+pub(super) fn lookup_owned(
+    api: &Api,
+    cal: &str,
+    key: &str,
+    previous: Option<&Receipt>,
+) -> Result<Option<Event>> {
+    let calendar = collection(api, cal)?;
+    let url = match previous {
+        Some(receipt) => item(api, &calendar, &receipt.id)?,
+        None => item(api, &calendar, &format!("{key}.ics"))?,
+    };
+    Ok(read_owned(api, &url, key)?.map(|(_, event, _)| event))
+}
+
 pub fn put(api: &Api, cal: &str, m: &Mirror, previous: Option<&Receipt>) -> Result<Receipt> {
     let cal = collection(api, cal)?;
     let canonical = item(api, &cal, &format!("{}.ics", m.key))?;
@@ -610,7 +630,7 @@ pub fn put(api: &Api, cal: &str, m: &Mirror, previous: Option<&Receipt>) -> Resu
     } else {
         req = req.header("If-None-Match", "*");
     }
-    let reply = send(req.body(serialize(m)))?;
+    let reply = api.send_mutation(req.body(serialize(m)))?;
     // A concurrent creator's conditional write may have won; prove that the
     // winning resource already contains precisely the requested mirror.
     if reply.status == StatusCode::PRECONDITION_FAILED
@@ -694,7 +714,7 @@ pub fn redact(api: &Api, cal: &str, key: &str, prev: &Receipt) -> Result<Option<
     if event.title == "Busy" {
         return Ok(Some(current));
     }
-    let reply = send(
+    let reply = api.send_mutation(
         api.request(Method::PUT, url.clone())?
             .header("If-Match", current.etag)
             .header("Content-Type", "text/calendar; charset=utf-8")
@@ -731,7 +751,7 @@ pub fn remove(api: &Api, cal: &str, key: &str, prev: &Receipt) -> Result<()> {
         current == *prev,
         "The destination mirror changed independently; refresh before deleting"
     );
-    let reply = send(
+    let reply = api.send_mutation(
         api.request(Method::DELETE, url)?
             .header("If-Match", &prev.etag),
     )?;
@@ -837,7 +857,7 @@ pub fn edit_original(api: &Api, cal: &str, previous: &Receipt, title: &str) -> R
         .replace(';', "\\;")
         .replace(',', "\\,");
     let description = replace_summary(raw, &text);
-    let reply = send(
+    let reply = api.send_mutation(
         api.request(Method::PUT, url.clone())?
             .header("If-Match", &previous.etag)
             .header("Content-Type", "text/calendar; charset=utf-8")

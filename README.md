@@ -16,11 +16,13 @@ You can [build from source](#build-from-source) today. Desktop packages contain 
 2. **Connect accounts.** Choose a recognizable local name for each account. Google and Microsoft use your system browser. Apple uses your Apple Account email and an app-specific password. Accounts must permit the calendar access you request. For builds without a registered sign-in client, expand the connection settings and use your organization’s own registration. [Provider setup](docs/accounts.md)
 3. **Choose calendars.** Pick one source and one destination, or select several calendars to create paused Busy-only routes in both directions. A route controls one direction. Each direction can have its own audience and policy.
 4. **Preview the route.** Compare the proposed titles and the free/busy view. You can authorize the reason and the booking instruction separately, then explicitly allow book-over guidance for focus time. Check the people who can read titles on the destination. A group, unknown reader or unverified sharing arrangement gives everyone the generic Busy title. Booking advice does not grant editing rights.
-5. **Enable the reviewed direction.** The preview approval expires after 30 minutes. Changing the route or title-reading audience requires review for richer labels. Use **Sync** for an immediate pass. Install the optional background worker for catch-up while logged in.
+5. **Choose the sync computer and enable the reviewed direction.** New profiles start in read-only observation. In **Migration**, choose a single sync computer, or enroll your computers with an independent authority under **Devices**. After leaving observation, grant event write access and enable the reviewed route. A preview approval lasts 30 minutes. Install the optional background worker on each enrolled computer that should check for takeover.
 
 ### Moving from another blocking tool
 
-Keep the existing tool active while comparing one direction. The owner preview flags matching busy intervals on the destination. Independent appointments can occupy exactly the same time, so inspect the candidate in its original calendar. Exclude a confirmed legacy copy by its event reference on any route where it would be a source. Calendar Sync never takes ownership of an unrelated event. Once the comparison matches your expectations, change the old blocking rule yourself and enable the reviewed replacement direction. Keep its old settings for a possible rollback.
+Open **Migration** and compare one source and destination. Practice with the invented calendars or select a connected route. The report shows the original, the actual destination title, uncovered times, and possible duplicate or stale blocks. Overlapping appointments and shared invitations remain visible. You can ask the local model which entry to inspect, confirm a copy, mark an independent appointment, or undo a decision. Confirmation groups the events locally. A confirmed foreign copy remains under its original owner. While observing, the desktop, CLI and scheduled worker issue no new calendar changes, including for previously enabled routes.
+
+Keep the existing Notion blocking rule active during comparison. When you are ready to switch one direction, review its matches and gaps, change that rule in Notion yourself, and explicitly enable the destination in Calendar Sync. Inspect the destination again after changing the rule. [Notion Calendar event blocking](https://www.notion.com/help/blocking)
 
 To stop a route, pause it. Pausing keeps the existing blocks. To remove its owned blocks, pause the route and choose removal while the destination is still connected. Disconnecting an account removes its saved credentials after its routes are removed. You can also revoke the app with the provider.
 
@@ -34,6 +36,8 @@ Commands accept `--json` for scripts. Account names below are examples. Replace 
 synthesis-calendar-sync demo
 synthesis-calendar-sync demo --fresh
 synthesis-calendar-sync --json agenda --sample --from 2027-03-15 --days 7
+synthesis-calendar-sync migration review --sample
+synthesis-calendar-sync migration review --sample --suggest
 synthesis-calendar-sync agenda
 synthesis-calendar-sync model status
 synthesis-calendar-sync model setup --model qwen2.5:1.5b
@@ -46,6 +50,8 @@ synthesis-calendar-sync route add --from studio/source-id --to office/destinatio
 synthesis-calendar-sync route mesh --calendar studio/source-id --calendar office/destination-id --calendar home/home-id
 synthesis-calendar-sync --json preview ROUTE
 synthesis-calendar-sync preview ROUTE --viewer availability
+synthesis-calendar-sync migration leave --confirm --single-computer home
+synthesis-calendar-sync authorize-writes office
 synthesis-calendar-sync enable ROUTE --approval TOKEN_FROM_PREVIEW
 synthesis-calendar-sync sync
 synthesis-calendar-sync status
@@ -60,7 +66,7 @@ Use `route policy` for destination visibility, `route override` for one event’
 - **Local information.** Account credentials are stored in macOS Keychain, Windows Credential Manager, or the Linux Secret Service. A local SQLite database holds your account aliases, calendar IDs, policy, owned block receipts, timestamps, and classification fingerprints and categories. Cached decisions expire after 90 days. Original titles and descriptions are not stored in that database. The operating system and provider still govern who can read your calendars.
 - **What a scheduler sees.** An unavailable local model or an uncertain result produces Busy. iCloud destinations always use Busy. Google and Microsoft destinations can show richer labels only when their title readers can be individually verified and meet your policy. Calendar Sync rechecks sharing during sync. Changes made while the device is offline take effect when the next successful pass runs. Access a reader already had cannot be recalled.
 - **Catch-up.** On Windows, Task Scheduler runs a sync at sign-in and every five minutes while you are signed in. Each pass exits when it finishes. On macOS and Linux, a per-user service starts at sign-in and checks every five minutes by default. Calendar Sync covers the preceding 30 days and following 366 days. It follows provider pages before treating any event as absent, preserves date-only events, and tracks recurring occurrences separately. A moved occurrence updates its own block. Other meetings in the same interval retain their identity. Incomplete snapshots preserve the last verified blocks and the status view reports the error.
-- **Device ownership.** Use one active Calendar Sync installation for a set of routes. The local lock coordinates desktop, command-line and background activity using the same state directory. Independent installations have independent credentials, approvals and journals.
+- **Device ownership.** A user-controlled authority chooses one sync computer. An enrolled standby takes over when its lease expires and the standby can read the calendars. A returning computer offers a handback choice. Each device keeps its provider credentials locally. If the result of a provider write is uncertain, the new writer checks the exact block before sending another change. An unreachable authority stops new writes. [Set up device failover](docs/coordination.md)
 
 ## Build from source
 
@@ -74,3 +80,17 @@ cargo run --locked -p calendar-sync-desktop
 ```
 
 Calendar Sync is part of the [synthesis work system](https://synthesiswork.org/). [Apache License 2.0](LICENSE).
+
+### Reproduce the failover walkthrough
+
+The acceptance harness launches separate Home, Travel and Viewer profiles, an independent authority process, and three loopback calendar services. The disposable CLI uses invented credentials and accepts calendar traffic only on loopback. Python 3.12 or newer runs the harness. The regular release CLI and your account configuration stay separate.
+
+```sh
+cargo install --locked --path crates/cli --features disposable-providers --root target/fixture-cli
+python3 -B tests/disposable/failover.py --binary target/fixture-cli/bin/synthesis-calendar-sync --report target/outlook.json
+python3 -B tests/disposable/failover.py --binary target/fixture-cli/bin/synthesis-calendar-sync --interrupt-provider google --report target/google.json
+python3 -B tests/disposable/failover.py --binary target/fixture-cli/bin/synthesis-calendar-sync --interrupt-provider icloud --report target/icloud.json
+python3 -B tests/disposable/report.py target/outlook.json target/google.json target/icloud.json --output target/handoff.html
+```
+
+On Windows, use `python` and include `.exe` in the binary path. Each run interrupts a different provider after it saves a real HTTP request, verifies 100 inconclusive readbacks, and checks the same remote object after recovery. With a supported local Ollama model the two sample appointments receive their classified labels. Without one they receive Busy.

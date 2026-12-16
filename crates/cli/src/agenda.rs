@@ -79,8 +79,19 @@ pub fn read(store: &Store, date: NaiveDate, days: u64) -> Result<Value> {
             }
         }
     }
+    let mut items = crate::migration::group(store, agenda::calendar(&entries, &store.routes()?))?;
+    if crate::migration::observing(store)? {
+        for item in &mut items {
+            item.editable = false;
+            item.open_url = None;
+        }
+    } else if crate::coordination::attached(store)? {
+        for item in &mut items {
+            item.editable = false;
+        }
+    }
     Ok(
-        json!({"days":days,"from":date,"timezone":"local","invented":false,"items":agenda::calendar(&entries,&store.routes()?),"errors":errors}),
+        json!({"days":days,"from":date,"timezone":"local","invented":false,"items":items,"errors":errors}),
     )
 }
 pub fn invented(date: NaiveDate, days: u64) -> Result<Value> {
@@ -193,6 +204,11 @@ pub fn edit_title(
     );
     let ep = Endpoint::parse(endpoint)?;
     let _lock = store.lock()?;
+    crate::require_original_edit(store)?;
+    ensure!(
+        !crate::migration::is_linked_destination(store, &ep, id)?,
+        "This event is a confirmed availability copy. Open its original to edit."
+    );
     let api = Provider::open(&store.provider_account(&ep.account)?)?;
     let receipt = api.edit_original(
         &ep.calendar,

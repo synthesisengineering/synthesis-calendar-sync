@@ -144,6 +144,22 @@ fn service(kind: ProviderKind) -> Result<Service<'static>> {
     })
 }
 
+fn calendar_grant(kind: ProviderKind, observing: bool) -> Result<Service<'static>> {
+    let mut provider = service(kind)?;
+    if observing {
+        provider.scope = match kind {
+            ProviderKind::Google => {
+                "https://www.googleapis.com/auth/calendar.events.readonly https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.acls.readonly"
+            }
+            ProviderKind::Outlook => {
+                "offline_access User.Read Calendars.Read Calendars.Read.Shared"
+            }
+            ProviderKind::Icloud => unreachable!("service rejects iCloud OAuth"),
+        };
+    }
+    Ok(provider)
+}
+
 fn random() -> String {
     let mut bytes = [0; 40];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -200,6 +216,7 @@ pub fn connect_oauth(
     client_id: &str,
     google_client_secret: Option<&str>,
     verify_readers: bool,
+    observing: bool,
     open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     if verify_readers {
@@ -208,9 +225,9 @@ pub fn connect_oauth(
             "Individual reader verification is for Microsoft work or school accounts"
         );
         let prior = manifest(account)?.map(|_| load(account)).transpose()?;
-        return reader_grant(account, client_id, prior.as_ref(), open_browser);
+        return reader_grant(account, client_id, prior.as_ref(), observing, open_browser);
     }
-    let s = service(account.provider)?;
+    let s = calendar_grant(account.provider, observing)?;
     let (authorized, _) = grant(
         account.provider,
         &s,
@@ -223,6 +240,7 @@ pub fn connect_oauth(
 
 pub fn authorize_readers(
     account: &Account,
+    observing: bool,
     open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -233,19 +251,31 @@ pub fn authorize_readers(
     let Credentials::OAuth { client_id, .. } = &existing else {
         bail!("The saved account does not use Microsoft sign-in")
     };
-    reader_grant(account, client_id, Some(&existing), open_browser)
+    reader_grant(account, client_id, Some(&existing), observing, open_browser)
 }
 
-fn work_directory() -> Service<'static> {
+fn work_directory(observing: bool) -> Service<'static> {
     Service {
         authorize: "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
         token: "https://login.microsoftonline.com/organizations/oauth2/v2.0/token",
-        scope: "offline_access User.Read Calendars.ReadWrite Calendars.ReadWrite.Shared User.ReadBasic.All",
+        scope: if observing {
+            "offline_access User.Read Calendars.Read Calendars.Read.Shared User.ReadBasic.All"
+        } else {
+            "offline_access User.Read Calendars.ReadWrite Calendars.ReadWrite.Shared User.ReadBasic.All"
+        },
         root: "https://graph.microsoft.com/v1.0/",
     }
 }
 
-fn identity(api: &Api) -> Result<String> {
+pub(super) fn identity(api: &Api) -> Result<String> {
+    if api.kind == ProviderKind::Google {
+        let url = api.endpoint(&["users", "me", "calendarList", "primary"])?;
+        return Ok(crate::http::field(
+            &send(api.request(reqwest::Method::GET, url)?)?.json()?,
+            "id",
+        )?
+        .to_owned());
+    }
     let mut url = api.endpoint(&["me"])?;
     url.query_pairs_mut().append_pair("$select", "id");
     Ok(crate::http::field(
@@ -259,11 +289,13 @@ fn reader_grant(
     account: &Account,
     client_id: &str,
     previous: Option<&Credentials>,
+    observing: bool,
     launch: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
-    let service = work_directory();
+    let service = work_directory(observing);
     let (authorized, access) = grant(account.provider, &service, client_id, None, launch)?;
     let active = Api {
+        write_guard: None,
         client: client()?,
         root: Url::parse(service.root)?,
         kind: account.provider,
@@ -277,10 +309,41 @@ fn reader_grant(
     save(account, &authorized)
 }
 
+/// Upgrade an existing OAuth connection only after both grants identify the same account.
+pub fn authorize_writes(account: &Account, launch: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    let existing = load(account)?;
+    let Credentials::OAuth {
+        client_id,
+        client_secret,
+        ..
+    } = &existing
+    else {
+        bail!("iCloud uses the permissions on its connected CalDAV account")
+    };
+    let service = calendar_grant(account.provider, false)?;
+    let prior = from_credentials(account, &existing, false)?;
+    let (authorized, access) = grant(
+        account.provider,
+        &service,
+        client_id,
+        client_secret.as_deref(),
+        launch,
+    )?;
+    let active = Api {
+        client: client()?,
+        root: Url::parse(service.root)?,
+        kind: account.provider,
+        write_guard: None,
+        auth: Auth::Bearer(access.context("Missing provider access token")?),
+    };
+    verify_identity(&prior.api, &identity(&active)?)?;
+    save(account, &authorized)
+}
+
 fn verify_identity(old: &Api, new_id: &str) -> Result<()> {
     ensure!(
         identity(old)? == new_id,
-        "The browser authorized a different Microsoft account. Your saved connection was kept"
+        "The browser authorized a different account. Your saved connection was kept"
     );
     Ok(())
 }
@@ -406,6 +469,7 @@ pub fn connect_icloud(account: &Account, apple_id: &str, app_password: &str) -> 
     save(account, &credentials)
 }
 
+#[cfg(not(feature = "disposable-providers"))]
 pub(super) fn open(account: &Account) -> Result<Provider> {
     from_credentials(account, &load(account)?, true)
 }
@@ -460,6 +524,7 @@ fn from_credentials(
     };
     Ok(Provider {
         api: Api {
+            write_guard: None,
             client,
             root: Url::parse(root)?,
             auth,
@@ -608,7 +673,16 @@ mod tests {
 
     #[test]
     fn directory_consent_requires_all_delegated_scopes_and_the_same_account() {
-        let work = work_directory();
+        let work = work_directory(false);
+        let read = work_directory(true);
+        assert!(read.scope.contains("Calendars.Read.Shared") && !read.scope.contains("ReadWrite"));
+        let google = calendar_grant(ProviderKind::Google, true).unwrap();
+        assert!(
+            google
+                .scope
+                .split_whitespace()
+                .all(|s| s.ends_with(".readonly"))
+        );
         assert!(work.authorize.contains("/organizations/"));
         let default = service(ProviderKind::Outlook).unwrap();
         assert!(

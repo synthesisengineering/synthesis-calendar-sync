@@ -7,6 +7,9 @@ repository.workspace = true
 homepage.workspace = true
 description = "Local calendar availability, privacy-aware busy blocks and background sync"
 
+[features]
+disposable-providers = ["calendar-sync-providers/disposable-providers"]
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
@@ -19,6 +22,7 @@ directories = "6"
 fs2 = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rpassword = "7"
+ring = "0.17"
 webbrowser = "1"
 
 [dev-dependencies]

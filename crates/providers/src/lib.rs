@@ -7,7 +7,7 @@ mod http;
 mod tests;
 
 use anyhow::{Result, ensure};
-pub use auth::{authorize_readers, connect_icloud, connect_oauth, disconnect};
+pub use auth::{authorize_readers, authorize_writes, connect_icloud, connect_oauth, disconnect};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +128,11 @@ pub const TITLES: &[&str] = &[
     "Flexible — ask if this time is needed",
 ];
 
+/// True only for an explicit provider response rejecting this particular guarded mutation.
+pub fn definite_write_rejection(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<http::RejectedWrite>().is_some()
+}
+
 fn valid_key(key: &str) -> bool {
     let fields: Vec<_> = key.split('-').collect();
     fields.len() == 3
@@ -167,7 +172,81 @@ pub struct Provider {
 
 impl Provider {
     pub fn open(account: &Account) -> Result<Self> {
-        auth::open(account)
+        #[cfg(feature = "disposable-providers")]
+        {
+            // This opt-in acceptance build uses invented credentials and a literal loopback address.
+            // Calendar access fails closed if the test service is absent.
+            let port: u16 = std::env::var("SCS_DISPOSABLE_PORT")
+                .map_err(|_| {
+                    anyhow::anyhow!("This disposable build requires its local test server")
+                })?
+                .parse()?;
+            ensure!(port != 0, "Set a valid test server port");
+            let kind = account.provider;
+            let (name, auth) = match kind {
+                ProviderKind::Icloud => (
+                    "icloud",
+                    http::Auth::Basic("sample@example.invalid".into(), "disposable".into()),
+                ),
+                ProviderKind::Google => ("google", http::Auth::Bearer("disposable".into())),
+                ProviderKind::Outlook => ("outlook", http::Auth::Bearer("disposable".into())),
+            };
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Ok(device) = std::env::var("SCS_DISPOSABLE_WORKER") {
+                headers.insert("x-fixture-device", device.parse()?);
+            }
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .default_headers(headers)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(std::time::Duration::from_secs(12))
+                .build()?;
+            let root = url::Url::parse(&format!("http://127.0.0.1:{port}/{name}/"))?;
+            Ok(Self {
+                kind,
+                api: http::Api {
+                    client,
+                    root,
+                    auth,
+                    kind,
+                    write_guard: None,
+                },
+            })
+        }
+        #[cfg(not(feature = "disposable-providers"))]
+        {
+            auth::open(account)
+        }
+    }
+
+    pub fn set_write_guard(&mut self, guard: std::rc::Rc<dyn Fn() -> Result<()>>) {
+        self.api.write_guard = Some(guard);
+    }
+
+    /// Account identity returned by the signed-in provider, independent of this device's alias.
+    pub fn account_identity(&self) -> Result<String> {
+        match self.kind {
+            ProviderKind::Icloud => caldav::principal(&self.api).map(|u| u.to_string()),
+            _ => auth::identity(&self.api),
+        }
+    }
+
+    /// Independently read a known provider object, or find a unique owned creation by marker.
+    pub fn lookup_owned(
+        &self,
+        calendar_id: &str,
+        key: &str,
+        previous: Option<&Receipt>,
+    ) -> Result<Option<Event>> {
+        ensure!(valid_key(key), "Invalid mirror identity");
+        if let Some(receipt) = previous {
+            http::check_receipt(receipt)?;
+        }
+        match self.kind {
+            ProviderKind::Icloud => caldav::lookup_owned(&self.api, calendar_id, key, previous),
+            kind => cloud::lookup_owned(&self.api, kind, calendar_id, key, previous),
+        }
     }
 
     pub fn calendars(&self) -> Result<Vec<Calendar>> {

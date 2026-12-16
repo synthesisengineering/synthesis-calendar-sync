@@ -1,5 +1,8 @@
 mod agenda;
+mod coordination;
 mod engine;
+mod migration;
+mod portable;
 mod service;
 mod store;
 
@@ -11,6 +14,7 @@ use calendar_sync_core::{
 };
 use calendar_sync_providers::{Account, Provider, ProviderKind};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+pub(crate) use portable::{import_config, portable_config};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -36,6 +40,16 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Manage the sync computer, authorized standbys and the independent ownership service.
+    Coordination {
+        #[command(subcommand)]
+        command: coordination::Command,
+    },
+    /// Observe existing calendar blocks and review or undo suggested relationships locally.
+    Migration {
+        #[command(subcommand)]
+        action: migration::Command,
+    },
     /// Owner's calendar with verified availability copies grouped under their originals.
     Agenda {
         #[arg(long)]
@@ -89,6 +103,10 @@ enum Command {
     },
     /// Authorize named-reader verification on an existing Microsoft work/school account.
     AuthorizeReaders {
+        account: String,
+    },
+    /// Request event write access for a previously read-only Google or Microsoft account.
+    AuthorizeWrites {
         account: String,
     },
     /// Remove stored credentials after removing this account's routes.
@@ -310,6 +328,7 @@ fn connect(
                     .or(option_env!("SCS_GOOGLE_DESKTOP_SECRET")
                         .filter(|_| provider == ProviderKind::Google)),
                 verify_readers,
+                migration::observing(s)?,
                 open_auth_browser,
             )?;
         }
@@ -318,13 +337,54 @@ fn connect(
         let _ = calendar_sync_providers::disconnect(&vault);
         return Err(e);
     }
-    Ok(json!({"account":account_value(&account)}))
+    Ok(json!({"account":account_value(&account),"observation":migration::observing(s)?}))
+}
+
+fn set_observation(store: &Store, observe: bool) -> Result<()> {
+    let _lock = store.lock()?;
+    if observe {
+        migration::set_observing(store, true)?;
+        coordination::set_observing(store, true).context(
+            "This device is observing. The shared authority has not confirmed observation on other devices"
+        )?;
+    } else {
+        coordination::set_observing(store, false)?;
+        migration::set_observing(store, false)?;
+    }
+    Ok(())
+}
+
+fn require_original_edit(store: &Store) -> Result<()> {
+    ensure!(
+        !migration::observing(store)?,
+        "Read-only Notion observation is on. Calendar edits are disabled."
+    );
+    ensure!(
+        !coordination::attached(store)?,
+        "Use the original calendar app to edit an appointment while these computers share sync duties."
+    );
+    Ok(())
+}
+
+fn publish_config(store: &Store) -> Result<()> {
+    if !migration::observing(store)? {
+        coordination::publish(store)?;
+    }
+    Ok(())
+}
+
+fn before_config_change(store: &Store) -> Result<()> {
+    if !migration::observing(store)? {
+        coordination::require_current_config(store)?;
+    }
+    Ok(())
 }
 fn config(s: &Store, command: Routes) -> Result<Value> {
     if let Routes::List = command {
         return Ok(json!({"routes":route_list(s)?}));
     }
     let _lock = s.lock()?;
+    before_config_change(s)?;
     let route = match command {
         Routes::Mesh { calendars } => {
             ensure!(
@@ -351,6 +411,7 @@ fn config(s: &Store, command: Routes) -> Result<Value> {
                 }
             }
             let created = s.add_missing_routes(&routes)?;
+            publish_config(s)?;
             return Ok(
                 json!({"created":created,"existing":routes.len()-created,"routes":route_list(s)?}),
             );
@@ -418,11 +479,13 @@ fn config(s: &Store, command: Routes) -> Result<Value> {
             );
             engine::retire(s, &r)?;
             s.forget_route(&r.id)?;
+            publish_config(s)?;
             return Ok(json!({"removed":r.id}));
         }
         Routes::List => unreachable!(),
     };
     s.save_route(&route)?;
+    publish_config(s)?;
     route_value(s, &route)
 }
 fn valid_source_ref(value: &str) -> Result<()> {
@@ -469,9 +532,24 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         return service::run(&dir, command);
     }
     let s = Store::open(&dir)?;
+    if cfg!(feature = "disposable-providers")
+        && matches!(
+            &command,
+            Command::Connect { .. }
+                | Command::Disconnect { .. }
+                | Command::AuthorizeReaders { .. }
+                | Command::AuthorizeWrites { .. }
+        )
+    {
+        anyhow::bail!("Disposable builds use invented accounts supplied by the test harness.");
+    }
     match command {
+        Command::Coordination { command } => coordination::run(&s, command),
+        Command::Migration { action } => migration::run(&s, action),
         Command::Status => Ok(
-            json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?}),
+            json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?,"disposable_providers":cfg!(feature="disposable-providers"),
+                "migration":migration::status(&s)?,"coordination":coordination::status(&s).unwrap_or_else(|e|
+                    json!({"role":"unknown","error":e.to_string()}))}),
         ),
         Command::Accounts => {
             Ok(json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>()}))
@@ -513,9 +591,22 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             let _lock = s.lock()?;
             calendar_sync_providers::authorize_readers(
                 &s.provider_account(&account)?,
+                migration::observing(&s)?,
                 open_auth_browser,
             )?;
             Ok(json!({"account":account,"reader_verification":true}))
+        }
+        Command::AuthorizeWrites { account } => {
+            let _lock = s.lock()?;
+            ensure!(
+                !migration::observing(&s)?,
+                "Leave read-only observation before requesting event write access."
+            );
+            calendar_sync_providers::authorize_writes(
+                &s.provider_account(&account)?,
+                open_auth_browser,
+            )?;
+            Ok(json!({"account":account,"event_write_access":true}))
         }
         Command::Disconnect { account } => {
             let _lock = s.lock()?;
@@ -533,13 +624,23 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         Command::Preview { route, viewer } => engine::preview(&s, route.as_deref(), viewer),
         Command::Enable { route, approval } => {
             let _lock = s.lock()?;
-            engine::enable(&s, &s.route(&route)?, &approval)
+            let direction = s.route(&route)?;
+            ensure!(
+                !migration::observing(&s)?,
+                "Leave read-only observation before enabling a direction."
+            );
+            before_config_change(&s)?;
+            let result = engine::enable(&s, &direction, &approval)?;
+            publish_config(&s)?;
+            Ok(result)
         }
         Command::Pause { route } => {
             let _lock = s.lock()?;
+            before_config_change(&s)?;
             let mut r = s.route(&route)?;
             r.enabled = false;
             s.save_route(&r)?;
+            publish_config(&s)?;
             route_value(&s, &r)
         }
         Command::Sync { route } => engine::sync(&s, route.as_deref()),

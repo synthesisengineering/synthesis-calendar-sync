@@ -607,6 +607,30 @@ fn lookup(api: &Api, kind: ProviderKind, cal: &str, key: &str) -> Result<Option<
     Ok(rows.pop())
 }
 
+pub(super) fn lookup_owned(
+    api: &Api,
+    kind: ProviderKind,
+    calendar: &str,
+    key: &str,
+    previous: Option<&Receipt>,
+) -> Result<Option<Event>> {
+    let row = match previous {
+        Some(receipt) => existing(api, kind, calendar, &receipt.id)?,
+        None => lookup(api, kind, calendar, key)?,
+    };
+    row.map(|row| {
+        mutation_safe(&row, kind == ProviderKind::Google, key)?;
+        if let Some(receipt) = previous {
+            ensure!(
+                row["id"] == receipt.id,
+                "The provider returned a different resource"
+            );
+        }
+        event(&row, kind)
+    })
+    .transpose()
+}
+
 fn update(
     api: &Api,
     kind: ProviderKind,
@@ -648,7 +672,7 @@ fn update(
         .request(Method::PATCH, url)?
         .header("If-Match", &current.etag)
         .json(&body);
-    let reply = send(request.header("Prefer", PREFER))?;
+    let reply = api.send_mutation(request.header("Prefer", PREFER))?;
     receipt(&reply.json()?, google, reply.etag.as_deref())
 }
 
@@ -684,7 +708,7 @@ pub fn put(
                 json!(Uuid::new_v5(&Uuid::NAMESPACE_URL, incarnation.as_bytes()).to_string());
         }
     }
-    let reply = send(
+    let reply = api.send_mutation(
         api.request(Method::POST, url)?
             .header("Prefer", PREFER)
             .json(&body),
@@ -722,7 +746,7 @@ pub fn redact(
     if google {
         url.query_pairs_mut().append_pair("sendUpdates", "none");
     }
-    let reply = send(
+    let reply = api.send_mutation(
         api.request(Method::PATCH, url)?
             .header("If-Match", current.etag)
             .header("Prefer", PREFER)
@@ -758,7 +782,7 @@ pub fn remove(
     if google {
         url.query_pairs_mut().append_pair("sendUpdates", "none");
     }
-    let reply = send(
+    let reply = api.send_mutation(
         api.request(Method::DELETE, url)?
             .header("If-Match", &previous.etag),
     )?;
@@ -813,7 +837,7 @@ pub fn edit_original(
     if google {
         url.query_pairs_mut().append_pair("sendUpdates", "none");
     }
-    let reply = send(
+    let reply = api.send_mutation(
         api.request(Method::PATCH, url)?
             .header("If-Match", &current.etag)
             .header("Prefer", PREFER)
