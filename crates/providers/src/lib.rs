@@ -9,6 +9,7 @@ compile_error!(
 mod auth;
 mod caldav;
 mod cloud;
+pub use cloud::SimulatedGoogleCalendar;
 pub mod google_coordination;
 mod http;
 #[cfg(test)]

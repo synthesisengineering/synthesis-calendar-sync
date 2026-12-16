@@ -90,6 +90,12 @@ enum Command {
         scenario: String,
         #[arg(long)]
         fresh: bool,
+        /// Simulated approval for the owner and scheduler. Never changes real access.
+        #[arg(long, value_parser=["unapproved","incomplete","approved","withdrawn"])]
+        google_audience: Option<String>,
+        /// Inspect the invented destination or a specific reader's view.
+        #[arg(long, value_parser=["calendar","titles","free-busy"])]
+        google_view: Option<String>,
     },
     /// Show the local model status.
     Model {
@@ -559,7 +565,41 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
                 days,
             );
         }
-        Command::Demo { scenario, fresh } => return demo(&scenario, fresh),
+        Command::Demo {
+            scenario,
+            fresh,
+            google_audience,
+            google_view,
+        } => {
+            if google_audience.is_none() && google_view.is_none() {
+                return demo(&scenario, fresh);
+            }
+            ensure!(
+                !fresh && scenario == "normal",
+                "Google views use the fixed invented day"
+            );
+            let mut data = calendar_sync_core::sample::google_demo(
+                google_audience.as_deref().unwrap_or("unapproved"),
+                google_view.as_deref().unwrap_or("calendar"),
+            )?;
+            data["timezone"] = json!("America/New_York");
+            for row in data["rows"]
+                .as_array_mut()
+                .context("Missing Google demo rows")?
+            {
+                for field in ["start", "end"] {
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(
+                        row[field].as_str().context("Missing sample time")?,
+                    )?;
+                    row[field] = json!(
+                        timestamp
+                            .with_timezone(&chrono_tz::America::New_York)
+                            .to_rfc3339()
+                    );
+                }
+            }
+            return Ok(data);
+        }
         Command::Model { command } => {
             if let ModelCommand::Setup { model } = command {
                 Model::setup(&model)?;
@@ -768,6 +808,14 @@ fn print_human(value: &Value) {
                 "Invented calendars · {}\n",
                 value["classification"].as_str().unwrap_or("sample")
             );
+            if let Some(view) = value["google_view"].as_str() {
+                println!("March 16, 2027 · Eastern time · {view} · every block is busy");
+                if view == "free-busy" {
+                    println!("Free/busy access hides scheduling instructions.");
+                } else if value["google_audience"] != "approved" {
+                    println!("Guidance is hidden until both title readers are approved.");
+                }
+            }
         }
         for row in rows {
             let dest = row["destination"].as_str().unwrap_or("");

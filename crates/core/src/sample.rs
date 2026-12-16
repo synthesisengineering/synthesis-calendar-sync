@@ -1,12 +1,77 @@
 //! An offline, invented first-run walkthrough. Live routes always use local inference.
 use crate::{Category, Decision, Endpoint, Policy, Route, model::Model, reconcile, rows};
 use anyhow::{Result, ensure};
-use calendar_sync_providers::{Audience, Event, Span, Window};
+use calendar_sync_providers::{Audience, Event, SimulatedGoogleCalendar, Span, Window};
 use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+const GOOGLE: &str = "google/shared-planning";
+
 pub fn demo(scenario: &str, fresh: bool) -> Result<Value> {
+    project(
+        scenario,
+        fresh,
+        "unknown",
+        &mut SimulatedGoogleCalendar::default(),
+    )
+}
+
+/// A fresh in-memory calendar for each invocation. Withdrawal exercises an update
+/// of the six approved events before exposing any view of the revoked state.
+pub fn google_demo(audience: &str, view: &str) -> Result<Value> {
+    ensure!(
+        matches!(
+            audience,
+            "unapproved" | "incomplete" | "approved" | "withdrawn"
+        ),
+        "Unknown demo audience"
+    );
+    ensure!(
+        matches!(view, "calendar" | "titles" | "free-busy"),
+        "Unknown Google demo view"
+    );
+    let mut google = SimulatedGoogleCalendar::default();
+    if audience == "withdrawn" {
+        project("normal", false, "approved", &mut google)?;
+    }
+    project("normal", false, audience, &mut google)?;
+    let mut rows = Vec::new();
+    for block in google.read(view != "free-busy")? {
+        let (start, end, day) = crate::bounds(&block.span);
+        ensure!(
+            !block.free && !day && block.notes.is_empty(),
+            "Invalid simulated Google block"
+        );
+        rows.push(
+            json!({"start":start,"end":end,"busy":true,"title":block.title,"destination":GOOGLE}),
+        );
+    }
+    rows.sort_by(|a, b| a["start"].as_str().cmp(&b["start"].as_str()));
+    ensure!(rows.len() == 6, "Expected the six invented Google blocks");
+    let mut data = json!({"invented":true,"classification":"Google Calendar simulation",
+        "google_view":view,"google_audience":audience,"rows":rows});
+    if view == "calendar" {
+        let mut events: Vec<_> = google.stored().map(|raw| json!({
+            "id":raw["id"], "summary":raw["summary"], "start":raw["start"],
+            "end":raw["end"], "transparency":raw["transparency"], "visibility":raw["visibility"]
+        })).collect();
+        events.sort_by(|a, b| {
+            a["start"]["dateTime"]
+                .as_str()
+                .cmp(&b["start"]["dateTime"].as_str())
+        });
+        data["google_events"] = Value::Array(events);
+    }
+    Ok(data)
+}
+
+fn project(
+    scenario: &str,
+    fresh: bool,
+    approval: &str,
+    google: &mut SimulatedGoogleCalendar,
+) -> Result<Value> {
     ensure!(
         ["normal", "outage", "wider", "move", "override"].contains(&scenario),
         "Choose normal, outage, wider, move or override"
@@ -48,7 +113,7 @@ pub fn demo(scenario: &str, fresh: bool) -> Result<Value> {
         };
         for destination in [
             "outlook/scheduling-desk",
-            "google/shared-planning",
+            GOOGLE,
             "icloud/home-availability",
         ] {
             let mut route = Route::new(
@@ -58,6 +123,18 @@ pub fn demo(scenario: &str, fresh: bool) -> Result<Value> {
             )?;
             let audience = if destination.starts_with("outlook/") && scenario != "wider" {
                 Audience::Readers(vec!["assistant".into()])
+            } else if destination == GOOGLE && scenario != "wider" && approval != "unknown" {
+                // Both named readers can see a shared summary. The separate
+                // availability-only viewer never receives event details.
+                let readers = vec!["owner".to_string(), "scheduler".to_string()];
+                let approved = match approval {
+                    "approved" => readers.iter().cloned().collect(),
+                    "incomplete" => BTreeSet::from([readers[0].clone()]),
+                    _ => BTreeSet::new(),
+                };
+                route.policy.reason_readers = approved.clone();
+                route.policy.guidance_readers = approved;
+                Audience::Readers(readers)
             } else {
                 Audience::Unknown
             };
@@ -73,6 +150,11 @@ pub fn demo(scenario: &str, fresh: bool) -> Result<Value> {
                 &window,
                 |_| decision.clone(),
             )?;
+            if destination == GOOGLE {
+                for item in &changes {
+                    google.put(&item.mirror)?;
+                }
+            }
             all.extend(rows(&route, &changes));
         }
     }

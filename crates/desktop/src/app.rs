@@ -148,6 +148,8 @@ pub struct Desktop {
     demo: Vec<Slot>,
     demo_finished: bool,
     demo_scenario: String,
+    google: crate::google_demo::GoogleDemo,
+    isolated_demo: bool,
     details: bool,
     status: Value,
     model: Value,
@@ -180,25 +182,32 @@ impl Desktop {
     pub fn new(ctx: &Context, options: Options, outcome: Outcome) -> Self {
         view::style(ctx);
         let mut worker = Worker::new(options.data_dir);
+        let isolated_demo = matches!(options.view, StartView::GoogleDemo);
         worker.start(
             ctx,
             Job::Demo,
             "Opening invented calendars",
-            words(&["demo"]),
+            if isolated_demo {
+                options.google.args()
+            } else {
+                words(&["demo"])
+            },
             None,
         );
-        worker.start(
-            ctx,
-            Job::Status,
-            "Reading local settings",
-            words(&["status"]),
-            None,
-        );
+        if !isolated_demo {
+            worker.start(
+                ctx,
+                Job::Status,
+                "Reading local settings",
+                words(&["status"]),
+                None,
+            );
+        }
         Self {
             worker,
             selected: match options.view {
                 StartView::Calendar => Tab::Calendar,
-                StartView::Assistant => Tab::Schedule,
+                StartView::Assistant | StartView::GoogleDemo => Tab::Schedule,
                 StartView::Migration | StartView::Coverage | StartView::CoverageExample => {
                     Tab::Migration
                 }
@@ -212,6 +221,8 @@ impl Desktop {
             demo: Vec::new(),
             demo_finished: false,
             demo_scenario: "normal".into(),
+            google: options.google,
+            isolated_demo,
             details: false,
             status: Value::Null,
             model: Value::Null,
@@ -318,7 +329,7 @@ impl Desktop {
         };
         let mut message = None;
         match reply.job {
-            Job::Demo => match view::slots(&value) {
+            Job::Demo => match self.google.parse(&value) {
                 Ok(rows) => self.demo = rows,
                 Err(err) => self.notice = Some((true, err)),
             },
@@ -525,6 +536,9 @@ impl Desktop {
                     );
                 });
             });
+        if self.isolated_demo {
+            return;
+        }
         egui::TopBottomPanel::top("navigation")
             .frame(
                 Frame::new()
@@ -572,6 +586,62 @@ impl Desktop {
     }
 
     fn samples(&mut self, ui: &mut Ui) {
+        let prev = self.google.clone();
+        ui.add_enabled_ui(!self.worker.pending.contains_key(&Job::Demo), |ui| {
+            if !self.isolated_demo {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(!self.google.active, "All calendars")
+                        .clicked()
+                    {
+                        self.google = Default::default();
+                    }
+                    if ui
+                        .selectable_label(self.google.active, "Google Calendar demo")
+                        .clicked()
+                    {
+                        self.google.active = true;
+                    }
+                });
+            }
+            if self.google.active {
+                self.google.controls(ui);
+            }
+        });
+        if prev != self.google {
+            self.notice = None;
+            self.demo.clear();
+            self.demo_finished = false;
+            let args = if self.google.active {
+                self.google.args()
+            } else {
+                words(&["demo", "--scenario", &self.demo_scenario])
+            };
+            self.worker.start(
+                ui.ctx(),
+                Job::Demo,
+                "Opening invented calendars",
+                args,
+                None,
+            );
+            return;
+        }
+        if self.google.active {
+            if !self.demo.is_empty() {
+                self.google.show(ui, &self.demo);
+            } else if self.demo_finished && ui.button("Retry Google demo").clicked() {
+                self.demo_finished = false;
+                self.notice = None;
+                self.worker.start(
+                    ui.ctx(),
+                    Job::Demo,
+                    "Opening invented calendars",
+                    self.google.args(),
+                    None,
+                );
+            }
+            return;
+        }
         title(
             ui,
             "What can the assistant book?",

@@ -8,6 +8,10 @@ A scheduling assistant might see **Family commitment — please ask before booki
 
 Open **Synthesis Calendar Sync** to explore an invented day. Switch between the scheduling desk and the shared calendars. The sample runs without an account, network connection or model. The command-line equivalent is `synthesis-calendar-sync demo`.
 
+In a source build, open **Assistant view → Google Calendar demo**. The six events on March 16, 2027 use Eastern time. Start with **No approval** and compare **Owner only** with **Approve both readers**. The owner and scheduler can both see a shared title, so both must be approved before scheduling instructions appear. Switch between **Google events**, **Title reader** and **Free/busy only**. The last view always shows six Busy blocks. **Withdraw approval** returns the saved titles to Busy. No change leaves the simulation.
+
+For the isolated desktop view, launch `synthesis-calendar-sync-desktop --view google-demo`. In the CLI, `demo --google-view calendar --google-audience approved --json` shows the simulated Google summaries under `google_events`. Use `titles` or `free-busy` for the two viewer projections. Omitting the audience keeps the titles private. The other audience choices are `unapproved`, `incomplete` and `withdrawn`.
+
 You can [build from source](#build-from-source) today. Desktop packages contain the native app and CLI together. Builds support Apple silicon and Intel Macs, Windows x64, and Linux x64 and ARM64. Linux also has a portable archive with a per-user installer and uninstaller. Published installers and their checksums appear on [GitHub Releases](https://github.com/synthesisengineering/synthesis-calendar-sync/releases). The standalone product needs no coding agent.
 
 ## Set up your calendars
