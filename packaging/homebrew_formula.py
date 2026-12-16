@@ -79,8 +79,8 @@ FORMULA = Template("""class SynthesisCalendarSync < Formula
   test do
     output = shell_output("#{bin}/synthesis-calendar-sync --json --data-dir '#{testpath}/sample' demo")
     titles = JSON.parse(output).fetch("rows").map { |row| row.fetch("title") }
-    assert_includes titles, "Family commitment — please ask before booking"
-    assert_includes titles, "Focus time — may book over"
+    assert_includes titles, "Ask first — family commitment"
+    assert_includes titles, "May book over — focus time"
     assert_predicate bin/"synthesis-calendar-sync-desktop", :executable?
     if OS.mac?
       system "/usr/bin/codesign", "--verify", "--deep", "--strict", prefix/"Synthesis Calendar Sync.app"

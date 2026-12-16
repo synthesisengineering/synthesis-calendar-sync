@@ -189,9 +189,9 @@ mod tests {
         ui.frame(Some("Title reader"), |panel, _| d.controls(panel));
         let mut rows = vec![];
         for title in [
-            "Family commitment — please ask before booking",
-            "Focus time — may book over",
-            "Flexible — ask if this time is needed",
+            "Ask first — family commitment",
+            "May book over — focus time",
+            "Ask if needed — flexible",
             "Busy",
             "Busy",
             "Busy",

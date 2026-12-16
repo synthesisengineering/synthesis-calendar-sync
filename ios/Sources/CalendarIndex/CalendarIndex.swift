@@ -142,8 +142,8 @@ enum InventedCalendar {
       source("press", "Google · Studio", "Press check at the studio", date(17, 10), date(17, 11)),
     ]
     for (item, title) in [
-      (family, "Family commitment — please ask before booking"),
-      (focus, "Focus time — may book over"),
+      (family, "Ask first — family commitment"),
+      (focus, "May book over — focus time"),
     ] {
       result += [
         copy(item, title, "Outlook · Scheduling desk"),

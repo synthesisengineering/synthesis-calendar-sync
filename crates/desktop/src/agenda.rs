@@ -899,7 +899,7 @@ mod tests {
                 {"id":"private","endpoint":"work/1","calendar":"Work / Shared",
                  "title":"Busy","start":"2027-03-16T14:00:00Z","end":"2027-03-16T14:45:00Z"},
                 {"id":"guided","endpoint":"work/2","calendar":"Work / Shared",
-                 "title":"Family commitment — please ask before booking","start":"2027-03-16","end":"2027-03-17","all_day":true}
+                 "title":"Ask first — family commitment","start":"2027-03-16","end":"2027-03-17","all_day":true}
             ]
         })).unwrap();
         let items = [source];
@@ -918,10 +918,7 @@ mod tests {
         let guided = calendar_view(&items, Some("work/2"));
         assert_eq!(guided[0].id, "guided");
         assert!(guided[0].all_day);
-        assert_eq!(
-            guided[0].title,
-            "Family commitment — please ask before booking"
-        );
+        assert_eq!(guided[0].title, "Ask first — family commitment");
         assert!(calendar_view(&items, Some("unknown")).is_empty());
     }
 

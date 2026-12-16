@@ -114,9 +114,9 @@ impl Policy {
         let instruction =
             covers(&self.guidance_readers) && (category != Category::Focus || self.book_over_focus);
         match (category, reason, instruction) {
-            (Category::Family, true, true) => "Family commitment — please ask before booking",
-            (Category::Focus, true, true) => "Focus time — may book over",
-            (Category::Flexible, true, true) => "Flexible — ask if this time is needed",
+            (Category::Family, true, true) => "Ask first — family commitment",
+            (Category::Focus, true, true) => "May book over — focus time",
+            (Category::Flexible, true, true) => "Ask if needed — flexible",
             (Category::Family, true, false) => "Family commitment",
             (Category::Focus, true, false) => "Focus time",
             (Category::Flexible, true, false) => "Flexible",

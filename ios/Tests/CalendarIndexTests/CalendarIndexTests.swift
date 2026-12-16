@@ -9,7 +9,9 @@ final class CalendarIndexTests: XCTestCase {
     XCTAssertEqual(rows.count, 6)
     let family = rows.first { $0.id == "band" }!
     XCTAssertEqual(
-      Set(family.copies.map(\.title)), ["Family commitment — please ask before booking", "Busy"])
+      Set(family.copies.map(\.title)), ["Ask first — family commitment", "Busy"])
+    let focus = rows.first { $0.id == "write" }!
+    XCTAssertEqual(Set(focus.copies.map(\.title)), ["May book over — focus time", "Busy"])
     XCTAssertTrue(rows.contains { $0.id == "review" })
     XCTAssertTrue(rows.contains { $0.id == "map" })
   }

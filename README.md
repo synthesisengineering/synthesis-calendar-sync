@@ -2,7 +2,7 @@
 
 See your availability from any of your calendars. Calendar Sync places busy blocks across Google Calendar, iCloud and Outlook. You choose which calendars receive them and whether their readers can see a booking instruction.
 
-A scheduling assistant might see **Family commitment — please ask before booking** at 9:00 and **Focus time — may book over** at 10:00. Someone checking free/busy sees **Busy** for both. The invitation, guests, location and meeting link stay on the source calendar.
+A scheduling assistant might see **Ask first — family commitment** at 9:00, **May book over — focus time** at 10:00 and **Ask if needed — flexible** at 12:30. The instruction comes first so it fits in a narrow calendar column. Someone checking free/busy sees **Busy** for all three. The invitation, guests, location and meeting link stay on the source calendar. Google may show the creating account’s email address to people who can open event details.
 
 ## Try it
 

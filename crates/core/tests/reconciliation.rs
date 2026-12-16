@@ -144,11 +144,9 @@ fn destination_guidance_requires_every_title_reader_to_be_approved() {
     let mut policy = route().policy;
     let wider = Audience::Readers(vec!["coordinator".into(), "additional-reader".into()]);
     for (category, title) in [
-        (
-            Category::Family,
-            "Family commitment — please ask before booking",
-        ),
-        (Category::Focus, "Focus time — may book over"),
+        (Category::Family, "Ask first — family commitment"),
+        (Category::Focus, "May book over — focus time"),
+        (Category::Flexible, "Ask if needed — flexible"),
     ] {
         assert_eq!(policy.title(category, &audience()), title);
         for restricted in [Audience::Readers(vec![]), Audience::Unknown, wider.clone()] {
@@ -161,6 +159,38 @@ fn destination_guidance_requires_every_title_reader_to_be_approved() {
         "Please ask before booking"
     );
     assert_eq!(policy.title(Category::Focus, &audience()), "May book over");
+    assert_eq!(
+        policy.title(Category::Flexible, &audience()),
+        "Ask if this time is needed"
+    );
+}
+
+#[test]
+fn rewording_guidance_updates_the_owned_block_once() -> Result<()> {
+    let r = route();
+    let src = [event("focus", 10)];
+    let run = |dest: &[Event]| {
+        reconcile(
+            &r,
+            &audience(),
+            &src,
+            dest,
+            &BTreeMap::new(),
+            &window(),
+            classify,
+        )
+    };
+    let mut old = observed(&run(&[])?[0], "owned-focus");
+    old.title = "Focus time — may book over".into();
+    let update = run(&[old])?;
+    assert_eq!(update.len(), 1);
+    assert_eq!(update[0].action, Action::Update);
+    assert_eq!(update[0].previous.as_ref().unwrap().id, "owned-focus");
+    assert_eq!(update[0].mirror.title, "May book over — focus time");
+    let retry = run(&[observed(&update[0], "owned-focus")])?;
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].action, Action::Keep);
+    Ok(())
 }
 
 #[test]

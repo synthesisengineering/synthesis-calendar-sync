@@ -27,7 +27,7 @@ fn calendar_collapses_only_verified_copies_and_preserves_overlaps() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["title"] == "Family commitment — please ask before booking")
+            .any(|c| c["title"] == "Ask first — family commitment")
     );
     assert!(rows.iter().any(|r| r["all_day"] == true));
     assert!(
@@ -67,11 +67,8 @@ fn first_visit_runs_without_accounts_or_a_state_directory() {
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 18);
     for (name, label) in [
-        (
-            "icloud/home",
-            "Family commitment — please ask before booking",
-        ),
-        ("google/studio", "Focus time — may book over"),
+        ("icloud/home", "Ask first — family commitment"),
+        ("google/studio", "May book over — focus time"),
     ] {
         assert!(rows.iter().any(|r| r["source"] == name
             && r["destination"] == "outlook/scheduling-desk"
@@ -94,9 +91,9 @@ fn google_demo_stored_events_and_viewers_are_separate() {
     let absent = temp.path().join("not-created");
     let mut ids = BTreeSet::new();
     let approved = [
-        "Family commitment — please ask before booking",
-        "Focus time — may book over",
-        "Flexible — ask if this time is needed",
+        "Ask first — family commitment",
+        "May book over — focus time",
+        "Ask if needed — flexible",
         "Busy",
         "Busy",
         "Busy",

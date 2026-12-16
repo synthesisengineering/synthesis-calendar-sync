@@ -168,8 +168,8 @@ def consumer(bin_dir, data, screenshot):
     args = [cli, "--data-dir", data, "--json"]
     rows = json.loads(command(*args, "demo", capture_output=True).stdout)["rows"]
     if len(rows) < 4 or not {
-        "Family commitment — please ask before booking",
-        "Focus time — may book over",
+        "Ask first — family commitment",
+        "May book over — focus time",
         "Busy",
     } <= {r["title"] for r in rows}:
         raise ValueError("Packaged command did not project the sample schedule")

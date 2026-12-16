@@ -164,9 +164,9 @@ pub const TITLES: &[&str] = &[
     "Please ask before booking",
     "Ask if this time is needed",
     "May book over",
-    "Family commitment — please ask before booking",
-    "Focus time — may book over",
-    "Flexible — ask if this time is needed",
+    "Ask first — family commitment",
+    "May book over — focus time",
+    "Ask if needed — flexible",
 ];
 
 /// True only for an explicit provider response rejecting this particular guarded mutation.
