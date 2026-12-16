@@ -25,3 +25,15 @@ For overlapping approved originals, the earliest start covers shared minutes. Th
 ## Verification
 
 PlanTests.swift runs against Plan.swift using invented appointments and no EventKit connection. test_google_source.py covers the local connector format and incomplete responses offline. Building the app has no effect on the user’s calendars or login items.
+
+## Google primary to Google primary
+
+The separate google_direction.py worker uses the local Workspace MCP 2.1.0 library through its authenticated Google service. Each account must own the primary calendar the service returns. Use a single Mac and the configured calendar time zone. This worker does not require access to the iCloud ledger. Keep the Google direction's owner-only directory in Application Support. It contains the account pair, a random key and write receipts. Never put that directory in a repository or copy it to a second writer.
+
+The worker reads expanded occurrences and checks them against Google free/busy over a rolling 30 days. It ignores incoming placeholders. It subtracts existing destination coverage, then allocates overlapping uncovered minutes once. It writes private, opaque Busy events from the destination account with reminders off and no guests. No title guidance or source identifier is sent. A private block appears as busy time to a reader with event details. The owner can see the destination account as creator.
+
+Prepare saves an inactive direction. Preview returns a digest for the proposed changes. First uses that digest to fill one gap. Check all other automation that might copy this block back. A new matching source placeholder stops enablement. Withdraw-first accepts only the ID of the one verified trial event on the disabled direction. It cannot delete a prior block. A separate provider can also copy the event to a third calendar. Inspect that destination within the approved access boundary.
+
+After the former writer is off, preview again and enable only the reviewed digest. The periodic sync command requires an enabled direction. The worker checks each destination slot again and journals the request before writing. On a lost response it reads the known Google ID. An uncertain result stops the run. Moves and removals require matching saved fields, the private ownership tag and a matching Google version. A missing source must stay absent for at least ten minutes before deletion of its future owned block. Pause disables further scheduled writes. It leaves existing events intact.
+
+test_google_direction.py exercises overlapping sources and existing blocks, changed plans, interrupted requests, returned copies, manual edits, moves and cancellations using in-memory calendars.
