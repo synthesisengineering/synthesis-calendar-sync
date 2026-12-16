@@ -1,0 +1,530 @@
+"""One local writer per Google destination, shared by four directed routes."""
+
+import argparse
+import fcntl
+import json
+import logging
+import os
+import secrets
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import google_direction as g
+
+ROOT = g.BASE.parent / "google-group"
+CONFIG = ROOT / "group.json"
+BEFORE = ROOT / "before.json"
+LABELS = ("personal", "work", "third")
+SOURCES = {0: (1,), 1: (0,), 2: (0, 1)}
+ACTIVE = {0: (), 1: (2,), 2: (2, 0, 1)}
+
+
+def ledger(i):
+    return ROOT / f"{LABELS[i]}.json"
+
+
+def load(path):
+    g.private(path)
+    return json.loads(path.read_text())
+
+
+def read_window(services, zone, now):
+    today = datetime.fromtimestamp(now, zone)
+    start = int(today.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    stop = int((today + timedelta(days=30)).timestamp())
+    all_rows = [g.read_calendar(s, start, stop, zone) for s in services]
+    g.check(all(rows for rows, _ in all_rows[:2]), "empty primary")
+    return all_rows
+
+
+def token(config, index, eid):
+    return g.digest(config["key"], "calendar", str(index), eid)
+
+
+def originals(view, config, zone, now):
+    out = []
+    for i, (rows, _) in enumerate(view[:2]):
+        out.append(
+            [
+                (a, b, token(config, i, eid))
+                for eid, item in rows.items()
+                if g.opaque(item) and not g.placeholder(item)
+                for a, b in [g.period(item, zone)]
+                if b > now
+            ]
+        )
+    return out
+
+
+def relevant(config, sources, i, now):
+    # Owned blocks and legacy placeholders are excluded on all source calendars.
+    req = [row for j in SOURCES[i] for row in sources[j]]
+    if i == 2:
+        for a, b, _ in config["protected"]:
+            if b > now:
+                req.append((a, b, token(config, i, "protected" + str(a))))
+    return req
+
+
+def baseline(view, config, zone, now):
+    return [
+        {
+            token(config, i, eid): [a, b, g.notion(item), g.opaque(item)]
+            for eid, item in rows.items()
+            for a, b in [g.period(item, zone)]
+            if b > now
+        }
+        for i, (rows, _) in enumerate(view)
+    ]
+
+
+def audit(view, config, zone, now, before, states):
+    sources = originals(view, config, zone, now)
+    current = baseline(view, config, zone, now)
+    stop = int((datetime.fromtimestamp(now, zone) + timedelta(days=30)).timestamp())
+    out = {}
+    for i, (rows, busy) in enumerate(view):
+        state = states[i]
+        g.check(
+            state["destination"] == config["emails"][i]
+            and state["key"] == token(config, i, "writer"),
+            "wrong ownership file",
+        )
+        existing = current[i]
+        orig = before[i]
+        req = relevant(config, sources, i, now)
+        # Google clips free/busy to the request, while events retain their full
+        # length. Compare the same interval. Preserve exact endpoints for writes.
+        gaps = g.plan([(max(a, now), min(b, stop), key) for a, b, key in req], busy)
+        original_busy = g.union(
+            (max(a, now), min(b, stop))
+            for a, b, _, op in orig.values()
+            if b > now and op
+        )
+        lost = [s for span in original_busy for s in g.missing(span, busy)]
+
+        def duplicates(mapping):
+            c = Counter((a, b) for a, b, _, op in mapping.values() if op and b > now)
+            return {p: n - 1 for p, n in c.items() if n > 1}
+
+        old, new = duplicates(orig), duplicates(existing)
+        extra = sum(max(n - old.get(p, 0), 0) for p, n in new.items())
+        ids = {rec["id"] for rec in state["owned"].values() if rec["span"][1] > now}
+        nonowned = g.union(
+            g.period(x, zone)
+            for eid, x in rows.items()
+            if eid not in ids and g.opaque(x)
+        )
+        owned = []
+        for rec in state["owned"].values():
+            a, b = rec["span"]
+            if b <= now:
+                continue
+            x = rows.get(rec["id"])
+            g.check(x is not None, "missing owned event")
+            g.verify(x, rec, config["emails"][i], zone)
+            owned.append((a, b))
+        merged = g.union(owned)
+        collisions = sum(b - a for a, b in owned) - sum(
+            y - x for s in merged for x, y in g.missing(s, nonowned)
+        )
+        out[LABELS[i]] = {
+            "originals": len(sources[i]) if i < 2 else 0,
+            "missing": len(gaps),
+            "minutes": sum(b - a for a, b in gaps.values()) // 60,
+            "legacy": sum(v[2] for v in existing.values()),
+            "lost_minutes": sum(b - a for a, b in lost) // 60,
+            "new_duplicate_count": extra,
+            "owned_overlap_seconds": collisions,
+            "owned": len(owned),
+            "prior_removed": sum(
+                k not in existing and v[1] > now for k, v in orig.items()
+            ),
+            "new_legacy": sum(
+                k not in orig
+                and v[2]
+                and v[0]
+                < int(
+                    (
+                        datetime.fromtimestamp(config.get("at", now), zone)
+                        + timedelta(days=30)
+                    ).timestamp()
+                )
+                for k, v in existing.items()
+            ),
+            "originals_lost": sum(
+                k not in existing and not v[2] and v[1] > now for k, v in orig.items()
+            ),
+        }
+    held = [(a, b, key) for a, b, key in config["protected"] if b > now]
+    out["protected"] = {
+        "count": len(held),
+        "same_ids": sum(
+            current[2].get(key) == [a, b, True, True] for a, b, key in held
+        ),
+        "covered_once": sum(
+            sum(x <= a and b <= y and op for x, y, _, op in current[2].values()) == 1
+            for a, b, _ in held
+        ),
+    }
+    return out
+
+
+def changes(i, view, sources, state, config, zone, now):
+    rows, _ = view[i]
+    owned = state["owned"]
+    verified = set()
+    for rec in owned.values():
+        if rec["span"][1] <= now:
+            continue
+        item = rows.get(rec["id"])
+        g.check(item is not None, "missing saved item")
+        g.verify(item, rec, state["destination"], zone)
+        verified.add(rec["id"])
+    others = []
+    for eid, item in rows.items():
+        if eid in verified or not g.opaque(item):
+            continue
+        span = g.period(item, zone)
+        if span[1] <= now:
+            continue
+        g.check(
+            g.TAG not in item.get("extendedProperties", {}).get("private", {}),
+            "foreign Synthesis item",
+        )
+        others.append(span)
+    desired = g.plan(relevant(config, sources, i, now), others)
+    creates, moves, removals = [], [], []
+    for slot, pair in sorted(desired.items(), key=lambda kv: kv[1]):
+        if slot not in owned:
+            creates.append((slot, pair))
+        elif list(pair) != owned[slot]["span"]:
+            moves.append((slot, pair))
+    for slot, rec in owned.items():
+        if slot not in desired and rec["span"][0] > now:
+            removals.append(slot)
+    return creates, moves, removals
+
+
+def prepare(args, now):
+    emails = (args.personal, args.work, args.third)
+    g.check(
+        all(emails) and len({v.casefold() for v in emails}) == 3,
+        "three distinct primaries required",
+    )
+    g.check(
+        not CONFIG.exists()
+        and not BEFORE.exists()
+        and not any(ledger(i).exists() for i in range(3)),
+        "group already exists",
+    )
+    zone = ZoneInfo(args.zone)
+    config = {
+        "emails": list(emails),
+        "key": secrets.token_hex(32),
+        "stage": 0,
+        "zone": zone.key,
+        "protected": [],
+        "at": now,
+        "paused": False,
+    }
+    services = [g.api(email, True, zone) for email in emails]
+    view = read_window(services, zone, now)
+    before = baseline(view, config, zone, now)
+    for day in sorted(set(args.protect or [])):
+        a = int(
+            datetime.strptime(day, "%Y-%m-%dT%H:%M").replace(tzinfo=zone).timestamp()
+        )
+        b = a + args.duration * 60
+        hits = [key for key, v in before[2].items() if v == [a, b, True, True]]
+        g.check(len(hits) == 1 and a > now, "protected block changed")
+        config["protected"].append([a, b, hits[0]])
+    g.check(
+        args.protect and len(config["protected"]) == len(args.protect),
+        "protection list incomplete",
+    )
+    states = [
+        {
+            "key": token(config, i, "writer"),
+            "destination": email,
+            "generation": {},
+            "absent": {},
+            "owned": {},
+            "pending": None,
+        }
+        for i, email in enumerate(emails)
+    ]
+    review = audit(view, config, zone, now, before, states)
+    g.check(
+        review["protected"]["covered_once"] == len(args.protect), "protection check"
+    )
+    config["approval"] = g.digest(
+        config["key"], "prepare", json.dumps(before, sort_keys=True)
+    )
+    # Save complete future series definitions as hashed identities and scheduling
+    # fields only. This includes recurring series continuing beyond the live window.
+    series = []
+    for i, service in enumerate(services):
+        page, found = None, {}
+        while True:
+            batch = (
+                service.events()
+                .list(
+                    calendarId="primary",
+                    timeMin=g.stamp(now),
+                    singleEvents=False,
+                    showDeleted=False,
+                    maxResults=1500,
+                    pageToken=page,
+                    fields="nextPageToken,items(id,description,start,end,recurrence,recurringEventId,originalStartTime,status)",
+                )
+                .execute()
+            )
+            for row in batch["items"]:
+                if g.notion(row):
+                    found[token(config, i, row["id"])] = [
+                        row.get(k)
+                        for k in ("start", "end", "recurrence", "originalStartTime")
+                    ]
+            page = batch.get("nextPageToken")
+            if not page:
+                break
+        series.append(found)
+    g.atomic(ROOT / "prior-series.json", series)
+    g.atomic(BEFORE, before)
+    for i, state in enumerate(states):
+        g.atomic(ledger(i), state)
+    g.atomic(CONFIG, config)
+    return {
+        "stage": 0,
+        "review": review,
+        "series": [len(v) for v in series],
+        "approval": config["approval"],
+    }
+
+
+def settle(state, dest, zone, path):
+    if state.get("pending"):
+        g.finish_pending(state, dest, zone, path)
+    staged = state.get("batch")
+    if not staged:
+        return
+    lo = min(v["span"][0] for v in staged.values())
+    hi = max(v["span"][1] for v in staged.values())
+    actual = g.events(dest, lo, hi)
+    for slot, rec in staged.items():
+        row = actual.get(rec["id"]) or g.fetch(dest, rec["id"])
+        g.check(row is not None, "unconfirmed batch, stopped before retry")
+        rec["etag"] = g.verify(row, rec, state["destination"], zone)
+        state["owned"][slot] = rec
+    state.pop("batch")
+    g.atomic(path, state)
+
+
+def fill(dest, state, zone, path, creates):
+    if len(creates) < 4:
+        for slot, span in creates:
+            g.change(state, dest, zone, "create", slot, span, ledger=path)
+        return
+    # Bounded, disjoint inserts. Journal every planned Google ID before dispatch.
+    for offset in range(0, len(creates), 20):
+        chunk = creates[offset : offset + 20]
+        lo = min(a for _, (a, b) in chunk)
+        hi = max(b for _, (a, b) in chunk)
+        _, busy = g.read_calendar(dest, lo, hi, zone)
+        pending = {}
+        request = dest.new_batch_http_request()
+        for slot, span in chunk:
+            g.check(
+                list(g.missing(span, busy)) == [span] and slot not in state["owned"],
+                "new coverage before insert",
+            )
+            busy = g.union([*busy, span])
+            gen = str(state["generation"].get(slot, 0))
+            rec = {
+                "id": "5c5" + g.digest(state["key"], "id", slot, gen),
+                "tag": g.digest(state["key"], "tag", slot, gen),
+                "span": list(span),
+            }
+            pending[slot] = rec
+            request.add(
+                dest.events().insert(
+                    calendarId="primary", body=g.body(rec), sendUpdates="none"
+                )
+            )
+        state["batch"] = pending
+        g.atomic(path, state)
+        request.execute()
+        settle(state, dest, zone, path)
+
+
+def apply(i, dest, ops, state, zone, now, transfer):
+    creates, moves, retires = ops
+    path = ledger(i)
+    if transfer:
+        g.check(
+            not moves and not retires and len(creates) <= 500,
+            "first transfer has changed",
+        )
+    else:
+        g.check(
+            len(creates) + len(moves) + len(retires) <= 30,
+            "large change requires review",
+        )
+    state["absent"] = {k: state["absent"].get(k, now) for k in retires}
+    g.atomic(path, state)
+    for slot in retires:
+        if now - state["absent"][slot] >= 600:
+            g.change(state, dest, zone, "retire", slot, ledger=path)
+    for slot, pair in moves:
+        g.change(state, dest, zone, "move", slot, pair, ledger=path)
+    fill(dest, state, zone, path, creates)
+
+
+def run(args, now):
+    if args.action == "prepare":
+        g.workspace()
+        return prepare(args, now)
+    config = load(CONFIG)
+    phase = config["stage"]
+    if args.action == "pause":
+        config["paused"] = True
+        g.atomic(CONFIG, config)
+        return {"stage": phase, "paused": True}
+    transfer = args.action in ("third", "pair")
+    active = phase
+    if transfer:
+        active = {"third": 1, "pair": 2}[args.action]
+        g.check(
+            active == phase + 1 and args.approve == config["approval"],
+            "wrong transition",
+        )
+    write = transfer or args.action == "sync"
+    if write:
+        g.check(not config["paused"], "paused")
+    if args.action == "sync" and phase == 0:
+        return {"stage": 0, "waiting": True}
+    g.workspace()
+    zone = ZoneInfo(config["zone"])
+    states = [load(ledger(i)) for i in range(3)]
+    before = load(BEFORE)
+    services = [
+        g.api(email, write and i in ACTIVE[active], zone)
+        for i, email in enumerate(config["emails"])
+    ]
+    if write:
+        for i in ACTIVE[active]:
+            settle(states[i], services[i], zone, ledger(i))
+    view = read_window(services, zone, now)
+    report = audit(view, config, zone, now, before, states)
+    if not write:
+        return {
+            "stage": phase,
+            "review": report,
+            "paused": config["paused"],
+            "approval": config.get("approval"),
+        }
+    if transfer:
+        for label in LABELS:
+            g.check(
+                report[label]["originals_lost"] == 0,
+                "an original disappeared during transfer",
+            )
+        if active == 1:
+            g.check(
+                not any(report[k]["prior_removed"] for k in LABELS[:2]),
+                "unexpected change outside stage one",
+            )
+    sources = originals(view, config, zone, now)
+    operations = {
+        i: changes(i, view, sources, states[i], config, zone, now)
+        for i in ACTIVE[active]
+    }
+    updates = {LABELS[i]: [len(v) for v in ops] for i, ops in operations.items()}
+    for i, ops in operations.items():
+        apply(
+            i,
+            services[i],
+            ops,
+            states[i],
+            zone,
+            now,
+            transfer and i not in ACTIVE[phase],
+        )
+    if transfer or any(any(v) for v in updates.values()):
+        view = read_window(services, zone, now)
+        report = audit(view, config, zone, now, before, states)
+    for i in ACTIVE[active]:
+        row = report[LABELS[i]]
+        g.check(
+            not row["missing"] and not row["owned_overlap_seconds"],
+            "verify current coverage",
+        )
+        if transfer:
+            g.check(
+                not row["new_duplicate_count"]
+                and not row["lost_minutes"]
+                and not row["new_legacy"],
+                "transfer readback needs review",
+            )
+    held = report["protected"]
+    g.check(held["covered_once"] == held["count"], "protected time needs review")
+    if transfer:
+        config["stage"] = active
+        config["approval"] = (
+            g.digest(config["key"], "next", config["approval"]) if active == 1 else None
+        )
+        g.atomic(
+            ROOT / f"stage-{active}.json",
+            {"at": now, "review": report, "changes": updates},
+        )
+        g.atomic(CONFIG, config)
+    return {
+        "stage": active,
+        "review": report,
+        "changes": updates,
+        "approval": config.get("approval") if transfer else None,
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "action", choices=["prepare", "audit", "third", "pair", "sync", "pause"]
+    )
+    for arg in LABELS:
+        p.add_argument("--" + arg)
+    p.add_argument("--zone", default="America/New_York")
+    p.add_argument("--protect", nargs="+")
+    p.add_argument("--duration", type=int, default=30)
+    p.add_argument("--approve")
+    args = p.parse_args()
+    os.umask(0o077)
+    logging.disable(logging.CRITICAL)
+    if args.action == "prepare":
+        ROOT.mkdir(exist_ok=True, mode=0o700)
+    g.private(ROOT)
+    with (ROOT / "run.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now = int(time.time())
+        try:
+            result = run(args, now)
+        except Exception as exc:  # noqa: BLE001 - redact provider errors
+            result = {
+                "error": str(exc) if isinstance(exc, g.Halt) else type(exc).__name__,
+                "http": getattr(exc, "status_code", None),
+            }
+        result.update(at=now, mode=args.action)
+        g.atomic(
+            ROOT / ("status.json" if args.action == "sync" else "last-review.json"),
+            result,
+        )
+        print(json.dumps(result, sort_keys=True))
+        return int("error" in result)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

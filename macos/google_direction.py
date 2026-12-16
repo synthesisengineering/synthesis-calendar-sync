@@ -145,8 +145,19 @@ def atomic(path, data):
     os.replace(tmp, path)
 
 
-def save(state):
-    atomic(STATE, state)
+def save(state, ledger=None):
+    atomic(STATE if ledger is None else ledger, state)
+
+
+def workspace():
+    check(
+        importlib.metadata.version("workspace-mcp") == "2.1.0",
+        "connector version changed",
+    )
+    config = Path.home() / "Library/LaunchAgents/com.synthesis.workspace-mcp.plist"
+    env = plistlib.loads(config.read_bytes())["EnvironmentVariables"]
+    for name in ("GOOGLE_CLIENT_SECRET_PATH", "GOOGLE_MCP_CREDENTIALS_DIR"):
+        os.environ[name] = env[name]
 
 
 def api(email, write, zone):
@@ -304,7 +315,7 @@ def body(rec):
     }
 
 
-def finish_pending(state, dest, zone):
+def finish_pending(state, dest, zone, ledger=None):
     op = state["pending"]
     slot, rec = op["slot"], op["record"]
     value = fetch(dest, rec["id"])
@@ -317,10 +328,10 @@ def finish_pending(state, dest, zone):
         rec["etag"] = verify(value, rec, state["destination"], zone)
         state["owned"][slot] = rec
     state["pending"] = None
-    save(state)
+    save(state, ledger)
 
 
-def change(state, dest, zone, action, slot, span=None):
+def change(state, dest, zone, action, slot, span=None, *, ledger=None):
     key = state["key"]
     old = state["owned"].get(slot)
     if action == "create":
@@ -359,9 +370,9 @@ def change(state, dest, zone, action, slot, span=None):
         if not old or max(old["span"][0], a) >= min(old["span"][1], b):
             check(not availability(dest, a, b), "new busy time during sync")
     state["pending"] = {"action": action, "slot": slot, "record": rec}
-    save(state)
+    save(state, ledger)
     request.execute(num_retries=0)
-    finish_pending(state, dest, zone)
+    finish_pending(state, dest, zone, ledger)
 
 
 def snapshot(state, src, dest, zone, now):
@@ -570,14 +581,7 @@ def run(args):
         return {"enabled": False}
     if args.action == "sync":
         check(state["enabled"], "direction disabled")
-    check(
-        importlib.metadata.version("workspace-mcp") == "2.1.0",
-        "connector version changed",
-    )
-    config = Path.home() / "Library/LaunchAgents/com.synthesis.workspace-mcp.plist"
-    env = plistlib.loads(config.read_bytes())["EnvironmentVariables"]
-    for name in ("GOOGLE_CLIENT_SECRET_PATH", "GOOGLE_MCP_CREDENTIALS_DIR"):
-        os.environ[name] = env[name]
+    workspace()
     zone = ZoneInfo(state["zone"])
     src = api(state["source"], False, zone)
     dest = api(state["destination"], args.action not in ("prepare", "preview"), zone)

@@ -37,3 +37,18 @@ Prepare saves an inactive direction. Preview returns a digest for the proposed c
 After the former writer is off, preview again and enable only the reviewed digest. The periodic sync command requires an enabled direction. The worker checks each destination slot again and journals the request before writing. On a lost response it reads the known Google ID. An uncertain result stops the run. Moves and removals require matching saved fields, the private ownership tag and a matching Google version. A missing source must stay absent for at least ten minutes before deletion of its future owned block. Pause disables further scheduled writes. It leaves existing events intact.
 
 test_google_direction.py exercises overlapping sources and existing blocks, changed plans, interrupted requests, returned copies, manual edits, moves and cancellations using in-memory calendars.
+
+## Four Google directions on one Mac
+
+When two source calendars block to each other and into a third, the destinations need a shared plan. A private Google event can still trigger an automatic copy by a different service. Switching just one direction can therefore duplicate the event at both sources and at the third calendar.
+
+The Google group worker takes one snapshot per calendar and compares expanded occurrences with free/busy. It identifies incoming placeholders before constructing any outgoing plan. The third calendar receives the union of uncovered source times. A separate list of protected intervals keeps unmatched commitments on that calendar even if the legacy system retracts its copies. The other two destinations use the opposite source and subtract current coverage. Blocks are private and opaque. Only the destination account creates its own events.
+
+1. Run prepare with the three approved primary identities, protected local start times, duration and zone. It records an owner-only baseline with hashed identifiers, recurrence schedules and the three separate receipt files. Check the current writer, downstream rules, declared window and the schedule outside it before stopping the incumbent.
+2. Install the group job on exactly one Mac. It runs an audit before registration. The job waits without writing to a calendar in stage zero. Keep the old independent one-direction Google worker disabled.
+3. After both rules to the third calendar are off, use third with the reviewed group digest. Verify coverage, preservation of protected times and a readback showing no new overlaps. The two sources remain under their former writer.
+4. After both cross-rules are off, use pair with the next digest. Check the three listings, their free/busy unions, any returned placeholders and the next scheduled pass. The two sides never forward a marked incoming block.
+
+The login job runs sync every five minutes while the user is signed in and the Mac is awake. The rolling window includes events beginning within 30 days. The worker checks complete event endpoints and limits coverage comparisons to the interval Google evaluated. It does not recreate infinite recurring rules. Large initial transfers journal disjoint Google IDs before sending batches, then verify each saved event. A failed readback requires investigation before any replay. Audit reports the stage and observed coverage. Pause leaves existing events and ownership files intact.
+
+To inspect the installation, use the group folder in the app's Application Support directory. The scheduled worker writes status.json. Manual operations write last-review.json. Stage receipts record aggregate changes and the verified coverage. Keep those records local. Never replace a missing receipt with an event matched by time or title.

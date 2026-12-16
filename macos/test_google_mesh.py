@@ -1,0 +1,196 @@
+"""Two-stage Google takeover using disposable calendars."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import google_direction as g
+import google_mesh as mesh
+from test_google_direction import NOW, START, ZONE, Calendar, event
+
+
+class Batch:
+    def __init__(self):
+        self.requests = []
+
+    def add(self, item):
+        self.requests.append(item)
+
+    def execute(self):
+        for r in self.requests:
+            r.execute()
+
+
+class Account(Calendar):
+    def __init__(self, name, *rows):
+        super().__init__(*rows)
+        self.name = name + "@example.invalid"
+
+    def insert(self, body, calendarId, sendUpdates):
+        request = super().insert(body, calendarId, sendUpdates)
+        old = request.callback
+
+        def insert(headers):
+            old(headers)
+            row = self.items[body["id"]]
+            row["creator"] = row["organizer"] = {"email": self.name}
+
+        request.callback = insert
+        return request
+
+    def new_batch_http_request(self):
+        return Batch()
+
+
+def block(eid, a, b):
+    return event(
+        eid, a, b, summary="Busy", description="Event blocked with Notion Calendar."
+    )
+
+
+class Transfer(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for k, path in [
+            ("ROOT", root),
+            ("CONFIG", root / "config"),
+            ("BEFORE", root / "initial"),
+        ]:
+            self.enterContext(patch.object(mesh, k, path))
+        self.enterContext(patch.object(g, "workspace"))
+        self.enterContext(patch.object(g, "private"))
+        self.personal = Account("a", event("personal", 0, 20), block("back", 10, 30))
+        self.work = Account(
+            "b", event("work", 10, 30), block("legacy", 0, 5), block("legacy2", 0, 5)
+        )
+        self.third = Account(
+            "c", block("special", 60, 90), block("old", 0, 20), block("old2", 10, 30)
+        )
+        self.services = [self.personal, self.work, self.third]
+        self.enterContext(
+            patch.object(
+                g,
+                "api",
+                side_effect=lambda email, *a: next(
+                    c for c in self.services if c.name == email
+                ),
+            )
+        )
+        config = {
+            "emails": [c.name for c in self.services],
+            "key": "ab" * 32,
+            "zone": ZONE.key,
+            "protected": [],
+            "stage": 0,
+            "approval": "one",
+            "paused": False,
+        }
+        self.config = config
+        rows = mesh.read_window(self.services, ZONE, NOW)
+        config["protected"] = [
+            [START + 3600, START + 5400, mesh.token(config, 2, "special")]
+        ]
+        g.atomic(mesh.CONFIG, config)
+        g.atomic(mesh.BEFORE, mesh.baseline(rows, config, ZONE, NOW))
+        for i, service in enumerate(self.services):
+            g.atomic(
+                mesh.ledger(i),
+                {
+                    "destination": service.name,
+                    "key": mesh.token(config, i, "writer"),
+                    "generation": {},
+                    "absent": {},
+                    "owned": {},
+                    "pending": None,
+                },
+            )
+
+    def run_group(self, action, approval=None):
+        return mesh.run(SimpleNamespace(action=action, approve=approval), NOW)
+
+    def test_two_stages_then_idempotent(self):
+        with self.assertRaises(g.Halt):
+            self.run_group("pair", "one")
+        stage = self.run_group("third", "one")
+        self.assertEqual(stage["review"]["protected"]["same_ids"], 1)
+        self.assertEqual([s.writes for s in self.services], [[], [], []])
+        self.assertEqual(stage["review"]["work"]["minutes"], 5)
+        self.run_group("pair", stage["approval"])
+        self.assertEqual(self.work.writes, ["create"])
+        report = self.run_group("sync")
+        self.assertTrue(all(v == [0, 0, 0] for v in report["changes"].values()))
+        self.assertEqual(self.personal.writes, [])
+        self.assertEqual(self.third.writes, [])
+
+    def test_removed_blocks_and_unmatched_protection(self):
+        self.third.items.clear()
+        stage = self.run_group("third", "one")
+        self.assertEqual(
+            stage["review"]["protected"], {"count": 1, "same_ids": 0, "covered_once": 1}
+        )
+        self.assertEqual(self.third.writes, ["create"] * 3)
+        self.personal.items.pop("back")
+        self.work.items.pop("legacy")
+        self.work.items.pop("legacy2")
+        r = self.run_group("pair", stage["approval"])
+        for name in mesh.LABELS:
+            self.assertEqual(r["review"][name]["owned_overlap_seconds"], 0)
+            self.assertEqual(r["review"][name]["lost_minutes"], 0)
+        self.assertEqual([len(c.writes) for c in self.services], [1, 1, 3])
+        self.run_group("sync")
+        self.assertEqual([len(c.writes) for c in self.services], [1, 1, 3])
+
+    def test_no_forwarding_and_batched_gap_repair(self):
+        for i in range(12):
+            self.personal.items[str(i)] = event(str(i), 100 + i * 60, 130 + i * 60)
+        self.third.items.pop("old")
+        r = self.run_group("third", "one")
+        self.assertEqual(len(self.third.writes), 13)
+        self.run_group("pair", r["approval"])
+        self.assertEqual(len(self.work.writes), 13)
+        self.assertFalse(self.personal.writes)
+        self.run_group("sync")
+        self.assertEqual(len(self.third.writes), 13)
+        data = json.loads(mesh.ledger(2).read_text())
+        self.assertFalse(data.get("batch"))
+
+    def test_destination_change_stops_with_no_replacement(self):
+        self.third.items.clear()
+        self.run_group("third", "one")
+        next(iter(self.third.items.values()))["description"] = "User changed"
+        with self.assertRaises(g.Halt):
+            self.run_group("sync")
+        self.assertEqual(len(self.third.writes), 3)
+
+    def test_busy_through_horizon_is_complete(self):
+        for c in self.services:
+            c.items["boundary"] = event(
+                "boundary",
+                29 * 1440 - 240,
+                29 * 1440 + 480,
+                summary="Appointment" if c is self.work else "Busy",
+            )
+        initial = mesh.read_window(self.services, ZONE, NOW)
+        g.atomic(mesh.BEFORE, mesh.baseline(initial, self.config, ZONE, NOW))
+        report = self.run_group("audit")["review"]
+        for k in mesh.LABELS:
+            self.assertEqual(report[k]["lost_minutes"], 0)
+        self.assertEqual(report["third"]["minutes"], 0)
+        self.assertEqual(report["personal"]["minutes"], 0)
+
+    def test_inactive_pause_and_original_loss(self):
+        self.assertTrue(self.run_group("sync")["waiting"])
+        self.work.items.pop("work")
+        with self.assertRaises(g.Halt):
+            self.run_group("third", "one")
+        self.run_group("pause")
+        with self.assertRaises(g.Halt):
+            self.run_group("third", "one")
+        self.assertFalse(any(c.writes for c in self.services))
+
+
+if __name__ == "__main__":
+    unittest.main()
