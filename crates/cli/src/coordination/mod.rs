@@ -1,6 +1,11 @@
 mod authority;
 mod client;
 mod google;
+#[cfg(any(
+    feature = "google-coordination-pilot",
+    feature = "disposable-providers"
+))]
+pub(crate) mod interrupted;
 mod snapshot;
 
 use crate::store::Store;
@@ -124,6 +129,15 @@ struct Envelope {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
+    #[cfg(any(
+        feature = "google-coordination-pilot",
+        feature = "disposable-providers"
+    ))]
+    RetireFixture {
+        generation: i64,
+        expected: String,
+        evidence: String,
+    },
     Register {
         seconds: u32,
     },

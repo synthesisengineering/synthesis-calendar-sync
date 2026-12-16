@@ -87,6 +87,61 @@ fn clear_caches(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn interrupted(
+    dir: &Path,
+    mode: BuildMode,
+    generation: i64,
+    evidence: &str,
+    confirm: bool,
+) -> Result<Value> {
+    let expected = match mode {
+        BuildMode::GoogleCoordinationPilot => Phase::Pilot,
+        BuildMode::Disposable => Phase::Fixture,
+        BuildMode::Standard => bail!("A live profile cannot retire a test"),
+    };
+    ensure!(dir.join("state.sqlite").is_file(), "Missing original pilot");
+    let gate = mode_lock(dir)?;
+    FileExt::try_lock_exclusive(&gate).context("Close every pilot worker first")?;
+    ensure!(phase(dir)? == Some(expected), "Wrong pilot profile");
+    let old = read_witness(dir)?;
+    ensure!(
+        old.generation > 0 && old.generation.checked_add(2) == Some(generation),
+        "Expected the observation immediately following a single interrupted writer"
+    );
+    let s = Store::open(dir)?;
+    let _sync = s.lock()?;
+    let tx = Transaction::new_unchecked(s.db(), TransactionBehavior::Immediate)?;
+    let eligible: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key='migration_mode' AND value='observation')
+        AND NOT EXISTS(SELECT 1 FROM migration_relations WHERE sample=0)
+        AND NOT EXISTS(SELECT 1 FROM settings WHERE key='google_coord_setup')
+        AND (SELECT count(*) FROM account_proofs)=2
+        AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        eligible,
+        "Expected local observation with only the trial principals"
+    );
+    let result = coordination::interrupted::retire(
+        &s,
+        &old.group,
+        &old.device,
+        generation,
+        evidence,
+        confirm,
+    )?;
+    if confirm {
+        verify_local(&tx)?;
+        let remote = coordination::retired_snapshot(&s, &old.group, &old.device)?;
+        verify_shared(&Retirement { generation, ..old }, &remote)?;
+        tx.commit()?;
+    }
+    // Leave the historical witness alone. This is not a passed handback.
+    Ok(result)
+}
+
 pub(super) fn run(dir: &Path, mode: BuildMode) -> Result<Value> {
     let (from, to) = match mode {
         BuildMode::GoogleCoordinationPilot => (Phase::Pilot, Phase::Standard),

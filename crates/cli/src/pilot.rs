@@ -19,6 +19,21 @@ mod transition;
 
 #[derive(Subcommand)]
 pub enum Command {
+    #[cfg(any(
+        feature = "google-coordination-pilot",
+        feature = "disposable-providers"
+    ))]
+    /// Verify and retire an aborted two-block test without resuming synchronization.
+    RetireInterrupted {
+        #[arg(long)]
+        generation: i64,
+        /// Digest of the closed disposable provider's original two block keys.
+        #[arg(long)]
+        evidence: String,
+        /// Update the pilot only after the disposable service has stopped.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Keep this computer's Google enrollment and open its retired pilot in standard observation.
     Transition {
         /// Verify the completed two-computer retirement and switch this local profile.
@@ -140,7 +155,18 @@ pub fn open(dir: &Path, mode: BuildMode) -> Result<(File, Store)> {
 }
 
 pub fn run(dir: &Path, mode: BuildMode, action: Command) -> Result<Value> {
-    let Command::Transition { confirm } = action;
+    let confirm = match action {
+        Command::Transition { confirm } => confirm,
+        #[cfg(any(
+            feature = "google-coordination-pilot",
+            feature = "disposable-providers"
+        ))]
+        Command::RetireInterrupted {
+            generation,
+            evidence,
+            confirm,
+        } => return transition::interrupted(dir, mode, generation, &evidence, confirm),
+    };
     ensure!(
         confirm,
         "Pass --confirm to transition this computer after both pilot participants finish retirement."
