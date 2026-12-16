@@ -329,6 +329,7 @@ fn state_label(state: &str) -> String {
         "needs_review" => "Coverage needs review",
         "stale" => "Block time differs",
         "upstream_copy" => "Confirmed upstream copy",
+        "possible_notion_copy" => "Possible Notion Calendar copy · sync paused for this entry",
         _ => return human(state),
     }
     .into()

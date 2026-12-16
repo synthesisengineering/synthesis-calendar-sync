@@ -196,6 +196,42 @@ fn approval_binds_route_and_audience_once_and_vaults_are_separate() -> Result<()
     Ok(())
 }
 #[test]
+fn returning_notion_block_cannot_trigger_a_write_or_model_call() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = Store::open(temp.path())?;
+    let mut r = route()?;
+    let mut copy = calendar_sync_core::sample::source_events("normal")
+        .remove(0)
+        .1;
+    copy.notes = "Event blocked with Notion Calendar.".into();
+    let key = format!("scs1-{}-{}", r.id, r.source_ref(&copy.id));
+    let own = Event {
+        id: "prior".into(),
+        remote_id: "prior".into(),
+        mirror_key: Some(key),
+        etag: Some("v1".into()),
+        ..copy.clone()
+    };
+    let source = [copy];
+    let audience = Audience::Readers(vec!["desk@example.invalid".into()]);
+    r.policy
+        .guidance_readers
+        .insert("desk@example.invalid".into());
+    for rich in [false, true] {
+        r.policy.guidance = rich;
+        for dest in [&[][..], std::slice::from_ref(&own)] {
+            let mut model = None;
+            let mut changes = projection(&db, &r, &audience, &source, dest, &window(), &mut model)?;
+            assert!(model.is_none());
+            assert_eq!(migration_holds(&db, &r, &source, dest, &mut changes)?, 1);
+            assert!(changes.is_empty());
+        }
+    }
+    assert!(existing_blocks(&r, &source, &source).is_empty());
+    Ok(())
+}
+
+#[test]
 fn migration_preview_names_unowned_intervals_without_exposing_subjects() -> Result<()> {
     let r = route()?;
     let src = calendar_sync_core::sample::source_events("normal")

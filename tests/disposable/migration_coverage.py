@@ -120,9 +120,9 @@ class Scenario(Calendars):
                 dest[key] = cloud_event(
                     "outlook", key, "Busy", stamp(hour, day), stamp(hour + 1, day)
                 )
-                dest[key][
-                    "bodyPreview"
-                ] = "Availability block https://calendar.notion.so/calendar/example"
+                dest[key]["bodyPreview"] = (
+                    "Availability block https://calendar.notion.so/calendar/example"
+                )
         invite = cloud_event(
             "outlook",
             "independent",
@@ -270,6 +270,24 @@ def review(cli, fixture):
         )
         return result["rows"]
 
+    # Exercise the Google HTML decoder on an inbound copy alongside originals.
+    # The disposable provider owns this fixture. The client only performs GETs.
+    incoming = cloud_event("google", "returning", "Busy", stamp(4), stamp(5))
+    incoming["description"] = (
+        'Event blocked with <b><a href="https://www.notion.com/product/calendar?source=blockedEvent">'
+        "Notion Calendar</a></b>."
+    )
+    with fixture.lock:
+        fixture.records["google"]["returning"] = incoming
+    try:
+        (held,) = [r for r in rows() if r["state"] == "possible_notion_copy"]
+        check(
+            held["title"] == "Busy" and not held["candidates"],
+            "A returning Google block was treated as an original.",
+        )
+    finally:
+        with fixture.lock:
+            del fixture.records["google"]["returning"]
     raw = rows()
     refs = {}
     for name, original in fixture.initial_source.items():
