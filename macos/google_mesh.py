@@ -82,11 +82,54 @@ def baseline(view, config, zone, now):
     ]
 
 
+def recurring_overlaps(rows, original, index, config, zone, series):
+    """Identify previously observed Notion series recurring beyond the snapshot."""
+    if not series or "at" not in config:
+        return {}
+    cutoff = int(
+        (datetime.fromtimestamp(config["at"], zone) + timedelta(days=30)).timestamp()
+    )
+    prior, later = {}, {}
+    for eid, item in rows.items():
+        parent = item.get("recurringEventId")
+        if not parent or not g.notion(item) or not g.opaque(item):
+            continue
+        master = token(config, index, parent)
+        saved = series.get(master)
+        if not saved or not saved[2]:
+            continue
+        a, b = g.period(item, zone)
+        if a >= cutoff:
+            later.setdefault((a, b), set()).add(master)
+        elif original.get(token(config, index, eid)) == [a, b, True, True]:
+            prior.setdefault((a, b), set()).add(master)
+    carried = {}
+    for (a, b), parents in later.items():
+        if len(parents) < 2:
+            continue
+        start = datetime.fromtimestamp(a, zone)
+        end = datetime.fromtimestamp(b, zone)
+        for (c, d), observed in prior.items():
+            offset = start - datetime.fromtimestamp(c, zone)
+            if (
+                offset.total_seconds() > 0
+                and not offset.seconds
+                and offset.days % 7 == 0
+                and end - datetime.fromtimestamp(d, zone) == offset
+                and parents <= observed
+            ):
+                carried[(a, b)] = len(parents) - 1
+                break
+    return carried
+
+
 def audit(view, config, zone, now, before, states):
     sources = originals(view, config, zone, now)
     current = baseline(view, config, zone, now)
     stop = int((datetime.fromtimestamp(now, zone) + timedelta(days=30)).timestamp())
     out = {}
+    schedule = ROOT / "prior-series.json"
+    saved = load(schedule) if schedule.exists() else [{}, {}, {}]
     for i, (rows, busy) in enumerate(view):
         state = states[i]
         g.check(
@@ -112,6 +155,9 @@ def audit(view, config, zone, now, before, states):
             return {p: n - 1 for p, n in c.items() if n > 1}
 
         old, new = duplicates(orig), duplicates(existing)
+        repeats = recurring_overlaps(rows, orig, i, config, zone, saved[i])
+        for span, count in repeats.items():
+            old[span] = max(old.get(span, 0), count)
         extra = sum(max(n - old.get(p, 0), 0) for p, n in new.items())
         ids = {rec["id"] for rec in state["owned"].values() if rec["span"][1] > now}
         nonowned = g.union(
@@ -139,6 +185,7 @@ def audit(view, config, zone, now, before, states):
             "legacy": sum(v[2] for v in existing.values()),
             "lost_minutes": sum(b - a for a, b in lost) // 60,
             "new_duplicate_count": extra,
+            "recurring_overlaps_outside_snapshot": sum(repeats.values()),
             "owned_overlap_seconds": collisions,
             "owned": len(owned),
             "prior_removed": sum(

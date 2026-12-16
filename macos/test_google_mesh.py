@@ -230,6 +230,43 @@ class Transfer(unittest.TestCase):
         self.assertEqual(self.run_group("sync")["review"]["personal"]["new_legacy"], 0)
         self.assertFalse(self.personal.writes)
 
+    def test_recurring_overlap_across_scan_boundary(self):
+        self.config["at"] = NOW - 3600
+        g.atomic(mesh.CONFIG, self.config)
+        edge = 29 * 1440 - 30
+        prior = {}
+        for parent in ("one", "two"):
+            old = block(parent, edge - 10080, edge - 10065)
+            old["recurringEventId"] = parent
+            self.work.items[parent] = old
+            prior[mesh.token(self.config, 1, parent)] = [
+                old["start"],
+                old["end"],
+                ["RRULE:FREQ=WEEKLY"],
+                None,
+            ]
+        g.atomic(mesh.ROOT / "prior-series.json", [{}, prior, {}])
+        initial = mesh.read_window(self.services, ZONE, NOW - 3600)
+        g.atomic(mesh.BEFORE, mesh.baseline(initial, self.config, ZONE, NOW - 3600))
+        for parent in ("one", "two"):
+            nxt = block("next" + parent, edge, edge + 15)
+            nxt["recurringEventId"] = parent
+            self.work.items[nxt["id"]] = nxt
+
+        def report():
+            return self.run_group("audit")["review"]["work"]
+
+        self.assertEqual(report()["recurring_overlaps_outside_snapshot"], 1)
+        self.assertEqual(report()["new_duplicate_count"], 0)
+        self.work.items["extra"] = block("extra", edge, edge + 15)
+        self.assertEqual(report()["new_duplicate_count"], 1)
+        self.work.items.pop("extra")
+        self.work.items["nextone"]["recurringEventId"] = "unknown"
+        self.assertEqual(report()["new_duplicate_count"], 1)
+        self.work.items["nextone"]["recurringEventId"] = "one"
+        self.work.items.pop("two")
+        self.assertEqual(report()["new_duplicate_count"], 1)
+
     def test_inactive_pause_and_original_loss(self):
         self.assertTrue(self.run_group("sync")["waiting"])
         self.work.items.pop("work")
