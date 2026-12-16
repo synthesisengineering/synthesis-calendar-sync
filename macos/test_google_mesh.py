@@ -267,6 +267,39 @@ class Transfer(unittest.TestCase):
         self.work.items.pop("two")
         self.assertEqual(report()["new_duplicate_count"], 1)
 
+    def test_stop_on_return_even_for_partial_time_after_initial_window(self):
+        edge = 29 * 1440 + 20
+        self.config["at"] = NOW
+        g.atomic(mesh.CONFIG, self.config)
+        self.work.items["later"] = event("later", edge, edge + 60)
+        self.personal.items["partial"] = event("partial", edge + 20, edge + 60)
+        stage = self.run_group("third", "one")
+        self.run_group("pair", stage["approval"])
+        later = SimpleNamespace(action="sync")
+        mesh.run(later, NOW + 7200)
+        self.work.items["echo"] = block("echo", edge, edge + 20)
+        self.personal.items["other"] = event("other", 60, 75)
+        before = [list(cal.writes) for cal in self.services]
+        report = mesh.run(SimpleNamespace(action="audit"), NOW + 7200)["review"]
+        self.assertEqual(report["work"]["new_legacy"], 0)
+        self.assertEqual(report["work"]["return_copies"], 1)
+        with self.assertRaisesRegex(g.Halt, "copied a managed hold"):
+            mesh.run(later, NOW + 7200)
+        self.assertEqual(before, [cal.writes for cal in self.services])
+
+    def test_covered_pair_activation_writes_no_events(self):
+        stage = self.run_group("third", "one")
+        activate = SimpleNamespace(
+            action="pair", approve=stage["approval"], require_covered=True
+        )
+        with self.assertRaisesRegex(g.Halt, "coverage changed"):
+            mesh.run(activate, NOW)
+        self.assertEqual(mesh.load(mesh.CONFIG)["stage"], 1)
+        self.assertFalse(any(c.writes for c in self.services))
+        self.work.items["new"] = event("new", 5, 10)
+        self.assertEqual(mesh.run(activate, NOW)["stage"], 2)
+        self.assertFalse(any(c.writes for c in self.services))
+
     def test_inactive_pause_and_original_loss(self):
         self.assertTrue(self.run_group("sync")["waiting"])
         self.work.items.pop("work")

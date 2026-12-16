@@ -123,6 +123,25 @@ def recurring_overlaps(rows, original, index, config, zone, series):
     return carried
 
 
+def return_copies(rows, config, zone, now, original, states, index):
+    """Flag new Notion copies of holds on another calendar, even past the old cutoff."""
+    imported = {
+        tuple(receipt["span"])
+        for j, state in enumerate(states)
+        if j != index
+        for receipt in state["owned"].values()
+        if receipt["span"][1] > now
+    }
+    return {
+        eid: item
+        for eid, item in rows.items()
+        if g.notion(item)
+        and g.opaque(item)
+        and g.period(item, zone) in imported
+        and token(config, index, eid) not in original
+    }
+
+
 def audit(view, config, zone, now, before, states):
     sources = originals(view, config, zone, now)
     current = baseline(view, config, zone, now)
@@ -185,6 +204,9 @@ def audit(view, config, zone, now, before, states):
             "legacy": sum(v[2] for v in existing.values()),
             "lost_minutes": sum(b - a for a, b in lost) // 60,
             "new_duplicate_count": extra,
+            "return_copies": len(
+                return_copies(rows, config, zone, now, orig, states, i)
+            ),
             "recurring_overlaps_outside_snapshot": sum(repeats.values()),
             "owned_overlap_seconds": collisions,
             "owned": len(owned),
@@ -525,6 +547,13 @@ def run(args, now):
         g.api(email, write and i in ACTIVE[active], zone)
         for i, email in enumerate(config["emails"])
     ]
+    covered_only = getattr(args, "require_covered", False)
+    if covered_only:
+        g.check(args.action == "pair", "covered activation is for the pair only")
+        g.check(
+            all(not s.get("batch") and not s.get("pending") for s in states),
+            "unsettled change before activation",
+        )
     if write:
         for i in ACTIVE[active]:
             settle(states[i], services[i], zone, ledger(i))
@@ -547,6 +576,11 @@ def run(args, now):
             "paused": config["paused"],
             "approval": config.get("approval"),
         }
+    if active == 2:
+        g.check(
+            not any(report[name]["return_copies"] for name in LABELS),
+            "unexpected copy: another calendar copied a managed hold",
+        )
     if transfer:
         for label in LABELS:
             g.check(
@@ -570,6 +604,8 @@ def run(args, now):
         for i in ACTIVE[active]
     }
     updates = {LABELS[i]: [len(v) for v in ops] for i, ops in operations.items()}
+    if covered_only:
+        g.check(not any(any(v) for v in updates.values()), "coverage changed")
     for i, ops in operations.items():
         apply(
             i,
@@ -583,6 +619,11 @@ def run(args, now):
     if transfer or any(any(v) for v in updates.values()):
         view = read_window(services, zone, now)
         report = audit(view, config, zone, now, before, states)
+        if active == 2:
+            g.check(
+                not any(report[name]["return_copies"] for name in LABELS),
+                "unexpected copy: another calendar copied a managed hold",
+            )
     for i in ACTIVE[active]:
         row = report[LABELS[i]]
         g.check(
@@ -628,6 +669,7 @@ def main():
     p.add_argument("--duration", type=int, default=30)
     p.add_argument("--approve")
     p.add_argument("--prior-copy")
+    p.add_argument("--require-covered", action="store_true")
     args = p.parse_args()
     os.umask(0o077)
     logging.disable(logging.CRITICAL)
