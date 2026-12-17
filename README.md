@@ -14,6 +14,18 @@ For the isolated desktop view, launch `synthesis-calendar-sync-desktop --view go
 
 You can [build from source](#build-from-source) today. Desktop packages contain the native app and CLI together. Builds support Apple silicon and Intel Macs, Windows x64, and Linux x64 and ARM64. Linux also has a portable archive with a per-user installer and uninstaller. Published installers and their checksums appear on [GitHub Releases](https://github.com/synthesisengineering/synthesis-calendar-sync/releases). The standalone product needs no coding agent.
 
+### Check what is running
+
+Open **Sync health** or start the desktop with `--view health`. Each account route shows its last report, an overdue check, a pause, or an action such as reviewing title access. The open panel refreshes automatically. A fifteen-minute gap is a warning to check the sync computer. The calendar may still contain older holds.
+
+On a Mac with the [single-computer jobs](macos/README.md) already installed, the default profile also shows their separate coverage, duplicate, protected-time and review counts. Read the same summary with `synthesis-calendar-sync status --json` under `local_workers`. The summary excludes event titles, names of accounts, raw errors, identifiers and approval digests. The jobs only write Busy. Starting the app never installs another job. Keep each direction under one writer.
+
+### Inspect your copies on a Mac
+
+Choose **Calendar → Calendars on this Mac**, select both sides of a direction and choose **Group Busy blocks using local sync records**. Open the original to inspect each actual destination title. Filter to one calendar to see just its entries. This optional lookup compares selected occurrences against locally saved source and destination identities and block times. Missing or ambiguous evidence keeps the entries separate. A scheduling instruction in the demo has no effect on a real block.
+
+The corresponding Mac command is `mac compare --include-agenda --match-local-blocks` with a `--calendar` key for each selected calendar. Use `mac list` to choose keys. The agenda includes private titles in its output. Omit the two agenda flags to compare just availability. Neither summary checks nor the comparison change any calendar.
+
 ## Set up your calendars
 
 1. **Set up local inference.** Install and start [Ollama](https://ollama.com/download), then open the app’s model controls. Choose a supported model and download it. Calendar Sync uses an installed local model for your events. The smaller Qwen2.5 1.5B is an option for limited memory. Gemma 4 12B is preferred when installed. A download requires internet access and disk space. Classifying calendar text uses no paid tokens.

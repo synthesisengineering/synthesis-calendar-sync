@@ -5,6 +5,7 @@ mod app;
 mod client;
 mod device_setup;
 mod google_demo;
+mod health;
 mod migration;
 mod retirement;
 #[cfg(test)]

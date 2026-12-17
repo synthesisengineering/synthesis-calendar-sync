@@ -1,4 +1,4 @@
-// EventKit reader. No account credentials, persistent store, network client or mutation API.
+// EventKit reader. No provider credentials, network client or mutation API.
 import CryptoKit
 import EventKit
 import Foundation
@@ -29,6 +29,8 @@ private struct Entry {
     let busy: Bool
     let uid: String
     let fields: Record
+    var marker: MobileMarker? = nil
+    var local: LocalRow? = nil
 }
 
 // Each distinct interval is counted once, even when several calendars carry it.
@@ -68,18 +70,26 @@ private func coverage(_ entries: [Entry], keys: [String]) -> Record {
 
 // Only equal external identity, occurrence, availability and one item per calendar
 // support collapsing a shared meeting. Time alone never identifies a mirror.
-private func agenda(_ entries: [Entry]) -> [Record] {
+private func sharedMeetings(_ entries: [Entry]) -> [Record] {
     var result: [Record] = []
     let groups = Dictionary(grouping: entries) { item in
-        item.uid.isEmpty ? "item:" + (item.fields["id"] as? String ?? UUID().uuidString)
+        item.uid.isEmpty || item.marker != nil ? "item:" + (item.fields["id"] as? String ?? UUID().uuidString)
             : "uid:\(item.uid):\(item.slot.start.timeIntervalSince1970):\(item.slot.end.timeIntervalSince1970):\(item.slot.allDay):\(item.busy)"
     }
     for group in groups.values {
         if group.count == 1 || Set(group.map(\.calendar)).count != group.count {
             result.append(contentsOf: group.map(\.fields))
         } else {
-            var first = group[0].fields
-            first["copies"] = group.dropFirst().map(\.fields)
+            let sorted = group.sorted { $0.calendar < $1.calendar }
+            var first = sorted[0].fields
+            var copies = [Record]()
+            for (i, entry) in sorted.enumerated() {
+                var fields = entry.fields
+                let linked = fields.removeValue(forKey: "copies") as? [Record] ?? []
+                if i > 0 { copies.append(fields) }
+                copies += linked
+            }
+            first["copies"] = copies
             result.append(first)
         }
     }
@@ -88,6 +98,32 @@ private func agenda(_ entries: [Entry]) -> [Record] {
         let r = ($1["start"] as? String ?? "", $1["id"] as? String ?? "")
         return l < r
     }
+}
+
+private func agenda(_ entries: [Entry], linked: [String:String] = [:]) -> [Record] {
+    var lookup = [String:Entry]()
+    var items = [CalendarEntry]()
+    for entry in entries {
+        guard let id = entry.fields["id"] as? String, lookup[id] == nil
+        else { return entries.map(\.fields) }
+        lookup[id] = entry
+        items.append(CalendarEntry(id:id, calendarID:entry.calendar, calendar:entry.calendar,
+            externalID:entry.busy ? entry.uid : "", title:entry.fields["title"] as? String ?? "",
+            start:entry.slot.start, end:entry.slot.end, allDay:entry.slot.allDay,
+            marker:entry.marker, editable:false))
+    }
+    var projected = [Entry]()
+    for group in CalendarIndex.group(items, linked:linked) {
+        guard let row = lookup[group.original.id] else { return entries.map(\.fields) }
+        var fields = row.fields
+        if !group.copies.isEmpty {
+            fields["copies"] = group.copies.compactMap { lookup[$0.id]?.fields }
+        }
+        if row.marker != nil { fields["standalone_copy"] = true }
+        projected.append(Entry(calendar:row.calendar, slot:row.slot, busy:row.busy, uid:row.uid,
+            fields:fields, marker:row.marker))
+    }
+    return sharedMeetings(projected)
 }
 
 private func check() -> Never {
@@ -106,6 +142,15 @@ private func check() -> Never {
           rows?[1]["missing"] as? Int == 1, report["unconfirmed_matches"] as? Int == 1,
           agenda(data).count == 10, report["items"] == nil,
           !String(describing: report).contains("Private example") else { exit(1) }
+    let examples = InventedCalendar.entries().map { row in
+        Entry(calendar:row.calendarID, slot:Slot(start:row.start,end:row.end,allDay:row.allDay),
+              busy:true, uid:row.externalID, fields:["id":row.id, "title":row.title], marker:row.marker)
+    }
+    let visible = agenda(examples)
+    let family = visible.first { $0["id"] as? String == "band" }
+    guard LocalBlockLinks.check(), visible.count == 6,
+          (family?["copies"] as? [Record])?.count == 2,
+          agenda(data, linked:["b21":"a21"]).count == 9 else { exit(1) }
     reply(["self_check": true])
 }
 
@@ -115,7 +160,8 @@ private struct Reader {
         let args = Array(CommandLine.arguments.dropFirst())
         if args == ["self-check"] { check() }
         let listing = args == ["list"]
-        let showAgenda = args.first == "agenda"
+        let matchLocal = args.first == "linked-agenda"
+        let showAgenda = args.first == "agenda" || matchLocal
         let day = DateFormatter()
         day.locale = Locale(identifier: "en_US_POSIX")
         day.calendar = Calendar(identifier: .gregorian)
@@ -153,6 +199,10 @@ private struct Reader {
         }
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: selected)
         let stamp = ISO8601DateFormatter()
+        let occurrence = DateFormatter()
+        occurrence.locale = Locale(identifier: "en_US_POSIX")
+        occurrence.timeZone = TimeZone(secondsFromGMT: 0)
+        occurrence.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
         var entries = [Entry]()
         for event in store.events(matching: predicate) {
             guard let cal = event.calendar else { refuse("An event has no calendar.") }
@@ -171,12 +221,32 @@ private struct Reader {
                           "end": allDay ? day.string(from: b) : stamp.string(from: b),
                           "title": event.title ?? "Busy", "all_day": allDay, "editable": false]
             }
+            let busy = event.availability != .free
+            let marker = showAgenda && busy ? MobileMarker(note:event.notes) : nil
+            var local: LocalRow?
+            if matchLocal, let rowID = fields["id"] as? String {
+                let recurring = event.hasRecurrenceRules || event.isDetached
+                let plain = event.title == "Busy" && busy && !recurring && !event.hasAttendees
+                    && event.url == nil && (event.notes ?? "").isEmpty && (event.location ?? "").isEmpty
+                let anchor = event.occurrenceDate ?? a
+                let suffix = recurring ? "_" + (allDay ? day.string(from:anchor).replacingOccurrences(of:"-",with:"") : occurrence.string(from:anchor)) : ""
+                local = LocalRow(id:rowID, calendar:id, primary:cal.title.lowercased(), uid:uid,
+                    local:event.calendarItemIdentifier, start:Int64(a.timeIntervalSince1970),
+                    end:Int64(b.timeIntervalSince1970), day:allDay, plain:plain,
+                    original:busy && !plain && marker == nil, suffix:suffix)
+            }
             entries.append(Entry(calendar: id, slot: Slot(start: a, end: b, allDay: allDay),
-                                 busy: event.availability != .free, uid: uid, fields: fields))
+                                 busy: busy, uid: uid, fields: fields, marker:marker, local:local))
         }
         var report = coverage(entries, keys: keys)
         report["days"] = days
-        if showAgenda { report["items"] = agenda(entries) }
+        if showAgenda {
+            let receipts = matchLocal ? LocalBlockLinks(entries.compactMap(\.local)) : LocalBlockLinks()
+            let items = agenda(entries, linked:receipts.links)
+            report["items"] = items
+            report["linked_blocks"] = entries.count - items.count
+            report["missing_receipts"] = receipts.unavailable
+        }
         reply(report)
     }
 }

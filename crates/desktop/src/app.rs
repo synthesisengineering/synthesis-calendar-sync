@@ -152,6 +152,7 @@ pub struct Desktop {
     isolated_demo: bool,
     details: bool,
     status: Value,
+    last_refresh: Instant,
     model: Value,
     setup_model: String,
     service: Value,
@@ -203,6 +204,22 @@ impl Desktop {
                 None,
             );
         }
+        if matches!(options.view, StartView::Health) {
+            worker.start(
+                ctx,
+                Job::Model,
+                "Checking local model",
+                words(&["model", "status"]),
+                None,
+            );
+            worker.start(
+                ctx,
+                Job::Service,
+                "Checking background startup",
+                words(&["service", "status"]),
+                None,
+            );
+        }
         Self {
             worker,
             selected: match options.view {
@@ -213,6 +230,7 @@ impl Desktop {
                 }
                 StartView::Devices => Tab::Devices,
                 StartView::Routes => Tab::Routes,
+                StartView::Health => Tab::Health,
             },
             agenda: Agenda::default(),
             migration: Migration::new(options.view),
@@ -225,6 +243,7 @@ impl Desktop {
             isolated_demo,
             details: false,
             status: Value::Null,
+            last_refresh: Instant::now(),
             model: Value::Null,
             setup_model: "qwen2.5:1.5b".into(),
             service: Value::Null,
@@ -257,6 +276,7 @@ impl Desktop {
     }
 
     fn refresh(&mut self, ctx: &Context) {
+        self.last_refresh = Instant::now();
         self.start(ctx, Job::Status, "Reading local settings", &["status"]);
     }
 
@@ -320,8 +340,11 @@ impl Desktop {
         let value = match reply.value {
             Ok(v) => v,
             Err(err) => {
-                if matches!(reply.job, Job::Status) && self.startup_retirement.take().is_some() {
-                    self.retirement.failed(err.clone());
+                if matches!(reply.job, Job::Status) {
+                    self.status = Value::Null;
+                    if self.startup_retirement.take().is_some() {
+                        self.retirement.failed(err.clone());
+                    }
                 }
                 self.notice = Some((true, err));
                 return;
@@ -1095,7 +1118,14 @@ impl Desktop {
         });
         let routes = list(&self.status, "routes").to_vec();
         if routes.is_empty() {
-            muted(ui, "No calendar routes have been created.");
+            if list(&self.status, "local_workers").is_empty() {
+                muted(ui, "No calendar routes have been created.");
+            } else {
+                muted(
+                    ui,
+                    "Separate jobs are configured on this Mac. See Sync health before adding routes here. Avoid enabling the same direction twice.",
+                );
+            }
         }
         for route in routes {
             ui.add_space(5.);
@@ -1352,10 +1382,14 @@ impl Desktop {
     }
 
     fn health(&mut self, ui: &mut Ui) {
+        if self.last_refresh.elapsed() >= Duration::from_secs(60) {
+            self.refresh(ui.ctx());
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(15));
         title(
             ui,
             "Sync health",
-            "Check the local model, background startup and the latest recorded sync.",
+            "Check the latest reports on this computer. Refreshing reads status without running a sync.",
         );
         ui.horizontal_wrapped(|ui| {
             if ui.button("Refresh health").clicked() {
@@ -1374,6 +1408,8 @@ impl Desktop {
                 );
             }
         });
+        crate::health::local(ui, &self.status);
+        crate::health::routes(ui, &self.status);
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong("Private event classification");
@@ -1400,7 +1436,7 @@ impl Desktop {
         });
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.strong("Background sync");
+            ui.strong("Background sync for account routes");
             if self.service.is_null() {
                 muted(ui, "Checking this user’s startup settings…");
             } else if self.service["registered"] == true {
@@ -1408,7 +1444,7 @@ impl Desktop {
             } else if self.service["installed"] == true {
                 ui.label("Startup is configured. Use Start at sign-in to register it again.");
             } else {
-                ui.label("Run a route from the Routes tab or start it automatically at sign-in.");
+                ui.label("Account routes have no startup job. Separate single-Mac jobs keep their own schedules.");
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1546,7 +1582,13 @@ impl Desktop {
             );
             return;
         }
-        let ready = if self.selected == Tab::Migration {
+        let ready = if self.selected == Tab::Health {
+            if let Some((true, error)) = &self.notice {
+                self.finish(ctx, Err(error.clone()));
+                return;
+            }
+            !self.status.is_null() && !self.service.is_null() && !self.model.is_null()
+        } else if self.selected == Tab::Migration {
             match self.migration.checked() {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -1720,6 +1762,18 @@ impl eframe::App for Desktop {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 muted(ui, label);
+                            });
+                        }
+                        if matches!(self.selected,Tab::Calendar|Tab::Routes|Tab::Migration|Tab::Devices) && !list(&self.status,"local_workers").is_empty() {
+                            ui.horizontal_wrapped(|ui|{
+                                muted(ui,"This Mac also runs separate calendar jobs. Check their reports before changing sync settings.");
+                                if ui.button("View sync health").clicked(){
+                                    self.devices.clear_private_fields();
+                                    self.selected=Tab::Health;
+                                    self.refresh(ctx);
+                                    self.start(ctx,Job::Model,"Checking local model",&["model","status"]);
+                                    self.start(ctx,Job::Service,"Checking background startup",&["service","status"]);
+                                }
                             });
                         }
                         match self.selected {

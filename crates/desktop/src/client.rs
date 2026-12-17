@@ -235,6 +235,7 @@ pub enum StartView {
     CoverageExample,
     Routes,
     Devices,
+    Health,
 }
 
 #[derive(Default)]
@@ -278,9 +279,10 @@ impl Options {
                     Some("coverage") => options.view = StartView::Coverage,
                     Some("coverage-example") => options.view = StartView::CoverageExample,
                     Some("devices") => options.view = StartView::Devices,
-                    _ => return Err("--view accepts calendar, assistant, google-demo, migration, coverage, coverage-example or devices".into()),
+                    Some("health") => options.view = StartView::Health,
+                    _ => return Err("--view accepts calendar, assistant, google-demo, migration, coverage, coverage-example, devices or health".into()),
                 },
-                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant|google-demo|migration|coverage|coverage-example|devices | --preview-retirement ROUTE] [--smoke-test] [--screenshot PNG]".into()),
+                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant|google-demo|migration|coverage|coverage-example|devices|health | --preview-retirement ROUTE] [--smoke-test] [--screenshot PNG]".into()),
             }
         }
         options

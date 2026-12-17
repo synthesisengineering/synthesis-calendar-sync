@@ -28,6 +28,20 @@ final class CalendarIndexTests: XCTestCase {
     XCTAssertEqual(
       CalendarIndex.group([copy, source, other], linked: [copy.id: source.id]).count, 2)
   }
+  func testRepeatedMarkerAndMovedOriginalRemainVisible() {
+    let all = InventedCalendar.entries()
+    let source = all.first { $0.id == "band" }!
+    let copy = CalendarIndex.group(all).first { $0.id == source.id }!.copies[0]
+    let duplicate = CalendarEntry(
+      id: "another", calendarID: copy.calendarID, calendar: copy.calendar, externalID: "different",
+      title: copy.title, start: copy.start, end: copy.end, allDay: false, marker: copy.marker,
+      editable: false)
+    XCTAssertEqual(CalendarIndex.group([source, copy, duplicate]).count, 3)
+    let later = all.first { $0.id == "write" }!
+    XCTAssertEqual(CalendarIndex.group([later, copy], linked: [copy.id: later.id]).count, 2)
+    XCTAssertEqual(CalendarIndex.group([source, copy], linked: [copy.id: source.id]).count, 1)
+  }
+
   func testMalformedNotesCannotHideAnEvent() {
     XCTAssertNil(MobileMarker(note: "Busy"))
     XCTAssertNil(MobileMarker(note: "urn:synthesiswork:calendar-sync:v1:x:y"))

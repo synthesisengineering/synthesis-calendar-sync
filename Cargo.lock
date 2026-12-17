@@ -579,7 +579,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "calendar-sync-core"
-version = "0.1.0-preview.1"
+version = "0.1.0-preview.2"
 dependencies = [
  "anyhow",
  "calendar-sync-providers",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "calendar-sync-desktop"
-version = "0.1.0-preview.1"
+version = "0.1.0-preview.2"
 dependencies = [
  "chrono",
  "eframe",
@@ -3792,7 +3792,7 @@ dependencies = [
 
 [[package]]
 name = "synthesis-calendar-sync"
-version = "0.1.0-preview.1"
+version = "0.1.0-preview.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

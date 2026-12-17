@@ -88,7 +88,8 @@ def macos(binary, out, staging, version, stem):
     run(
         "xcrun", "swiftc", "-O", "-parse-as-library",
         "-target", arch + "-apple-macosx13.0",
-        HERE / "MacCalendarReader.swift", "-o", reader,
+        ROOT / "ios/Sources/CalendarIndex/CalendarIndex.swift",
+        HERE / "LocalBlockLinks.swift", HERE / "MacCalendarReader.swift", "-o", reader,
     )
     run(reader, "self-check")
     shutil.copy2(ROOT / "LICENSE", resources)

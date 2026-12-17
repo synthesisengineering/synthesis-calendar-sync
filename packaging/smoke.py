@@ -214,6 +214,7 @@ def consumer(bin_dir, data, screenshot):
     for view, path in [
         ("calendar", screenshot),
         ("assistant", screenshot.with_name(screenshot.stem + "-assistant.png")),
+        ("health", screenshot.with_name(screenshot.stem + "-health.png")),
         ("coverage-example", screenshot.with_name(screenshot.stem + "-migration.png")),
     ]:
         command(

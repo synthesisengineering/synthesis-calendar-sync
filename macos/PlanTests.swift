@@ -1,7 +1,58 @@
 import Foundation
+import CryptoKit
+
+// Use the same occurrence hashes and receipt shapes as the scheduled jobs,
+// in a private temporary directory with no access to the user's state.
+private func receiptChecks() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    let mesh = root.appendingPathComponent("google-group")
+    let personal = root.appendingPathComponent("personal-direction")
+    try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? fm.removeItem(at: root) }
+    for dir in [mesh, personal] {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    }
+    func write(_ value: [String:Any], _ folder: URL, _ file: String) throws {
+        let path = folder.appendingPathComponent(file)
+        let bytes = try JSONSerialization.data(withJSONObject:value)
+        try bytes.write(to:path)
+        try fm.setAttributes([.posixPermissions:0o600], ofItemAtPath:path.path)
+    }
+    let accounts = ["a@example.invalid","b@example.invalid","c@example.invalid"]
+    let id = "5c5" + String(repeating:"a",count:64)
+    let suffix = "_20270316T130000Z"
+    let sourceID = "event" + suffix
+    let key = SymmetricKey(data: Data(repeating:0,count:32))
+    let slot = HMAC<SHA256>.authenticationCode(for: Data(("calendar\0" + "0\0" + sourceID).utf8), using:key)
+        .map { String(format:"%02x", $0) }.joined() + ".0"
+    try write(["emails":accounts, "key":String(repeating:"0",count:64),"stage":2],mesh,"group.json")
+    try write(["destination":accounts[1],"owned":[slot:["id":id, "span":[10,25]]]],mesh,"work.json")
+    try write(["destination":"home","connector":["account":accounts[0]]],personal,"route.json")
+    let src = hash("primary\0" + accounts[0] + "\0" + sourceID)
+    let receipt:[String:Any] = ["local":hash("local"),"uid":hash("home-event"),"period":["start":10,"end":30,"day":false]]
+    try write(["receipts":[src:receipt]],personal,"ownership.json")
+    func selected(_ name:String, _ account:String, _ uid:String, _ end:Int64, _ original:Bool = false) -> LocalRow {
+        LocalRow(id:name, calendar:account, primary:account, uid:uid, local:name,
+            start:10,end:end,day:false,plain:!original,original:original,suffix:original ? suffix : "")
+    }
+    let source = selected("original",accounts[0],"event@google.com",30,true)
+    let work = selected("copy",accounts[1],id + "@google.com",25)
+    let home = selected("local","home","home-event",30)
+    let other = selected("unrelated",accounts[1],"other@google.com",25)
+    let rows = [source,work,home,other]
+    let linked = LocalBlockLinks(rows,root:root)
+    precondition(!linked.unavailable && linked.links == ["copy":"original","local":"original"])
+    precondition(LocalBlockLinks([other,work,home],root:root).links.isEmpty)
+    precondition(LocalBlockLinks(rows + [source],root:root).links["copy"] == nil)
+    try fm.setAttributes([.posixPermissions:0o644],ofItemAtPath:mesh.appendingPathComponent("group.json").path)
+    let unavailable = LocalBlockLinks(rows,root:root)
+    precondition(unavailable.unavailable && unavailable.links == ["local":"original"])
+}
 
 @main struct Verification {
     static func main() throws {
+        try receiptChecks()
         let window = Period(start: 1000, end: 2000, day: false)
         let later = Period(start: 2200, end: 2400, day: false)
         let item = Original(key: "a", period: window, uid: "uid-a")

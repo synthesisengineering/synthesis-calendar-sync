@@ -57,6 +57,12 @@ struct Page {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     unconfirmed_matches: usize,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    linked_blocks: usize,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    missing_receipts: bool,
     #[serde(default)]
     errors: Vec<Value>,
 }
@@ -74,6 +80,7 @@ struct Coverage {
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct DeviceSelection {
+    match_local: bool,
     names: BTreeMap<String, String>,
     chosen: std::collections::BTreeSet<String>,
     error: Option<String>,
@@ -222,6 +229,10 @@ impl Agenda {
         let mut key = format!("{}-{first}-{days}", self.sample);
         if !self.device_keys.is_empty() {
             key.push_str(&self.device_keys.join(","));
+            #[cfg(target_os = "macos")]
+            if self.device.match_local {
+                key.push_str("-linked");
+            }
         }
         if self.requested == key {
             return;
@@ -245,6 +256,10 @@ impl Agenda {
         }
         if !self.device_keys.is_empty() {
             args.splice(0..1, words(&["mac", "compare", "--include-agenda"]));
+            #[cfg(target_os = "macos")]
+            if self.device.match_local {
+                args.push("--match-local-blocks".into());
+            }
             for id in &self.device_keys {
                 args.extend(words(&["--calendar", id]));
             }
@@ -315,6 +330,10 @@ impl Agenda {
                     }
                 }
             });
+            if worker.client.as_ref().is_ok_and(|c|c.data_dir.is_none()){
+                ui.checkbox(&mut self.device.match_local,"Group Busy blocks using local sync records");
+                muted(ui,"Matches the source and destination identifiers from this Mac. Uncertain matches stay visible. No event is changed.");
+            }
             if view::primary(ui, "View and compare selected calendars", !self.device.chosen.is_empty()) {
                 self.switch(false);
                 self.device_keys = self.device.chosen.iter().cloned().collect();
@@ -334,8 +353,14 @@ impl Agenda {
                     ui.label(format!("{} busy  ·  {} covered  ·  {} partial  ·  {} missing", item.busy, item.covered, item.partial, item.missing));
                 });
             }
+            if self.page.linked_blocks>0{
+                muted(ui,format!("{} linked blocks. Open an appointment to see each calendar’s title and time.",self.page.linked_blocks));
+            }
+            if self.page.missing_receipts{
+                muted(ui,"Some local sync records are unavailable. Unverified blocks stay visible.");
+            }
             if self.page.unconfirmed_matches > 0 {
-                muted(ui, format!("{} matching times have uncertain identities. Those events stay separate.", self.page.unconfirmed_matches));
+                muted(ui, format!("{} times have different or missing event identifiers. Only confirmed links are grouped.", self.page.unconfirmed_matches));
             }
         });
     }
@@ -517,7 +542,7 @@ impl Agenda {
                                     if self.device_keys.is_empty() {
                                         "Synced block"
                                     } else {
-                                        "Shared meeting"
+                                        "Calendar copy"
                                     },
                                 );
                             } else if !event.copies.is_empty() {
@@ -553,9 +578,9 @@ impl Agenda {
                 muted(ui, view::calendar_name(&event.calendar));
                 ui.label(range_label(&event.start, &event.end, event.all_day));
                 if event.standalone_copy {
-                    muted(ui, if self.device_keys.is_empty() { "Synced availability. The original is outside the calendars shown here." } else { "This meeting also appears on another selected calendar." });
+                    muted(ui, if self.device_keys.is_empty() { "Synced availability. The original is outside the calendars shown here." } else { "This calendar’s own entry. Switch to all calendars to inspect related events." });
                 } else if !event.copies.is_empty() {
-                    let label = if self.device_keys.is_empty() { "Synced copies" } else { "Same meeting on other calendars" };
+                    let label = if self.device_keys.is_empty() { "Synced copies" } else { "Copies on other calendars" };
                     ui.collapsing(format!("{label} ({})", event.copies.len()), |ui| {
                         for copy in &event.copies {
                             ui.strong(&copy.title);

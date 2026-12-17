@@ -76,6 +76,13 @@ jobs:
           restore-keys: |
             rust-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-
             rust-${{ matrix.target }}-
+      - name: Check single-Mac sync and local receipt matching on invented calendars
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          python -E -s -B -m unittest discover -s macos -p 'test_*.py'
+          xcrun swiftc -parse-as-library -warnings-as-errors macos/Plan.swift packaging/LocalBlockLinks.swift macos/PlanTests.swift -o "$RUNNER_TEMP/check-calendar-plan"
+          "$RUNNER_TEMP/check-calendar-plan"
       - name: Format, lint and test the shared workspace
         shell: bash
         run: |

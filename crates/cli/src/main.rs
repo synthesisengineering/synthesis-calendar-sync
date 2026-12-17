@@ -1,6 +1,8 @@
 mod agenda;
 mod coordination;
 mod engine;
+#[cfg(any(test, target_os = "macos"))]
+mod local_workers;
 #[cfg(target_os = "macos")]
 mod mac;
 mod migration;
@@ -553,6 +555,17 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
                 BUILD_MODE == BuildMode::Standard,
                 "Device calendars are disabled in test builds"
             );
+            ensure!(
+                dir.is_none()
+                    || !matches!(
+                        action,
+                        mac::Action::Compare {
+                            match_local_blocks: true,
+                            ..
+                        }
+                    ),
+                "Local matching is only available in the default Mac profile"
+            );
             return mac::read(action);
         }
         Command::Agenda {
@@ -617,6 +630,8 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             || dir.is_some(),
         "Use --data-dir with a dedicated physical pilot profile"
     );
+    #[cfg(target_os = "macos")]
+    let native_profile = dir.is_none() && BUILD_MODE == BuildMode::Standard;
     let dir = match dir {
         Some(d) => d,
         None => directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
@@ -657,11 +672,21 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     match command {
         Command::Coordination { command } => coordination::run(&s, command),
         Command::Migration { action } => migration::run(&s, action),
-        Command::Status => Ok(
-            json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?,"build_mode":BUILD_MODE,"disposable_calendars":BUILD_MODE.disposable_calendars(),"disposable_providers":BUILD_MODE == BuildMode::Disposable,
+        Command::Status => {
+            #[cfg(target_os = "macos")]
+            let local = if native_profile {
+                local_workers::reports(&dir, chrono::Utc::now().timestamp())
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let local: Vec<Value> = Vec::new();
+            Ok(
+                json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>(),"routes":route_list(&s)?,"local_workers":local,"build_mode":BUILD_MODE,"disposable_calendars":BUILD_MODE.disposable_calendars(),"disposable_providers":BUILD_MODE == BuildMode::Disposable,
                 "migration":migration::status(&s)?,"coordination":coordination::status(&s).unwrap_or_else(|e|
                     json!({"role":"unknown","error":e.to_string()}))}),
-        ),
+            )
+        }
         Command::Accounts => {
             Ok(json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>()}))
         }

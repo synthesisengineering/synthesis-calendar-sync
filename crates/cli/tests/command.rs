@@ -191,6 +191,7 @@ fn empty_install_roundtrips_status_and_declines_unknown_routes() {
     let path = root.path().to_str().unwrap();
     let v = invoke(&["--data-dir", path, "status", "--json"]);
     assert_eq!(v["routes"], serde_json::json!([]));
+    assert_eq!(v["local_workers"], serde_json::json!([]));
     let v = invoke(&["--json", "--data-dir", path, "sync"]);
     assert_eq!(v["synced"], serde_json::json!([]));
     let err = Command::new(env!("CARGO_BIN_EXE_synthesis-calendar-sync"))
