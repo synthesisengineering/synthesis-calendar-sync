@@ -51,18 +51,28 @@ private func receiptChecks() throws {
 }
 
 @main struct Verification {
-    static func main() throws {
+    static func main() async throws {
         try receiptChecks()
-        let device = hash("travel.local")
-        precondition(matchesDevice(device, host: "travel.local", localName: nil))
-        precondition(matchesDevice(device, host: "travel", localName: "travel"))
-        precondition(matchesDevice(hash("travel"), host: "travel.local", localName: "travel"))
-        precondition(!matchesDevice(device, host: "travel", localName: nil))
-        precondition(!matchesDevice(device, host: "travel", localName: "home"))
-        precondition(!matchesDevice(device, host: "home", localName: "travel"))
-        precondition(!matchesDevice(device, host: "travel.example", localName: "travel"))
-        precondition(!matchesDevice(device, host: "travel.local.example", localName: "travel"))
-        precondition(!matchesDevice(hash(""), host: "", localName: "travel"))
+        func check(_ names: [String?], pin: String = "travel.local",
+                   current: String = "UTC", delays: [UInt64] = [], failure: Stop? = nil) async throws {
+            var index = 0, attempts = 0
+            var waits = [UInt64]()
+            do {
+                let zone = try await checkedZone(device: hash(pin), zone: "UTC", attempts: &attempts,
+                    sample: { defer { index += 1 }; return (names[index], current) },
+                    wait: { waits.append($0) })
+                precondition(failure == nil && zone == TimeZone(identifier: "UTC"))
+            } catch let cause as Stop { precondition(cause == failure) }
+            precondition(waits == delays && attempts == index && index == names.count)
+        }
+        try await check(["travel"])
+        try await check(["travel"], pin: "travel")
+        try await check([nil, "", "travel"], delays: [2, 5])
+        try await check([nil, nil, nil, nil], delays: [2, 5, 15], failure: .deviceUnavailable)
+        try await check(["home"], failure: .deviceMismatch)
+        try await check([nil, "home"], delays: [2], failure: .deviceMismatch)
+        try await check(["travel.example"], failure: .deviceMismatch)
+        try await check(["travel"], current: "Asia/Tokyo", failure: .timeZoneMismatch)
         let window = Period(start: 1000, end: 2000, day: false)
         let later = Period(start: 2200, end: 2400, day: false)
         let item = Original(key: "a", period: window, uid: "uid-a")

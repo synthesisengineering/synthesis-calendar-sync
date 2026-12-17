@@ -6,7 +6,9 @@ The Swift agent uses EventKit on macOS 14 or later. It can read an exact local c
 
 ## Operation
 
-The personal job checks the saved computer name before reading a calendar. macOS can give the process either the short name or its Bonjour form ending in `.local`. A change between those forms is accepted only when both correspond exactly to the local name reported by System Configuration. A different name or an unrelated domain stops that pass. This check does not rewrite the saved route or transfer a route to another computer.
+The personal job checks the configured local name from macOS System Configuration. Only its exact short name or that name with the Bonjour suffix `.local` can match the saved device fingerprint. Network hostnames cannot authorize a writer. If the name is unavailable, the job waits 2, 5 and 15 seconds before giving up. A different computer name or time zone stops the pass immediately. The check happens before reading a calendar.
+
+Run `preflight` to check an existing route without opening a calendar. The worker saves `preflight.json` with the attempt count and any failed check. It keeps `permission.json`, `preview.json` and `preview-review.json` separate from the running job’s `status.json`. The macOS permission dialog does not hold the worker lock. Verify the scheduled report and the ledger’s last successful read before relying on a run.
 
 Use build.py with an empty output directory and the desktop app’s icon. This produces a separate ad hoc signed app. All machine-specific selectors and receipts stay outside the repository. The user must grant Calendar access. A route needs an owner-only directory under Application Support, a device binding, a timezone, calendar keys and independent name fingerprints from the separate desktop reader. A Google connector additionally pins the account, local client path and SHA-256. Changing this configuration invalidates the route.
 

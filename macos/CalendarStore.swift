@@ -1,6 +1,5 @@
 import EventKit
 import Foundation
-import SystemConfiguration
 
 struct Route: Codable {
     let source: String
@@ -75,19 +74,13 @@ final class Reader {
     let end: Date
     private var imported: Imported?
 
-    init(route: Route, now: Int64) throws {
+    init(route: Route, now: Int64, zone: TimeZone) throws {
         self.route = route
         self.now = now
-        guard let zone = TimeZone(identifier: route.zone), route.zone == TimeZone.current.identifier,
-              matchesDevice(route.device, host: ProcessInfo.processInfo.hostName,
-                            localName: SCDynamicStoreCopyLocalHostName(nil) as String?),
-              route.source != route.destination, route.source.count == 32, route.destination.count == 32 else {
-            throw Stop.configuration
-        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         begin = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(now)))
-        guard let limit = calendar.date(byAdding: .day, value: 30, to: begin) else { throw Stop.configuration }
+        guard let limit = calendar.date(byAdding: .day, value: 30, to: begin) else { throw Stop.dateRange }
         end = limit
     }
 

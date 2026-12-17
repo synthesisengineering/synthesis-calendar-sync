@@ -3,21 +3,33 @@ import CryptoKit
 
 enum Stop: String, Error {
     case access, configuration, identity, changed, incomplete, conflict, lock, interrupted, verification, limit, paused
+    case deviceUnavailable, deviceMismatch, timeZoneMismatch, routeMismatch, selectors, dateRange, arguments
 }
 
 func hash(_ text: String) -> String {
     SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
-// The process hostname can switch between the configured local computer
-// name and its Bonjour form. Never infer identity by stripping a domain.
-func matchesDevice(_ pin: String, host: String, localName: String?) -> Bool {
-    guard !host.isEmpty else { return false }
-    if pin == hash(host) { return true }
-    guard let localName, !localName.isEmpty, !localName.contains(".") else { return false }
-    let bonjour = localName + ".local"
-    return (host == localName && pin == hash(bonjour)) ||
-        (host == bonjour && pin == hash(localName))
+// Match the Mac's configured local name. DHCP and reverse DNS are not
+// authorities for the device that owns a write route.
+func checkedZone(device: String, zone: String, attempts: inout Int,
+                 sample: () -> (String?, String), wait: (UInt64) async throws -> Void) async throws -> TimeZone {
+    guard let pinned = TimeZone(identifier: zone) else { throw Stop.timeZoneMismatch }
+    let delays: [UInt64] = [2, 5, 15]
+    for attempt in 0...delays.count {
+        attempts = attempt + 1
+        let (local, current) = sample()
+        if let name = local, !name.isEmpty {
+            guard !name.contains("."), device == hash(name) || device == hash(name + ".local") else {
+                throw Stop.deviceMismatch
+            }
+            guard current == zone else { throw Stop.timeZoneMismatch }
+            return pinned
+        }
+        guard attempt < delays.count else { break }
+        try await wait(delays[attempt])
+    }
+    throw Stop.deviceUnavailable
 }
 
 struct Period: Codable, Hashable {

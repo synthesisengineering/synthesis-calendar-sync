@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import EventKit
 import Foundation
+import SystemConfiguration
 
 struct Ledger: Codable {
     var routeHash: String
@@ -24,7 +25,7 @@ struct Report: Codable {
     var created = 0, updated = 0, retired = 0, verified = 0
     var digest: String?
     var reviewed: Int?
-    var verifiedSources = 0
+    var attempts: Int?
 }
 
 private let root = FileManager.default.homeDirectoryForCurrentUser
@@ -67,14 +68,6 @@ private func update(_ r: inout Report, _ reader: Reader, _ ledger: inout Ledger,
 }
 
 private func run(_ report: inout Report, _ args: [String]) async throws {
-    if report.mode == "permission" {
-        let store = EKEventStore()
-        guard try await store.requestFullAccessToEvents() else { throw Stop.access }
-        store.refreshSourcesIfNecessary()
-        report.verifiedSources = store.calendars(for: .event).count
-        return
-    }
-
     let file = try Data(contentsOf: routePath)
     let route = try JSONDecoder().decode(Route.self, from: file)
     let pin = hash(file.base64EncodedString())
@@ -86,7 +79,7 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
         state = Ledger(routeHash: pin)
         try save(state, statePath)
     }
-    guard state.routeHash == pin else { throw Stop.configuration }
+    guard state.routeHash == pin else { throw Stop.routeMismatch }
     report.enabled = state.enabled
     if report.mode == "pause" {
         state.enabled = false
@@ -95,6 +88,18 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
         return
     }
     guard report.mode != "sync" || state.enabled else { throw Stop.paused }
+    guard route.source != route.destination, route.source.count == 32, route.destination.count == 32 else {
+        throw Stop.selectors
+    }
+    guard state.pending == nil else { throw Stop.interrupted }
+    var attempts = 0
+    defer { report.attempts = attempts }
+    let zone = try await checkedZone(device: route.device, zone: route.zone, attempts: &attempts,
+        sample: { (SCDynamicStoreCopyLocalHostName(nil) as String?, TimeZone.autoupdatingCurrent.identifier) },
+        wait: { seconds in try await Task.sleep(nanoseconds: seconds * 1_000_000_000) })
+    guard try Data(contentsOf: routePath) == file else { throw Stop.changed }
+    report.at = Int64(Date().timeIntervalSince1970)
+    if report.mode == "preflight" { return }
     guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else { throw Stop.access }
     let reviewing = report.mode == "preview-review" || report.mode == "apply-review"
     var added = Set<String>()
@@ -117,7 +122,7 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
         }
         state.reviewed = active
     }
-    let reader = try Reader(route: route, now: report.at)
+    let reader = try Reader(route: route, now: report.at, zone: zone)
     reader.store.refreshSourcesIfNecessary()
     try reader.readGoogle(reviewed: state.reviewed ?? [:])
     let plan = try update(&report, reader, &state, pin)
@@ -141,7 +146,7 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
             guard report.proposed > 0, state.receipts.isEmpty, plan.changes.first?.kind == .create else { throw Stop.changed }
         }
     } else if !reviewing {
-        guard report.mode == "sync", state.enabled, args.count == 1 else { throw Stop.configuration }
+        guard report.mode == "sync", state.enabled, args.count == 1 else { throw Stop.arguments }
         guard report.total > 0, plan.changes.count <= 12, report.retirements <= 3,
               report.total >= state.lastCount / 2 else { throw Stop.limit }
     }
@@ -223,6 +228,17 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
                 if alert.runModal() != .alertSecondButtonReturn { return }
             } else { return }
         }
+        // A macOS consent dialog may wait indefinitely. It has no write path
+        // and must never block the scheduled worker or change its status.
+        if args == ["permission"] {
+            var report = Report(mode: "permission")
+            do {
+                if !(try await EKEventStore().requestFullAccessToEvents()) { report.error = Stop.access.rawValue }
+            } catch { report.error = Stop.access.rawValue }
+            do { try save(report, root.appendingPathComponent("permission.json")) }
+            catch { exit(4) }
+            exit(report.error == nil ? 0 : 1)
+        }
         let lock = open(root.appendingPathComponent("run.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { exit(3) }
         defer { close(lock) }
@@ -231,7 +247,9 @@ private func run(_ report: inout Report, _ args: [String]) async throws {
         catch let fault as Stop { report.error = fault.rawValue }
         catch { report.error = "operation" }
         do {
-            try save(report, statusPath)
+            let diagnostic = ["preflight", "preview", "preview-review"].contains(report.mode)
+            let output = diagnostic ? root.appendingPathComponent(report.mode + ".json") : statusPath
+            try save(report, output)
             try FileHandle.standardOutput.write(contentsOf: encoder.encode(report))
         } catch { exit(4) }
         if report.error != nil { exit(1) }
