@@ -229,11 +229,13 @@ pub enum StartView {
     #[default]
     Calendar,
     Assistant,
+    GoogleDemo,
     Migration,
     Coverage,
     CoverageExample,
     Routes,
     Devices,
+    Health,
 }
 
 #[derive(Default)]
@@ -243,6 +245,7 @@ pub struct Options {
     pub smoke_test: bool,
     pub view: StartView,
     pub retirement_route: Option<String>,
+    pub google: crate::google_demo::GoogleDemo,
 }
 
 impl Options {
@@ -266,18 +269,25 @@ impl Options {
                 Some("--data-dir") => options.data_dir = Some(args.next().ok_or("--data-dir needs a directory")?.into()),
                 Some("--screenshot") => options.screenshot = Some(args.next().ok_or("--screenshot needs a PNG path")?.into()),
                 Some("--smoke-test") => options.smoke_test = true,
+                Some("--google-audience") => options.google.audience = args.next().and_then(|v| v.into_string().ok()).ok_or("Missing demo audience")?,
+                Some("--google-view") => options.google.view = args.next().and_then(|v| v.into_string().ok()).ok_or("Missing demo view")?,
                 Some("--view") => match args.next().and_then(|arg| arg.into_string().ok()).as_deref() {
                     Some("calendar") => options.view = StartView::Calendar,
                     Some("assistant") => options.view = StartView::Assistant,
+                    Some("google-demo") => options.view = StartView::GoogleDemo,
                     Some("migration") => options.view = StartView::Migration,
                     Some("coverage") => options.view = StartView::Coverage,
                     Some("coverage-example") => options.view = StartView::CoverageExample,
                     Some("devices") => options.view = StartView::Devices,
-                    _ => return Err("--view accepts calendar, assistant, migration, coverage, coverage-example or devices".into()),
+                    Some("health") => options.view = StartView::Health,
+                    _ => return Err("--view accepts calendar, assistant, google-demo, migration, coverage, coverage-example, devices or health".into()),
                 },
-                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant|migration|coverage|coverage-example|devices | --preview-retirement ROUTE] [--smoke-test] [--screenshot PNG]".into()),
+                _ => return Err("Usage: synthesis-calendar-sync-desktop [--data-dir PATH] [--view calendar|assistant|google-demo|migration|coverage|coverage-example|devices|health | --preview-retirement ROUTE] [--smoke-test] [--screenshot PNG]".into()),
             }
         }
+        options
+            .google
+            .validate(matches!(options.view, StartView::GoogleDemo))?;
         Ok(options)
     }
 }

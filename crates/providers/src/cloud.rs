@@ -529,6 +529,60 @@ fn payload(m: &Mirror, google: bool, create: bool) -> Value {
     v
 }
 
+/// In-memory destination for invented calendars. No credentials or HTTP client.
+/// Exercise the production Google encoder and decoder, including update semantics.
+#[derive(Default)]
+pub struct SimulatedGoogleCalendar {
+    records: std::collections::BTreeMap<String, Value>,
+}
+
+impl SimulatedGoogleCalendar {
+    pub fn put(&mut self, mirror: &Mirror) -> Result<()> {
+        ensure!(
+            crate::valid_key(&mirror.key)
+                && crate::TITLES.contains(&mirror.title.as_str())
+                && mirror.mobile_link.is_none(),
+            "Unsafe demo event"
+        );
+        mirror.span.validate()?;
+        let existing = self.records.get(&mirror.key);
+        let mut stored = payload(mirror, true, existing.is_none());
+        if let Some(previous) = existing {
+            stored["id"] = previous["id"].clone();
+        }
+        let read = event(&stored, ProviderKind::Google)?;
+        ensure!(
+            !read.free
+                && read.notes.is_empty()
+                && read.title == mirror.title
+                && read.span == mirror.span
+                && read.mirror_key.as_deref() == Some(mirror.key.as_str()),
+            "Google demo failed destination verification"
+        );
+        self.records.insert(mirror.key.clone(), stored);
+        Ok(())
+    }
+
+    pub fn stored(&self) -> impl Iterator<Item = &Value> {
+        self.records.values()
+    }
+
+    pub fn read(&self, can_read_titles: bool) -> Result<Vec<Event>> {
+        self.stored()
+            .map(|record| {
+                let mut row = event(record, ProviderKind::Google)?;
+                if !can_read_titles {
+                    row.title = "Busy".into();
+                    row.mirror_key = None;
+                    row.id.clear();
+                    row.remote_id.clear();
+                }
+                Ok(row)
+            })
+            .collect()
+    }
+}
+
 fn receipt(v: &Value, google: bool, fallback: Option<&str>) -> Result<Receipt> {
     let value = Receipt {
         id: field(v, "id")?.to_owned(),

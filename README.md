@@ -2,13 +2,29 @@
 
 See your availability from any of your calendars. Calendar Sync places busy blocks across Google Calendar, iCloud and Outlook. You choose which calendars receive them and whether their readers can see a booking instruction.
 
-A scheduling assistant might see **Family commitment — please ask before booking** at 9:00 and **Focus time — may book over** at 10:00. Someone checking free/busy sees **Busy** for both. The invitation, guests, location and meeting link stay on the source calendar.
+A scheduling assistant might see **Ask first — family commitment** at 9:00, **May book over — focus time** at 10:00 and **Ask if needed — flexible** at 12:30. The instruction comes first so it fits in a narrow calendar column. Someone checking free/busy sees **Busy** for all three. The invitation, guests, location and meeting link stay on the source calendar. Google may show the creating account’s email address to people who can open event details.
 
 ## Try it
 
 Open **Synthesis Calendar Sync** to explore an invented day. Switch between the scheduling desk and the shared calendars. The sample runs without an account, network connection or model. The command-line equivalent is `synthesis-calendar-sync demo`.
 
+In a source build, open **Assistant view → Google Calendar demo**. The six events on March 16, 2027 use Eastern time. Start with **No approval** and compare **Owner only** with **Approve both readers**. The owner and scheduler can both see a shared title, so both must be approved before scheduling instructions appear. Switch between **Google events**, **Title reader** and **Free/busy only**. The last view always shows six Busy blocks. **Withdraw approval** returns the saved titles to Busy. No change leaves the simulation.
+
+For the isolated desktop view, launch `synthesis-calendar-sync-desktop --view google-demo`. In the CLI, `demo --google-view calendar --google-audience approved --json` shows the simulated Google summaries under `google_events`. Use `titles` or `free-busy` for the two viewer projections. Omitting the audience keeps the titles private. The other audience choices are `unapproved`, `incomplete` and `withdrawn`.
+
 You can [build from source](#build-from-source) today. Desktop packages contain the native app and CLI together. Builds support Apple silicon and Intel Macs, Windows x64, and Linux x64 and ARM64. Linux also has a portable archive with a per-user installer and uninstaller. Published installers and their checksums appear on [GitHub Releases](https://github.com/synthesisengineering/synthesis-calendar-sync/releases). The standalone product needs no coding agent.
+
+### Check what is running
+
+Open **Sync health** or start the desktop with `--view health`. Each account route shows its last report, an overdue check, a pause, or an action such as reviewing title access. The open panel refreshes automatically. A fifteen-minute gap is a warning to check the sync computer. The calendar may still contain older holds.
+
+On a Mac with the [single-computer jobs](macos/README.md) already installed, the default profile also shows their separate coverage, duplicate, protected-time and review counts. Read the same summary with `synthesis-calendar-sync status --json` under `local_workers`. The summary excludes event titles, names of accounts, raw errors, identifiers and approval digests. The jobs only write Busy. Starting the app never installs another job. Keep each direction under one writer.
+
+### Inspect your copies on a Mac
+
+Choose **Calendar → Calendars on this Mac**, select both sides of a direction and choose **Group Busy blocks using local sync records**. Open the original to inspect each actual destination title. Filter to one calendar to see just its entries. This optional lookup compares selected occurrences against locally saved source and destination identities and block times. Missing or ambiguous evidence keeps the entries separate. A scheduling instruction in the demo has no effect on a real block.
+
+The corresponding Mac command is `mac compare --include-agenda --match-local-blocks` with a `--calendar` key for each selected calendar. Use `mac list` to choose keys. The agenda includes private titles in its output. Omit the two agenda flags to compare just availability. Neither summary checks nor the comparison change any calendar.
 
 ## Set up your calendars
 

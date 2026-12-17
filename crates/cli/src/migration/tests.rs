@@ -2,6 +2,108 @@ use super::*;
 use calendar_sync_core::agenda::{Located, calendar};
 use tempfile::tempdir;
 
+const NOTION_HTML: &str = r#"Event blocked with <b><a href="https://www.notion.com/product/calendar?source=blockedEvent">Notion Calendar</a></b>."#;
+
+#[test]
+fn notion_marker_distinguishes_generated_blocks_from_ordinary_links() -> Result<()> {
+    let (_, originals, _) = review::example()?;
+    let mut event = originals[0].clone();
+    for note in [
+        NOTION_HTML,
+        "Event blocked with Notion Calendar.",
+        "Details\nEvent blocked with Notion Calendar (https://calendar.notion.com/example)",
+        "https://notion.com/product/calendar/?a=b&amp;source=blockedEvent#more",
+    ] {
+        event.notes = note.into();
+        assert!(is_notion_block(&event), "{note}");
+    }
+    event.title = "Busy".into();
+    for note in [
+        "",
+        "Review Notion Calendar",
+        "https://calendar.notion.so/calendar/example",
+        "https://www.notion.com/product/calendar",
+        "https://www.notion.com/product/calendar#?source=blockedEvent",
+        "https://www.notion.com/product/calendar?source=blockedEvents",
+        "https://www.notion.com/product/calendar/other?source=blockedEvent",
+        "https://www.notion.com.evil.example/product/calendar?source=blockedEvent",
+        "https://www.notion.com@example.org/product/calendar?source=blockedEvent",
+        "https://example.org/?q=https://www.notion.com/product/calendar?source=blockedEvent",
+    ] {
+        event.notes = note.into();
+        assert!(!is_notion_block(&event), "{note}");
+    }
+    Ok(())
+}
+
+#[test]
+fn attributed_copies_are_held_in_both_directions_and_never_adopted() -> Result<()> {
+    let temp = tempdir()?;
+    let db = Store::open(temp.path())?;
+    let (route, originals, _) = review::example()?;
+    let original = &originals[..1];
+    let mut block = original[0].clone();
+    block.notes = NOTION_HTML.into();
+    block.ical_uid = None;
+    block.open_url = None;
+    block.title = "Busy".into();
+    let copies: Vec<_> = (0..3)
+        .map(|n| {
+            let mut copy = block.clone();
+            copy.id = format!("other-{n}");
+            copy.remote_id = copy.id.clone();
+            copy
+        })
+        .collect();
+    for size in 1..=3 {
+        let dest = &copies[..size];
+        let r = review::report(&db, &route, original, dest, false, None)?;
+        let row = &r["rows"][0];
+        assert_eq!(
+            row["state"],
+            if size == 1 {
+                "needs_review"
+            } else {
+                "possible_duplicate"
+            }
+        );
+        let candidates = row["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), size);
+        assert!(
+            candidates
+                .iter()
+                .all(|c| c["kind"] == "possible_notion" && c["confirmed"] == false)
+        );
+        assert!(
+            coverage(&db, &route, original, dest)?
+                .hold
+                .contains(&original[0].id)
+        );
+        assert_eq!(r["provider_writes"], 0);
+    }
+    let unmatched = review::report(&db, &route, &[], &copies[..1], false, None)?;
+    assert_eq!(
+        unmatched["unmatched_destination"][0]["kind"],
+        "possible_notion"
+    );
+    // Reading the other end as a source must not generate an original or a
+    // relationship proposal, even after the original destination disappeared.
+    for dest in [original, &[]] {
+        let r = review::report(&db, &route, &copies, dest, false, None)?;
+        assert_eq!(r["summary"]["possible_notion_copy"], 3);
+        assert!(
+            r["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["candidates"] == json!([]))
+        );
+        assert_eq!(coverage(&db, &route, &copies, dest)?.hold.len(), 3);
+        assert!(db.tracked(&route.id)?.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn baseline_reopens_without_storing_titles_or_touching_authority() -> Result<()> {
     let dir = tempdir()?;

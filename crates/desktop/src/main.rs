@@ -4,6 +4,8 @@ mod agenda;
 mod app;
 mod client;
 mod device_setup;
+mod google_demo;
+mod health;
 mod migration;
 mod retirement;
 #[cfg(test)]
@@ -16,7 +18,16 @@ use eframe::egui;
 use std::process::ExitCode;
 
 fn run() -> Result<(), String> {
-    let opts = Options::parse(std::env::args_os().skip(1))?;
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    // A separately packaged sample opens straight into the offline view, with
+    // no database or account discovery even on a configured machine.
+    if std::env::current_exe().is_ok_and(|p| {
+        p.file_stem()
+            .is_some_and(|s| s == "synthesis-calendar-sync-google-demo")
+    }) {
+        args.splice(0..0, ["--view".into(), "google-demo".into()]);
+    }
+    let opts = Options::parse(args)?;
     let check = opts.smoke_test || opts.screenshot.is_some();
     let verdict = Outcome::default();
     let worker_verdict = verdict.clone();

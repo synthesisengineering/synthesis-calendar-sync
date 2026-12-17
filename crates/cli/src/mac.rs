@@ -18,6 +18,9 @@ pub enum Action {
         /// Include private titles and dates in the local result.
         #[arg(long)]
         include_agenda: bool,
+        /// Group eligible Busy entries using this Mac's private ownership receipts.
+        #[arg(long, requires = "include_agenda")]
+        match_local_blocks: bool,
     },
 }
 
@@ -37,6 +40,7 @@ pub fn read(action: Action) -> Result<Value> {
             from,
             days,
             include_agenda,
+            match_local_blocks,
         } => {
             ensure!(
                 !calendar.is_empty()
@@ -46,7 +50,13 @@ pub fn read(action: Action) -> Result<Value> {
                 "Select calendar keys from mac list"
             );
             reader
-                .arg(if include_agenda { "agenda" } else { "compare" })
+                .arg(if match_local_blocks {
+                    "linked-agenda"
+                } else if include_agenda {
+                    "agenda"
+                } else {
+                    "compare"
+                })
                 .arg(
                     from.unwrap_or_else(|| chrono::Local::now().date_naive())
                         .to_string(),

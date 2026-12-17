@@ -89,6 +89,12 @@ fn projection(
             && e.mirror_key.is_none()
             && !route.excluded.contains(&route.source_ref(&e.id))
     }) {
+        // Preserve the key until migration_holds filters all actions, including
+        // retirement of an already tracked block. Never infer a title for a copy.
+        if migration::is_notion_block(event) {
+            decisions.insert(event.id.as_str(), Decision::unknown("Possible Notion copy"));
+            continue;
+        }
         let model = match &mut *model {
             Some(existing) => existing,
             slot @ None => slot.insert(Model::discover()?),
@@ -173,13 +179,24 @@ fn existing_blocks(route: &Route, source: &[Event], destination: &[Event]) -> Ve
             .entry(calendar_sync_core::bounds(&e.span))
             .or_insert(0usize) += 1;
     }
-    source.iter().filter(|e|!e.free && !e.declined && e.mirror_key.is_none()).filter_map(|e|{
-        let key=calendar_sync_core::bounds(&e.span);
-        let count=occupied.get(&key)?;
-        let reference=route.source_ref(&e.id);
-        if route.excluded.contains(&reference){return None;}
-        Some(json!({"source_ref":reference,"start":key.0,"end":key.1,"all_day":key.2,"candidate_count":count}))
-    }).collect()
+    source
+        .iter()
+        .filter(|e| {
+            !e.free && !e.declined && e.mirror_key.is_none() && !migration::is_notion_block(e)
+        })
+        .filter_map(|e| {
+            let key = calendar_sync_core::bounds(&e.span);
+            let count = occupied.get(&key)?;
+            let reference = route.source_ref(&e.id);
+            if route.excluded.contains(&reference) {
+                return None;
+            }
+            Some(json!({
+                "source_ref": reference, "start": key.0, "end": key.1,
+                "all_day": key.2, "candidate_count": count
+            }))
+        })
+        .collect()
 }
 fn viewer_projection(changes: &[Change], viewer: Viewer) -> Value {
     let mut intervals = Vec::new();

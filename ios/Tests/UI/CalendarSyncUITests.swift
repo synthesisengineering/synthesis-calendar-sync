@@ -16,7 +16,7 @@ final class CalendarSyncUITests: XCTestCase {
     add(overview)
     view.tap()
     let family = app.descendants(matching: .any).matching(
-      NSPredicate(format: "label CONTAINS %@", "Family commitment — please ask before booking")
+      NSPredicate(format: "label CONTAINS %@", "Ask first — family commitment")
     ).firstMatch
     XCTAssertTrue(family.waitForExistence(timeout: 4))
     XCTAssertTrue(

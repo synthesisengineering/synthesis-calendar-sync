@@ -30,12 +30,53 @@ fn references(notes: &str) -> impl Iterator<Item = &str> {
         .map(|s| s.trim_end_matches(['.', ',', ';']))
         .filter(|s| s.starts_with("https://"))
 }
-fn notion_reference(url: &str) -> bool {
-    matches!(
-        url.strip_prefix("https://")
-            .and_then(|s| s.split(['/', '?', '#']).next()),
-        Some("calendar.notion.so" | "calendar.notion.com")
-    )
+/// A link is evidence for review. Only a block-specific marker should stop a
+/// source from being relayed. Neither identifies the original or proves ownership.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Notion {
+    None,
+    Link,
+    Block,
+}
+
+fn notion_marker(notes: &str) -> Notion {
+    let mut result = Notion::None;
+    for line in notes.lines().map(str::trim) {
+        // Calendar clients can flatten a formatted attribution to plain text.
+        if line.trim_end_matches('.') == "Event blocked with Notion Calendar" {
+            return Notion::Block;
+        }
+        for url in references(line) {
+            let rest = &url["https://".len()..];
+            let base = rest.split('#').next().unwrap_or_default();
+            let (path, query) = base.split_once('?').unwrap_or((base, ""));
+            let (host, path) = path.split_once('/').unwrap_or((path, ""));
+            let legacy = host.eq_ignore_ascii_case("calendar.notion.so")
+                || host.eq_ignore_ascii_case("calendar.notion.com");
+            let product = (host.eq_ignore_ascii_case("www.notion.com")
+                || host.eq_ignore_ascii_case("notion.com"))
+                && matches!(path, "product/calendar" | "product/calendar/");
+            if !legacy && !product {
+                continue;
+            }
+            let dedicated = query
+                .split('&')
+                .any(|part| part.strip_prefix("amp;").unwrap_or(part) == "source=blockedEvent");
+            if dedicated
+                || (line.starts_with("Event blocked with ") && line.contains("Notion Calendar"))
+            {
+                return Notion::Block;
+            }
+            if legacy {
+                result = Notion::Link;
+            }
+        }
+    }
+    result
+}
+
+pub(crate) fn is_notion_block(event: &Event) -> bool {
+    notion_marker(&event.notes) == Notion::Block
 }
 fn label(event: &Event) -> &str {
     if event.title.trim().is_empty() {
@@ -122,7 +163,7 @@ struct Indexed<'a> {
     event: &'a Event,
     key: String,
     range: TimeRange,
-    notion: bool,
+    notion: Notion,
 }
 pub(super) fn analyze(
     route: &Route,
@@ -181,16 +222,14 @@ pub(super) fn analyze_in(
         if let Some(k) = &event.mirror_key {
             markers.entry(k).or_default().push(i);
         }
-        let mut notion = false;
         for url in references(&event.notes) {
-            notion |= notion_reference(url);
             urls.entry(url).or_default().push(i);
         }
         dest.push(Indexed {
             event,
             key,
             range: times(&event.span, zone)?,
-            notion,
+            notion: notion_marker(&event.notes),
         });
     }
     let mut starts: Vec<_> = dest
@@ -222,6 +261,25 @@ pub(super) fn analyze_in(
         let key = item_key(&route.from, &s.id);
         labels.insert(key.clone(), label(s).into());
         let reference = route.source_ref(&s.id);
+        if is_notion_block(s) {
+            // A returning copy cannot establish a relationship to another
+            // original. Keep it visible to the owner and freeze its sync key.
+            held.insert(reference.clone());
+            let (start, end, all_day) = bounds(&s.span);
+            rows.push(Row {
+                id: reference,
+                title: label(s).into(),
+                start,
+                end,
+                all_day,
+                state: "possible_notion_copy",
+                evidence: vec![
+                    "Source carries a Notion Calendar block marker. Sync is paused for this entry.",
+                ],
+                candidates: vec![],
+            });
+            continue;
+        }
         let marker = format!("scs1-{}-{}", route.id, reference);
         while cursor < starts.len() && starts[cursor].0 < end {
             let i = starts[cursor].1;
@@ -288,7 +346,9 @@ pub(super) fn analyze_in(
             if direct {
                 why.push("Destination contains the exact provider link to this original.");
             }
-            if d.notion {
+            if d.notion == Notion::Block {
+                why.push("Destination carries a Notion Calendar block marker. The original is unverified.");
+            } else if d.notion == Notion::Link {
                 why.push("Destination contains a Notion Calendar link. Its creator is unverified.");
             }
             if same_uid {
@@ -340,7 +400,7 @@ pub(super) fn analyze_in(
                 "source_link"
             } else if same_uid {
                 "shared_invitation"
-            } else if d.notion {
+            } else if d.notion != Notion::None {
                 "possible_notion"
             } else if same {
                 "same_interval"
@@ -435,9 +495,22 @@ pub(super) fn analyze_in(
             candidates: list,
         });
     }
-    let unmatched=dest.iter().enumerate().filter(|(i,d)|!matched.contains(i) && !d.event.free && !d.event.declined)
-        .map(|(_,d)|{let (s,e,a)=bounds(&d.event.span);json!({"title":label(d.event),"start":s,"end":e,"all_day":a,
-            "kind":if d.event.mirror_key.is_some(){"synthesis_marker"}else if d.notion{"possible_notion"}else{"unpaired"}})}).collect();
+    let unmatched = dest
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| !matched.contains(i) && !d.event.free && !d.event.declined)
+        .map(|(_, d)| {
+            let (start, end, all_day) = bounds(&d.event.span);
+            let kind = if d.event.mirror_key.is_some() {
+                "synthesis_marker"
+            } else if d.notion != Notion::None {
+                "possible_notion"
+            } else {
+                "unpaired"
+            };
+            json!({"title":label(d.event), "start":start, "end":end, "all_day":all_day, "kind":kind})
+        })
+        .collect();
     let relations=selected.values().map(|r|json!({"id":r.id,"source":labels.get(&r.source),"destination":labels.get(&r.destination),"disposition":r.disposition})).collect();
     Ok(Analysis {
         rows,

@@ -148,8 +148,11 @@ pub struct Desktop {
     demo: Vec<Slot>,
     demo_finished: bool,
     demo_scenario: String,
+    google: crate::google_demo::GoogleDemo,
+    isolated_demo: bool,
     details: bool,
     status: Value,
+    last_refresh: Instant,
     model: Value,
     setup_model: String,
     service: Value,
@@ -180,30 +183,54 @@ impl Desktop {
     pub fn new(ctx: &Context, options: Options, outcome: Outcome) -> Self {
         view::style(ctx);
         let mut worker = Worker::new(options.data_dir);
+        let isolated_demo = matches!(options.view, StartView::GoogleDemo);
         worker.start(
             ctx,
             Job::Demo,
             "Opening invented calendars",
-            words(&["demo"]),
+            if isolated_demo {
+                options.google.args()
+            } else {
+                words(&["demo"])
+            },
             None,
         );
-        worker.start(
-            ctx,
-            Job::Status,
-            "Reading local settings",
-            words(&["status"]),
-            None,
-        );
+        if !isolated_demo {
+            worker.start(
+                ctx,
+                Job::Status,
+                "Reading local settings",
+                words(&["status"]),
+                None,
+            );
+        }
+        if matches!(options.view, StartView::Health) {
+            worker.start(
+                ctx,
+                Job::Model,
+                "Checking local model",
+                words(&["model", "status"]),
+                None,
+            );
+            worker.start(
+                ctx,
+                Job::Service,
+                "Checking background startup",
+                words(&["service", "status"]),
+                None,
+            );
+        }
         Self {
             worker,
             selected: match options.view {
                 StartView::Calendar => Tab::Calendar,
-                StartView::Assistant => Tab::Schedule,
+                StartView::Assistant | StartView::GoogleDemo => Tab::Schedule,
                 StartView::Migration | StartView::Coverage | StartView::CoverageExample => {
                     Tab::Migration
                 }
                 StartView::Devices => Tab::Devices,
                 StartView::Routes => Tab::Routes,
+                StartView::Health => Tab::Health,
             },
             agenda: Agenda::default(),
             migration: Migration::new(options.view),
@@ -212,8 +239,11 @@ impl Desktop {
             demo: Vec::new(),
             demo_finished: false,
             demo_scenario: "normal".into(),
+            google: options.google,
+            isolated_demo,
             details: false,
             status: Value::Null,
+            last_refresh: Instant::now(),
             model: Value::Null,
             setup_model: "qwen2.5:1.5b".into(),
             service: Value::Null,
@@ -246,6 +276,7 @@ impl Desktop {
     }
 
     fn refresh(&mut self, ctx: &Context) {
+        self.last_refresh = Instant::now();
         self.start(ctx, Job::Status, "Reading local settings", &["status"]);
     }
 
@@ -309,8 +340,11 @@ impl Desktop {
         let value = match reply.value {
             Ok(v) => v,
             Err(err) => {
-                if matches!(reply.job, Job::Status) && self.startup_retirement.take().is_some() {
-                    self.retirement.failed(err.clone());
+                if matches!(reply.job, Job::Status) {
+                    self.status = Value::Null;
+                    if self.startup_retirement.take().is_some() {
+                        self.retirement.failed(err.clone());
+                    }
                 }
                 self.notice = Some((true, err));
                 return;
@@ -318,7 +352,7 @@ impl Desktop {
         };
         let mut message = None;
         match reply.job {
-            Job::Demo => match view::slots(&value) {
+            Job::Demo => match self.google.parse(&value) {
                 Ok(rows) => self.demo = rows,
                 Err(err) => self.notice = Some((true, err)),
             },
@@ -525,6 +559,9 @@ impl Desktop {
                     );
                 });
             });
+        if self.isolated_demo {
+            return;
+        }
         egui::TopBottomPanel::top("navigation")
             .frame(
                 Frame::new()
@@ -572,6 +609,62 @@ impl Desktop {
     }
 
     fn samples(&mut self, ui: &mut Ui) {
+        let prev = self.google.clone();
+        ui.add_enabled_ui(!self.worker.pending.contains_key(&Job::Demo), |ui| {
+            if !self.isolated_demo {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(!self.google.active, "All calendars")
+                        .clicked()
+                    {
+                        self.google = Default::default();
+                    }
+                    if ui
+                        .selectable_label(self.google.active, "Google Calendar demo")
+                        .clicked()
+                    {
+                        self.google.active = true;
+                    }
+                });
+            }
+            if self.google.active {
+                self.google.controls(ui);
+            }
+        });
+        if prev != self.google {
+            self.notice = None;
+            self.demo.clear();
+            self.demo_finished = false;
+            let args = if self.google.active {
+                self.google.args()
+            } else {
+                words(&["demo", "--scenario", &self.demo_scenario])
+            };
+            self.worker.start(
+                ui.ctx(),
+                Job::Demo,
+                "Opening invented calendars",
+                args,
+                None,
+            );
+            return;
+        }
+        if self.google.active {
+            if !self.demo.is_empty() {
+                self.google.show(ui, &self.demo);
+            } else if self.demo_finished && ui.button("Retry Google demo").clicked() {
+                self.demo_finished = false;
+                self.notice = None;
+                self.worker.start(
+                    ui.ctx(),
+                    Job::Demo,
+                    "Opening invented calendars",
+                    self.google.args(),
+                    None,
+                );
+            }
+            return;
+        }
         title(
             ui,
             "What can the assistant book?",
@@ -1025,7 +1118,14 @@ impl Desktop {
         });
         let routes = list(&self.status, "routes").to_vec();
         if routes.is_empty() {
-            muted(ui, "No calendar routes have been created.");
+            if list(&self.status, "local_workers").is_empty() {
+                muted(ui, "No calendar routes have been created.");
+            } else {
+                muted(
+                    ui,
+                    "Separate jobs are configured on this Mac. See Sync health before adding routes here. Avoid enabling the same direction twice.",
+                );
+            }
         }
         for route in routes {
             ui.add_space(5.);
@@ -1285,7 +1385,7 @@ impl Desktop {
         title(
             ui,
             "Sync health",
-            "Check the local model, background startup and the latest recorded sync.",
+            "Check the latest reports on this computer. Refreshing reads status without running a sync.",
         );
         ui.horizontal_wrapped(|ui| {
             if ui.button("Refresh health").clicked() {
@@ -1304,6 +1404,8 @@ impl Desktop {
                 );
             }
         });
+        crate::health::local(ui, &self.status);
+        crate::health::routes(ui, &self.status);
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong("Private event classification");
@@ -1330,7 +1432,7 @@ impl Desktop {
         });
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.strong("Background sync");
+            ui.strong("Background sync for account routes");
             if self.service.is_null() {
                 muted(ui, "Checking this user’s startup settings…");
             } else if self.service["registered"] == true {
@@ -1338,7 +1440,7 @@ impl Desktop {
             } else if self.service["installed"] == true {
                 ui.label("Startup is configured. Use Start at sign-in to register it again.");
             } else {
-                ui.label("Run a route from the Routes tab or start it automatically at sign-in.");
+                ui.label("Account routes have no startup job. Separate single-Mac jobs keep their own schedules.");
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1476,7 +1578,13 @@ impl Desktop {
             );
             return;
         }
-        let ready = if self.selected == Tab::Migration {
+        let ready = if self.selected == Tab::Health {
+            if let Some((true, error)) = &self.notice {
+                self.finish(ctx, Err(error.clone()));
+                return;
+            }
+            !self.status.is_null() && !self.service.is_null() && !self.model.is_null()
+        } else if self.selected == Tab::Migration {
             match self.migration.checked() {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -1625,6 +1733,14 @@ impl eframe::App for Desktop {
         for reply in self.worker.completed() {
             self.apply_reply(ctx, reply);
         }
+        if !self.isolated_demo
+            && (self.selected == Tab::Health || !list(&self.status, "local_workers").is_empty())
+        {
+            if self.last_refresh.elapsed() >= Duration::from_secs(60) {
+                self.refresh(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_secs(15));
+        }
         self.header(ctx);
         egui::CentralPanel::default()
             .frame(
@@ -1650,6 +1766,32 @@ impl eframe::App for Desktop {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 muted(ui, label);
+                            });
+                        }
+                        if matches!(
+                            self.selected,
+                            Tab::Calendar | Tab::Routes | Tab::Migration | Tab::Devices
+                        ) && !list(&self.status, "local_workers").is_empty()
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                muted(ui, crate::health::summary(&self.status));
+                                if ui.button("View sync health").clicked() {
+                                    self.devices.clear_private_fields();
+                                    self.selected = Tab::Health;
+                                    self.refresh(ctx);
+                                    self.start(
+                                        ctx,
+                                        Job::Model,
+                                        "Checking local model",
+                                        &["model", "status"],
+                                    );
+                                    self.start(
+                                        ctx,
+                                        Job::Service,
+                                        "Checking background startup",
+                                        &["service", "status"],
+                                    );
+                                }
                             });
                         }
                         match self.selected {

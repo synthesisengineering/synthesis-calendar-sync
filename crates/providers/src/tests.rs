@@ -180,7 +180,7 @@ fn mirror() -> Mirror {
     Mirror {
         mobile_link: None,
         key: KEY.into(),
-        title: "Focus time — may book over".into(),
+        title: "May book over — focus time".into(),
         span: Span::Timed {
             start: "2027-03-16T13:00:00Z".parse().unwrap(),
             end: "2027-03-16T14:00:00Z".parse().unwrap(),
@@ -194,7 +194,7 @@ fn previous() -> Receipt {
     }
 }
 fn gevent() -> Value {
-    json!({"id":"target-id","etag":"\"a\"","summary":"Focus time — may book over",
+    json!({"id":"target-id","etag":"\"a\"","summary":"May book over — focus time",
     "start":{"dateTime":"2027-03-16T13:00:00Z"},"end":{"dateTime":"2027-03-16T14:00:00Z"},
     "extendedProperties":{"private":{"scsMirrorKey":KEY}}})
 }
@@ -236,7 +236,7 @@ fn guarded_transport_distinguishes_provider_rejection_from_unknown_outcome() {
     assert_eq!(mock.done().len(), 1);
 }
 fn mevent() -> Value {
-    json!({"id":"target-id","@odata.etag":"\"a\"","subject":"Focus time — may book over",
+    json!({"id":"target-id","@odata.etag":"\"a\"","subject":"May book over — focus time",
     "start":{"dateTime":"2027-03-16T13:00:00","timeZone":"UTC"},"end":{"dateTime":"2027-03-16T14:00:00","timeZone":"UTC"},
     "singleValueExtendedProperties":[{"id":PROP,"value":KEY}]})
 }
@@ -347,6 +347,54 @@ fn partial_source_never_becomes_a_successful_empty_snapshot() {
     );
     assert!(s.provider.events("folder", &window()).is_err());
     assert_eq!(s.done().len(), 1);
+}
+
+#[test]
+fn invented_destination_blocks_carry_guidance_in_the_native_title() {
+    for kind in [ProviderKind::Google, ProviderKind::Outlook] {
+        let google = kind == ProviderKind::Google;
+        let title = if google { "summary" } else { "subject" };
+        let list = if google { "items" } else { "value" };
+        for approved in [
+            "Please ask before booking",
+            "Ask first — family commitment",
+            "May book over — focus time",
+            "Ask if needed — flexible",
+            "Busy",
+        ] {
+            let mut block = mirror();
+            block.title = approved.into();
+            let mut destination = if google { gevent() } else { mevent() };
+            destination[title] = json!(approved);
+            let server = Mock::new(
+                kind,
+                vec![
+                    json(json!({list:[]})),
+                    json(destination.clone()),
+                    json(json!({list:[destination]})),
+                ],
+            );
+            server.provider.put("dest", &block, None).unwrap();
+            let read = server.provider.events("dest", &window()).unwrap();
+            let calls = server.done();
+            assert_eq!(calls[1].method, "POST");
+            let sent = calls[1].json();
+            assert_eq!(sent[title], approved);
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].title, approved);
+            assert_eq!(read[0].span, block.span);
+            assert!(!read[0].free);
+            for key in ["attendees", "description", "location", "body"] {
+                assert!(sent.get(key).is_none());
+            }
+            if google {
+                assert_eq!(sent["transparency"], "opaque");
+                assert!(calls[1].path.contains("sendUpdates=none"));
+            } else {
+                assert_eq!(sent["showAs"], "busy");
+            }
+        }
+    }
 }
 
 #[test]
@@ -472,7 +520,7 @@ fn vevent(p: &str) -> String {
 }
 fn dav_owned() -> String {
     ics(&vevent(&format!(
-        "UID:owned\r\nDTSTART:20270316T130000Z\r\nDTEND:20270316T140000Z\r\nSUMMARY:Focus time — may book over\r\nX-SYNTHESIS-CALENDAR-SYNC:{KEY}\r\nX-LOCAL-COLOR:blue"
+        "UID:owned\r\nDTSTART:20270316T130000Z\r\nDTEND:20270316T140000Z\r\nSUMMARY:May book over — focus time\r\nX-SYNTHESIS-CALENDAR-SYNC:{KEY}\r\nX-LOCAL-COLOR:blue"
     )))
 }
 
@@ -587,7 +635,7 @@ fn caldav_conditional_create_redact_and_delete() {
     assert_eq!(req[3].header("If-Match"), Some("\"current\""));
     assert!(req[3].body.contains("X-LOCAL-COLOR:blue"));
     assert!(req[3].body.contains("SUMMARY:Busy"));
-    assert!(!req[3].body.contains("may book over"));
+    assert!(!req[3].body.contains("May book over"));
     assert_eq!(req[6].header("If-Match"), Some("\"created\""));
     assert_eq!(req[6].method, "DELETE");
 }

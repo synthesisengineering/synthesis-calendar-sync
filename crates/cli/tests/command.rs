@@ -27,7 +27,7 @@ fn calendar_collapses_only_verified_copies_and_preserves_overlaps() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["title"] == "Family commitment — please ask before booking")
+            .any(|c| c["title"] == "Ask first — family commitment")
     );
     assert!(rows.iter().any(|r| r["all_day"] == true));
     assert!(
@@ -67,11 +67,8 @@ fn first_visit_runs_without_accounts_or_a_state_directory() {
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 18);
     for (name, label) in [
-        (
-            "icloud/home",
-            "Family commitment — please ask before booking",
-        ),
-        ("google/studio", "Focus time — may book over"),
+        ("icloud/home", "Ask first — family commitment"),
+        ("google/studio", "May book over — focus time"),
     ] {
         assert!(rows.iter().any(|r| r["source"] == name
             && r["destination"] == "outlook/scheduling-desk"
@@ -85,6 +82,92 @@ fn first_visit_runs_without_accounts_or_a_state_directory() {
             .iter()
             .all(|r| r["title"] == "Busy")
     );
+}
+
+#[test]
+fn google_demo_stored_events_and_viewers_are_separate() {
+    use std::collections::BTreeSet;
+    let temp = tempfile::tempdir().unwrap();
+    let absent = temp.path().join("not-created");
+    let mut ids = BTreeSet::new();
+    let approved = [
+        "Ask first — family commitment",
+        "May book over — focus time",
+        "Ask if needed — flexible",
+        "Busy",
+        "Busy",
+        "Busy",
+    ];
+    let starts = ["09:00", "10:00", "12:30", "13:30", "13:45", "15:00"];
+    let ends = ["09:45", "11:30", "13:00", "14:00", "14:15", "15:30"];
+    for audience in [
+        None,
+        Some("unapproved"),
+        Some("incomplete"),
+        Some("approved"),
+        Some("withdrawn"),
+    ] {
+        for view in ["calendar", "titles", "free-busy"] {
+            let mut args = vec![
+                "--data-dir",
+                absent.to_str().unwrap(),
+                "--json",
+                "demo",
+                "--google-view",
+                view,
+            ];
+            if let Some(choice) = audience {
+                args.extend(["--google-audience", choice]);
+            }
+            let data = invoke(&args);
+            assert!(!absent.exists());
+            let text = data.to_string();
+            for (_, original, _) in calendar_sync_core::sample::source_events("normal") {
+                assert!(!text.contains(&original.title));
+                assert!(original.notes.is_empty() || !text.contains(&original.notes));
+            }
+            let rich = audience == Some("approved") && view != "free-busy";
+            if !rich {
+                for guidance in &approved[..3] {
+                    assert!(!text.contains(guidance));
+                }
+            }
+            let rows = data["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 6);
+            for (i, r) in rows.iter().enumerate() {
+                assert_eq!(r["busy"], true);
+                assert_eq!(r["title"], if rich { approved[i] } else { "Busy" });
+                assert_eq!(r["start"], format!("2027-03-16T{}:00-04:00", starts[i]));
+                assert_eq!(r["end"], format!("2027-03-16T{}:00-04:00", ends[i]));
+                assert_eq!(r.as_object().unwrap().len(), 5);
+            }
+            if view == "calendar" {
+                let stored = data["google_events"].as_array().unwrap();
+                assert_eq!(stored.len(), 6);
+                let mut current = BTreeSet::new();
+                for (e, r) in stored.iter().zip(rows) {
+                    assert_eq!(e["transparency"], "opaque");
+                    assert_eq!(e["summary"], r["title"]);
+                    assert!(current.insert(e["id"].as_str().unwrap().to_owned()));
+                    for key in ["start", "end"] {
+                        let stamp = |x: &Value| {
+                            chrono::DateTime::parse_from_rfc3339(x.as_str().unwrap()).unwrap()
+                        };
+                        assert_eq!(stamp(&e[key]["dateTime"]), stamp(&r[key]));
+                    }
+                    assert_eq!(e.as_object().unwrap().len(), 6);
+                }
+                if ids.is_empty() {
+                    ids = current;
+                } else {
+                    assert_eq!(current, ids);
+                }
+            } else {
+                assert!(data.get("google_events").is_none());
+                assert!(!text.contains("summary") && !text.contains("source_ref"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -108,6 +191,7 @@ fn empty_install_roundtrips_status_and_declines_unknown_routes() {
     let path = root.path().to_str().unwrap();
     let v = invoke(&["--data-dir", path, "status", "--json"]);
     assert_eq!(v["routes"], serde_json::json!([]));
+    assert_eq!(v["local_workers"], serde_json::json!([]));
     let v = invoke(&["--json", "--data-dir", path, "sync"]);
     assert_eq!(v["synced"], serde_json::json!([]));
     let err = Command::new(env!("CARGO_BIN_EXE_synthesis-calendar-sync"))

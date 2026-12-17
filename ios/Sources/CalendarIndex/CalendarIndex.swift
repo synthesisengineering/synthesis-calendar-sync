@@ -70,9 +70,18 @@ enum CalendarIndex {
   static func group(
     _ entries: [CalendarEntry], linked: [String: String] = [:], clock: Calendar = .current
   ) -> [CalendarGroup] {
-    let present = Set(entries.map(\.id))
-    let confirmed = linked.filter {
-      present.contains($0.key) && present.contains($0.value) && $0.key != $0.value
+    let byID = Dictionary(grouping: entries, by: \.id)
+    let markerCounts = Dictionary(grouping: entries.compactMap { $0.marker?.key }, by: { $0 })
+    let confirmed = linked.filter { pair in
+      guard let copies = byID[pair.key], copies.count == 1,
+        let parents = byID[pair.value], parents.count == 1,
+        linked[pair.value] == nil, !parents[0].isMirror,
+        parents[0].calendarID != copies[0].calendarID
+      else { return false }
+      let parent = parents[0], copy = copies[0]
+      // A moved event can leave behind a stale manual association. Keep
+      // both rows in view until a matching occurrence is visible again.
+      return parent.start <= copy.start && copy.end <= parent.end && copy.start < copy.end
     }
     let sources = entries.filter { !$0.isMirror && confirmed[$0.id] == nil }
     var groups = sources.map { CalendarGroup(original: $0, copies: []) }
@@ -82,7 +91,8 @@ enum CalendarIndex {
     for item in entries where item.isMirror || confirmed[item.id] != nil {
       if let id = confirmed[item.id], let i = indices[id] {
         groups[i].copies.append(item)
-      } else if let marker = item.marker {
+      } else if let marker = item.marker, markerCounts[marker.key]?.count == 1,
+        byID[item.id]?.count == 1 {
         let matches = sources.indices.filter { i in
           let source = sources[i]
           return source.calendarID != item.calendarID && item.sameSlot(source, clock: clock)
@@ -142,8 +152,8 @@ enum InventedCalendar {
       source("press", "Google · Studio", "Press check at the studio", date(17, 10), date(17, 11)),
     ]
     for (item, title) in [
-      (family, "Family commitment — please ask before booking"),
-      (focus, "Focus time — may book over"),
+      (family, "Ask first — family commitment"),
+      (focus, "May book over — focus time"),
     ] {
       result += [
         copy(item, title, "Outlook · Scheduling desk"),

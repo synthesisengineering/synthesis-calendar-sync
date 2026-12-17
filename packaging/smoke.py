@@ -168,8 +168,8 @@ def consumer(bin_dir, data, screenshot):
     args = [cli, "--data-dir", data, "--json"]
     rows = json.loads(command(*args, "demo", capture_output=True).stdout)["rows"]
     if len(rows) < 4 or not {
-        "Family commitment — please ask before booking",
-        "Focus time — may book over",
+        "Ask first — family commitment",
+        "May book over — focus time",
         "Busy",
     } <= {r["title"] for r in rows}:
         raise ValueError("Packaged command did not project the sample schedule")
@@ -214,6 +214,7 @@ def consumer(bin_dir, data, screenshot):
     for view, path in [
         ("calendar", screenshot),
         ("assistant", screenshot.with_name(screenshot.stem + "-assistant.png")),
+        ("health", screenshot.with_name(screenshot.stem + "-health.png")),
         ("coverage-example", screenshot.with_name(screenshot.stem + "-migration.png")),
     ]:
         command(

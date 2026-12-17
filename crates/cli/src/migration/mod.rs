@@ -4,6 +4,7 @@ mod baseline;
 mod review;
 mod storage;
 mod suggestions;
+pub(crate) use review::is_notion_block;
 #[cfg(test)]
 mod tests;
 
