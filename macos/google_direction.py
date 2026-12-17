@@ -27,7 +27,8 @@ STATE = BASE / "ownership.json"
 FIELDS = (
     "id,etag,status,eventType,start,end,summary,visibility,transparency,description,"
     "creator,organizer,attendees,attendeesOmitted,location,attachments,conferenceData,"
-    "recurrence,recurringEventId,reminders,extendedProperties,source,locked"
+    "recurrence,recurringEventId,originalStartTime,created,updated,"
+    "reminders,extendedProperties,source,locked"
 )
 TAG = "scsOccurrenceV1"
 
@@ -57,13 +58,14 @@ def timestamp(t):
     return int(value.timestamp())
 
 
-def period(row, zone):
-    def instant(t):
-        if "dateTime" in t:
-            return timestamp(t["dateTime"])
-        return int(datetime.fromisoformat(t["date"]).replace(tzinfo=zone).timestamp())
+def instant(t, zone):
+    if "dateTime" in t:
+        return timestamp(t["dateTime"])
+    return int(datetime.fromisoformat(t["date"]).replace(tzinfo=zone).timestamp())
 
-    a, b = instant(row["start"]), instant(row["end"])
+
+def period(row, zone):
+    a, b = instant(row["start"], zone), instant(row["end"], zone)
     check(a < b, "invalid interval")
     return a, b
 

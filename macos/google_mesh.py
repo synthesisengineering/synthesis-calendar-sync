@@ -123,7 +123,29 @@ def recurring_overlaps(rows, original, index, config, zone, series):
     return carried
 
 
-def return_copies(rows, config, zone, now, original, states, index):
+def prior_occurrence(item, config, zone, index, series):
+    """An unchanged instance of a series inventoried before the handover."""
+    parent = item.get("recurringEventId")
+    if not parent or not series or "at" not in config:
+        return False
+    saved = series.get(token(config, index, parent))
+    if not saved or not saved[2] or not item.get("originalStartTime"):
+        return False
+    start, end = g.period(item, zone)
+    cutoff = (
+        datetime.fromtimestamp(config["at"], zone) + timedelta(days=30)
+    ).timestamp()
+    if start < cutoff or start != g.instant(item["originalStartTime"], zone):
+        return False
+    saved_start, saved_end = g.period({"start": saved[0], "end": saved[1]}, zone)
+    return end - start == saved_end - saved_start and all(
+        item.get(field)
+        and datetime.fromisoformat(item[field]).timestamp() < config["at"]
+        for field in ("created", "updated")
+    )
+
+
+def return_copies(rows, config, zone, now, original, states, index, series=None):
     """Flag new Notion copies of holds on another calendar, even past the old cutoff."""
     imported = {
         tuple(receipt["span"])
@@ -139,6 +161,7 @@ def return_copies(rows, config, zone, now, original, states, index):
         and g.opaque(item)
         and g.period(item, zone) in imported
         and token(config, index, eid) not in original
+        and not prior_occurrence(item, config, zone, index, series)
     }
 
 
@@ -205,7 +228,7 @@ def audit(view, config, zone, now, before, states):
             "lost_minutes": sum(b - a for a, b in lost) // 60,
             "new_duplicate_count": extra,
             "return_copies": len(
-                return_copies(rows, config, zone, now, orig, states, i)
+                return_copies(rows, config, zone, now, orig, states, i, saved[i])
             ),
             "recurring_overlaps_outside_snapshot": sum(repeats.values()),
             "owned_overlap_seconds": collisions,

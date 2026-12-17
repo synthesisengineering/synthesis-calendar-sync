@@ -27,7 +27,9 @@ def fingerprint(email, rows, zone):
 
 def approved_copies(rows, config, zone, now, before, states, count, digest):
     dest = config["emails"][1]
-    selected = mesh.return_copies(rows, config, zone, now, before, states, 1)
+    saved = mesh.ROOT / "prior-series.json"
+    series = mesh.load(saved)[1] if saved.exists() else {}
+    selected = mesh.return_copies(rows, config, zone, now, before, states, 1, series)
     g.check(
         0 < count == len(selected) <= 100
         and fingerprint(dest, selected, zone) == digest,

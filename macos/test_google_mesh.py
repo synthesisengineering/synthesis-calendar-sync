@@ -287,6 +287,44 @@ class Transfer(unittest.TestCase):
             mesh.run(later, NOW + 7200)
         self.assertEqual(before, [cal.writes for cal in self.services])
 
+    def test_old_series_at_rolling_edge_is_not_a_return(self):
+        self.config["at"] = NOW
+        edge = 29 * 1440 + 10
+        old = block("prior", edge - 10080, edge - 10020)
+        occurrence = block("later", edge, edge + 60)
+        occurrence.update(
+            recurringEventId="parent",
+            originalStartTime=occurrence["start"],
+            created=g.stamp(NOW - 200),
+            updated=g.stamp(NOW - 100),
+        )
+        series = {
+            mesh.token(self.config, 1, "parent"): [
+                old["start"],
+                old["end"],
+                ["RRULE:FREQ=WEEKLY"],
+                None,
+            ]
+        }
+        owned = {"slot": {"span": list(g.period(occurrence, ZONE))}}
+        states = [{"owned": {}}, {"owned": {}}, {"owned": owned}]
+
+        def returns(item):
+            return mesh.return_copies(
+                {"later": item}, self.config, ZONE, NOW + 3600, {}, states, 1, series
+            )
+
+        self.assertFalse(returns(occurrence))
+        for change in [
+            {"recurringEventId": "different"},
+            {"updated": g.stamp(NOW + 1)},
+            {"created": None},
+            {"originalStartTime": old["start"]},
+            {"originalStartTime": occurrence["end"]},
+            {"recurringEventId": None},
+        ]:
+            self.assertTrue(returns({**occurrence, **change}))
+
     def test_covered_pair_activation_writes_no_events(self):
         stage = self.run_group("third", "one")
         activate = SimpleNamespace(
