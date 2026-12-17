@@ -9,6 +9,17 @@ func hash(_ text: String) -> String {
     SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
+// The process hostname can switch between the configured local computer
+// name and its Bonjour form. Never infer identity by stripping a domain.
+func matchesDevice(_ pin: String, host: String, localName: String?) -> Bool {
+    guard !host.isEmpty else { return false }
+    if pin == hash(host) { return true }
+    guard let localName, !localName.isEmpty, !localName.contains(".") else { return false }
+    let bonjour = localName + ".local"
+    return (host == localName && pin == hash(bonjour)) ||
+        (host == bonjour && pin == hash(localName))
+}
+
 struct Period: Codable, Hashable {
     let start: Int64
     let end: Int64

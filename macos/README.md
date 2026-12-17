@@ -6,6 +6,8 @@ The Swift agent uses EventKit on macOS 14 or later. It can read an exact local c
 
 ## Operation
 
+The personal job checks the saved computer name before reading a calendar. macOS can give the process either the short name or its Bonjour form ending in `.local`. A change between those forms is accepted only when both correspond exactly to the local name reported by System Configuration. A different name or an unrelated domain stops that pass. This check does not rewrite the saved route or transfer a route to another computer.
+
 Use build.py with an empty output directory and the desktop app’s icon. This produces a separate ad hoc signed app. All machine-specific selectors and receipts stay outside the repository. The user must grant Calendar access. A route needs an owner-only directory under Application Support, a device binding, a timezone, calendar keys and independent name fingerprints from the separate desktop reader. A Google connector additionally pins the account, local client path and SHA-256. Changing this configuration invalidates the route.
 
 The agent has distinct permission, preview, first, enable, sync and pause operations. Preview is read-only with respect to events. First requires the reviewed plan fingerprint and saves one block. Enable requires the new preview fingerprint. It rereads the destination before and after each operation. Only a verified enabled state accepts sync. The default app window shows status and can pause the worker. Re-enabling requires another preview. A user launch agent calls sync periodically. Keep the computer signed in. Refreshing EventKit verifies the local calendar store. A second device is needed for independent confirmation that changes have arrived through the provider.

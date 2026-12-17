@@ -1,5 +1,6 @@
 import EventKit
 import Foundation
+import SystemConfiguration
 
 struct Route: Codable {
     let source: String
@@ -78,7 +79,8 @@ final class Reader {
         self.route = route
         self.now = now
         guard let zone = TimeZone(identifier: route.zone), route.zone == TimeZone.current.identifier,
-              route.device == hash(ProcessInfo.processInfo.hostName),
+              matchesDevice(route.device, host: ProcessInfo.processInfo.hostName,
+                            localName: SCDynamicStoreCopyLocalHostName(nil) as String?),
               route.source != route.destination, route.source.count == 32, route.destination.count == 32 else {
             throw Stop.configuration
         }

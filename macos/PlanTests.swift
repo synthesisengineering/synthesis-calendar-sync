@@ -53,6 +53,16 @@ private func receiptChecks() throws {
 @main struct Verification {
     static func main() throws {
         try receiptChecks()
+        let device = hash("travel.local")
+        precondition(matchesDevice(device, host: "travel.local", localName: nil))
+        precondition(matchesDevice(device, host: "travel", localName: "travel"))
+        precondition(matchesDevice(hash("travel"), host: "travel.local", localName: "travel"))
+        precondition(!matchesDevice(device, host: "travel", localName: nil))
+        precondition(!matchesDevice(device, host: "travel", localName: "home"))
+        precondition(!matchesDevice(device, host: "home", localName: "travel"))
+        precondition(!matchesDevice(device, host: "travel.example", localName: "travel"))
+        precondition(!matchesDevice(device, host: "travel.local.example", localName: "travel"))
+        precondition(!matchesDevice(hash(""), host: "", localName: "travel"))
         let window = Period(start: 1000, end: 2000, day: false)
         let later = Period(start: 2200, end: 2400, day: false)
         let item = Original(key: "a", period: window, uid: "uid-a")
