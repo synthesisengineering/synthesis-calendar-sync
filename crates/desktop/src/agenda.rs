@@ -81,6 +81,7 @@ struct Coverage {
 #[derive(Default)]
 struct DeviceSelection {
     match_local: bool,
+    pending_match: bool,
     names: BTreeMap<String, String>,
     chosen: std::collections::BTreeSet<String>,
     error: Option<String>,
@@ -331,11 +332,12 @@ impl Agenda {
                 }
             });
             if worker.client.as_ref().is_ok_and(|c|c.data_dir.is_none()){
-                ui.checkbox(&mut self.device.match_local,"Group Busy blocks using local sync records");
+                ui.checkbox(&mut self.device.pending_match,"Group Busy blocks using local sync records");
                 muted(ui,"Matches the source and destination identifiers from this Mac. Uncertain matches stay visible. No event is changed.");
             }
             if view::primary(ui, "View and compare selected calendars", !self.device.chosen.is_empty()) {
                 self.switch(false);
+                self.device.match_local = self.device.pending_match;
                 self.device_keys = self.device.chosen.iter().cloned().collect();
             }
         });

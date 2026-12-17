@@ -64,6 +64,43 @@ fn badge(ui: &mut Ui, ok: bool, label: &str) {
     );
 }
 
+pub fn summary(status: &Value) -> String {
+    let jobs = list(status, "local_workers");
+    if jobs.iter().any(|row| {
+        matches!(
+            field(row, "state"),
+            "returned_copy" | "access" | "blocked" | "unavailable"
+        )
+    }) {
+        return "Check sync before making changes. A job stopped or its report is unavailable."
+            .to_owned();
+    }
+    if jobs.iter().any(|row| row["stale"] == true) {
+        return "A sync report is overdue. Coverage may have changed.".to_owned();
+    }
+    if jobs
+        .iter()
+        .any(|row| matches!(field(row, "state"), "paused" | "waiting"))
+    {
+        return "A job is paused or waiting for its first scheduled check.".to_owned();
+    }
+    let directions = jobs
+        .iter()
+        .filter_map(|row| row["directions"].as_u64())
+        .fold(0u64, u64::saturating_add);
+    let noun = if directions == 1 {
+        "direction"
+    } else {
+        "directions"
+    };
+    let review = if jobs.iter().any(|row| row["state"] == "review") {
+        " · Review needed"
+    } else {
+        ""
+    };
+    format!("This Mac · {directions} {noun} · Busy only{review}")
+}
+
 pub fn local(ui: &mut Ui, status: &Value) {
     let workers = list(status, "local_workers");
     if workers.is_empty() {
@@ -73,7 +110,7 @@ pub fn local(ui: &mut Ui, status: &Value) {
     ui.heading("Scheduled on this Mac");
     muted(
         ui,
-        "These jobs run separately from your account routes. They reserve Busy time only. Device handoff, account settings and startup controls below do not change them.",
+        "These jobs check the next 30 days every five minutes while this Mac is awake, online and signed in. They reserve Busy time only. Device handoff and the startup controls below apply only to account routes.",
     );
     for row in workers {
         ui.add_space(6.);
@@ -82,7 +119,7 @@ pub fn local(ui: &mut Ui, status: &Value) {
             let google=field(row,"kind")=="google-group";
             let (label,help)=worker_state(row);
             ui.horizontal_wrapped(|ui|{
-                ui.strong(if google {"Google calendars"} else {"Personal calendar → iCloud"});
+                ui.strong(if google {"Google calendars"} else {"Personal calendar to iCloud"});
                 badge(ui,row["state"]=="current",label);
             });
             if let Some(at)=row["checked_at"].as_str(){
@@ -140,7 +177,7 @@ pub fn routes(ui: &mut Ui, status: &Value) {
         };
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.strong(format!("{} → {}", field(row, "from"), field(row, "to")));
+            ui.strong(format!("{} to {}", field(row, "from"), field(row, "to")));
             badge(ui, label == "Last check passed", label);
             if !at.is_empty() {
                 muted(ui, format!("Last report · {}", view::local_stamp(at)));
@@ -156,6 +193,18 @@ mod tests {
     use crate::test_ui::Screen;
     use serde_json::json;
 
+    #[test]
+    fn summary_distinguishes_schedule_from_failed_or_old_reports() {
+        let mut data = json!({"local_workers":[{"state":"current","directions":4},{"state":"review","directions":1}]});
+        assert_eq!(
+            summary(&data),
+            "This Mac · 5 directions · Busy only · Review needed"
+        );
+        data["local_workers"][0]["stale"] = json!(true);
+        assert!(summary(&data).contains("overdue"));
+        data["local_workers"][1]["state"] = json!("returned_copy");
+        assert!(summary(&data).contains("stopped"));
+    }
     #[test]
     fn shows_protection_and_keeps_separate_workers_distinct() {
         let data = json!({"local_workers":[{"kind":"google-group","state":"current","directions":4,"holds":16,"protected":7,"covered_once":7,"missing":0,"duplicates":0,"returned":0,"overlap_seconds":0},

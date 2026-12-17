@@ -1382,10 +1382,6 @@ impl Desktop {
     }
 
     fn health(&mut self, ui: &mut Ui) {
-        if self.last_refresh.elapsed() >= Duration::from_secs(60) {
-            self.refresh(ui.ctx());
-        }
-        ui.ctx().request_repaint_after(Duration::from_secs(15));
         title(
             ui,
             "Sync health",
@@ -1737,6 +1733,14 @@ impl eframe::App for Desktop {
         for reply in self.worker.completed() {
             self.apply_reply(ctx, reply);
         }
+        if !self.isolated_demo
+            && (self.selected == Tab::Health || !list(&self.status, "local_workers").is_empty())
+        {
+            if self.last_refresh.elapsed() >= Duration::from_secs(60) {
+                self.refresh(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_secs(15));
+        }
         self.header(ctx);
         egui::CentralPanel::default()
             .frame(
@@ -1764,15 +1768,29 @@ impl eframe::App for Desktop {
                                 muted(ui, label);
                             });
                         }
-                        if matches!(self.selected,Tab::Calendar|Tab::Routes|Tab::Migration|Tab::Devices) && !list(&self.status,"local_workers").is_empty() {
-                            ui.horizontal_wrapped(|ui|{
-                                muted(ui,"This Mac also runs separate calendar jobs. Check their reports before changing sync settings.");
-                                if ui.button("View sync health").clicked(){
+                        if matches!(
+                            self.selected,
+                            Tab::Calendar | Tab::Routes | Tab::Migration | Tab::Devices
+                        ) && !list(&self.status, "local_workers").is_empty()
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                muted(ui, crate::health::summary(&self.status));
+                                if ui.button("View sync health").clicked() {
                                     self.devices.clear_private_fields();
-                                    self.selected=Tab::Health;
+                                    self.selected = Tab::Health;
                                     self.refresh(ctx);
-                                    self.start(ctx,Job::Model,"Checking local model",&["model","status"]);
-                                    self.start(ctx,Job::Service,"Checking background startup",&["service","status"]);
+                                    self.start(
+                                        ctx,
+                                        Job::Model,
+                                        "Checking local model",
+                                        &["model", "status"],
+                                    );
+                                    self.start(
+                                        ctx,
+                                        Job::Service,
+                                        "Checking background startup",
+                                        &["service", "status"],
+                                    );
                                 }
                             });
                         }
