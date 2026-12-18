@@ -16,6 +16,14 @@ for program in synthesis-calendar-sync synthesis-calendar-sync-desktop; do
     install -m 755 "$directory/bin/$program" "$lib/$program"
     ln -sfn "$lib/$program" "$bin/$program"
 done
+model="smollm2-135m-12fd25f7"
+if [ -d "$directory/bin/$model" ]; then
+    test ! -L "$lib/$model"
+    mkdir -p "$lib/$model"
+    for file in model.safetensors tokenizer.json NOTICE.txt; do
+        install -m 644 "$directory/bin/$model/$file" "$lib/$model/$file"
+    done
+fi
 install -m 644 "$directory/calendar-sync.png" "$prefix/icons/hicolor/256x256/apps/org.synthesiswork.CalendarSync.png"
 install -m 755 "$directory/uninstall.sh" "$lib/uninstall.sh"
 if [ "$prefix" = "$HOME/.local/share" ]; then
@@ -32,5 +40,5 @@ while IFS= read -r line; do
         *) printf '%s\n' "$line" ;;
     esac
 done < "$directory/calendar-sync.desktop" > "$prefix/applications/org.synthesiswork.CalendarSync.desktop"
-printf 'Installed Synthesis Calendar Sync in %s. Open it from your applications menu.\n' "$lib"
+printf 'Installed Synthesis Calendar in %s. Open it from your applications menu.\n' "$lib"
 case ":$PATH:" in *":$bin:"*) ;; *) printf 'For terminal access, add %s to PATH.\n' "$bin";; esac

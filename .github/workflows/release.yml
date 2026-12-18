@@ -89,7 +89,7 @@ jobs:
           LC_ALL=C awk '{sub(/\r$/, ""); print}' "${files[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
           sha256sum --check SHA256SUMS
           flags=()
-          title="Synthesis Calendar Sync ${TAG#v}"
+          title="Synthesis Calendar ${TAG#v}"
           if [[ "$PRERELEASE" == true ]]; then
             flags+=(--prerelease --latest=false)
             title="$title developer preview"

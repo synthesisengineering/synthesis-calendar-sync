@@ -12,9 +12,9 @@ use uuid::Uuid;
 const PROPERTY: &str =
     "String {968abf35-1da6-47b7-b85a-d1d680e78564} Name SynthesisCalendarSyncKey";
 const GOOGLE_KEY: &str = "scsMirrorKey";
-const PREFER: &str = "IdType=\"ImmutableId\", outlook.timezone=\"UTC\"";
+pub(super) const PREFER: &str = "IdType=\"ImmutableId\", outlook.timezone=\"UTC\"";
 
-fn get(api: &Api, url: Url) -> Result<Reply> {
+pub(super) fn get(api: &Api, url: Url) -> Result<Reply> {
     let mut req = api.request(Method::GET, url)?;
     if api.kind == ProviderKind::Outlook {
         req = req.header("Prefer", PREFER);
@@ -23,6 +23,22 @@ fn get(api: &Api, url: Url) -> Result<Reply> {
 }
 
 fn pages(api: &Api, first: Url) -> Result<Vec<Value>> {
+    Ok(page_set(api, first, false)?.0)
+}
+
+#[derive(Debug)]
+struct UnsupportedView;
+impl std::fmt::Display for UnsupportedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This calendar does not support the requested view.")
+    }
+}
+impl std::error::Error for UnsupportedView {}
+
+// A change cursor becomes usable only after the final page. The partial
+// collection and all its cursors die together on an error.
+fn page_set(api: &Api, first: Url, delta: bool) -> Result<(Vec<Value>, Option<String>)> {
+    let mut continuation = None;
     let mut rows = Vec::new();
     let mut next = first.clone();
     let mut seen = HashSet::new();
@@ -31,7 +47,19 @@ fn pages(api: &Api, first: Url) -> Result<Vec<Value>> {
             seen.insert(next.clone()),
             "Provider repeated a pagination cursor"
         );
-        let data = get(api, next)?.json()?;
+        let reply = get(api, next)?;
+        if matches!(reply.status.as_u16(), 400 | 405 | 501)
+            && (delta
+                || first
+                    .query_pairs()
+                    .any(|(k, v)| k == "$expand" && v.contains("attachments(")))
+        {
+            return Err(UnsupportedView.into());
+        }
+        if reply.status == StatusCode::GONE {
+            anyhow::bail!("Calendar cursor expired.");
+        }
+        let data = reply.json()?;
         let google = api.kind == ProviderKind::Google;
         let name = if google { "items" } else { "value" };
         for row in data[name]
@@ -42,7 +70,13 @@ fn pages(api: &Api, first: Url) -> Result<Vec<Value>> {
         }
         next = if google {
             match data.get("nextPageToken") {
-                None => break,
+                None => {
+                    continuation = data["nextSyncToken"]
+                        .as_str()
+                        .filter(|s| valid_token(s))
+                        .map(str::to_owned);
+                    break;
+                }
                 Some(value) => {
                     let token = value
                         .as_str()
@@ -55,7 +89,20 @@ fn pages(api: &Api, first: Url) -> Result<Vec<Value>> {
             }
         } else {
             match data.get("@odata.nextLink") {
-                None => break,
+                None => {
+                    if delta {
+                        let link = field(&data, "@odata.deltaLink")?;
+                        check_graph_link(api, &first, link, "$deltatoken")?;
+                        continuation = Some(link.to_owned());
+                    }
+                    break;
+                }
+                Some(value) if delta => check_graph_link(
+                    api,
+                    &first,
+                    value.as_str().context("Invalid changes page.")?,
+                    "$skiptoken",
+                )?,
                 Some(value) => Url::parse(
                     value
                         .as_str()
@@ -65,7 +112,23 @@ fn pages(api: &Api, first: Url) -> Result<Vec<Value>> {
         };
         api.trusted(&next)?;
     }
-    Ok(rows)
+    Ok((rows, continuation))
+}
+fn valid_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 * 1024 && !s.chars().any(char::is_control)
+}
+fn check_graph_link(api: &Api, base: &Url, raw: &str, token: &str) -> Result<Url> {
+    ensure!(valid_token(raw), "Invalid changes link.");
+    let url = Url::parse(raw).context("Invalid changes link.")?;
+    api.trusted(&url)?;
+    ensure!(
+        url.path() == base.path()
+            && url
+                .query_pairs()
+                .any(|(key, value)| key.eq_ignore_ascii_case(token) && valid_token(&value)),
+        "The change link belongs to another calendar."
+    );
+    Ok(url)
 }
 
 fn individual_google_audience(api: &Api, id: &str) -> Result<Audience> {
@@ -190,6 +253,11 @@ pub fn calendars(api: &Api, kind: ProviderKind) -> Result<Vec<Calendar>> {
     Ok(calendars)
 }
 
+fn owner_expansion(url: &mut Url) {
+    // Fetch file names and types only. Never fetch attachment bodies.
+    url.query_pairs_mut().append_pair("$expand",&format!("singleValueExtendedProperties($filter=id eq '{PROPERTY}'),attachments($select=id,name,contentType)"));
+}
+
 fn expanded(url: &mut Url) {
     url.query_pairs_mut().append_pair(
         "$expand",
@@ -197,7 +265,12 @@ fn expanded(url: &mut Url) {
     );
 }
 
-fn collection(api: &Api, kind: ProviderKind, calendar: &str, resource: &str) -> Result<Url> {
+pub(super) fn collection(
+    api: &Api,
+    kind: ProviderKind,
+    calendar: &str,
+    resource: &str,
+) -> Result<Url> {
     if kind == ProviderKind::Google {
         api.endpoint(&["calendars", calendar, resource])
     } else {
@@ -205,7 +278,7 @@ fn collection(api: &Api, kind: ProviderKind, calendar: &str, resource: &str) -> 
     }
 }
 
-fn event_url(api: &Api, kind: ProviderKind, calendar: &str, id: &str) -> Result<Url> {
+pub(super) fn event_url(api: &Api, kind: ProviderKind, calendar: &str, id: &str) -> Result<Url> {
     if kind == ProviderKind::Google {
         api.endpoint(&["calendars", calendar, "events", id])
     } else {
@@ -214,6 +287,27 @@ fn event_url(api: &Api, kind: ProviderKind, calendar: &str, id: &str) -> Result<
 }
 
 pub fn events(api: &Api, kind: ProviderKind, calendar: &str, w: &Window) -> Result<Vec<Event>> {
+    event_rows(api, kind, calendar, w)?
+        .iter()
+        .map(|v| event(v, kind))
+        .collect()
+}
+pub(super) fn event_rows(
+    api: &Api,
+    kind: ProviderKind,
+    calendar: &str,
+    w: &Window,
+) -> Result<Vec<Value>> {
+    Ok(full_view(api, kind, calendar, w, false)?.0)
+}
+
+fn full_view(
+    api: &Api,
+    kind: ProviderKind,
+    calendar: &str,
+    w: &Window,
+    metadata: bool,
+) -> Result<(Vec<Value>, Option<String>)> {
     let mut url = collection(
         api,
         kind,
@@ -239,16 +333,123 @@ pub fn events(api: &Api, kind: ProviderKind, calendar: &str, w: &Window) -> Resu
             ("endDateTime", end.as_str()),
             ("$top", "250"),
         ]);
-        expanded(&mut url);
+        if metadata {
+            owner_expansion(&mut url);
+        } else {
+            expanded(&mut url);
+        }
     }
+    let (rows, token) = page_set(api, url, false)?;
     let mut result = Vec::new();
-    for raw in pages(api, url)? {
+    for raw in rows {
         if raw["status"] == "cancelled" || raw["isCancelled"] == true {
             continue;
         }
-        result.push(event(&raw, kind)?);
+        result.push(raw);
     }
-    Ok(result)
+    Ok((result, token))
+}
+
+// Standalone owner refreshes consult the change feed *after* reading the
+// complete calendar. It can disprove a snapshot, never authorize a removal.
+// No cursor or feed row crosses into sync, review, migration or account state.
+fn changes(
+    api: &Api,
+    calendar: &str,
+    w: &Window,
+    prior: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>)> {
+    let url = if api.kind == ProviderKind::Google {
+        let token = prior
+            .filter(|s| valid_token(s))
+            .context("Invalid calendar cursor.")?;
+        let mut url = collection(api, api.kind, calendar, "events")?;
+        url.query_pairs_mut().extend_pairs([
+            ("singleEvents", "true"),
+            ("showDeleted", "true"),
+            ("maxResults", "2500"),
+            ("syncToken", token),
+        ]);
+        url
+    } else {
+        let mut url = api.endpoint(&["me", "calendars", calendar, "calendarView", "delta"])?;
+        if let Some(link) = prior {
+            check_graph_link(api, &url, link, "$deltatoken")?
+        } else {
+            url.query_pairs_mut()
+                .append_pair("startDateTime", &w.start.to_rfc3339())
+                .append_pair("endDateTime", &w.end.to_rfc3339());
+            url
+        }
+    };
+    // Each service is responsible for its own cursor query. No user-supplied
+    // URL can change the origin or calendar path.
+    let (changes, next) = page_set(api, url, true)?;
+    ensure!(next.is_some(), "Change feed did not issue a final cursor.");
+    Ok((changes, next))
+}
+fn feed_disagrees(rows: &[Value], feed: &[Value], kind: ProviderKind, w: &Window) -> Result<bool> {
+    let view = rows
+        .iter()
+        .map(|v| Ok((field(v, "id")?, v)))
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    for changed in feed {
+        let id = field(changed, "id")?;
+        let current = view.get(id);
+        if changed.get("@removed").is_some()
+            || changed["status"] == "cancelled"
+            || changed["isCancelled"] == true
+        {
+            if current.is_some() {
+                return Ok(true);
+            }
+            continue;
+        }
+        let tag = if kind == ProviderKind::Google {
+            "etag"
+        } else {
+            "@odata.etag"
+        };
+        if let Some(row) = current {
+            if row[tag] != changed[tag] || !changed[tag].is_string() {
+                return Ok(true);
+            }
+        } else {
+            let range = span(changed, kind == ProviderKind::Google)?.window();
+            if range.start < w.end && range.end > w.start {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+pub(super) fn owner_rows(
+    api: &Api,
+    calendar: &str,
+    w: &Window,
+    tracking: bool,
+    prior: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>)> {
+    let full = || match full_view(api, api.kind, calendar, w, true) {
+        Err(e) if e.is::<UnsupportedView>() => full_view(api, api.kind, calendar, w, false),
+        other => other,
+    };
+    let (rows, token) = full()?;
+    if !tracking {
+        return Ok((rows, None));
+    }
+    if api.kind == ProviderKind::Google && prior.is_none() {
+        return Ok((rows, token));
+    }
+    match changes(api, calendar, w, prior) {
+        Ok((feed, next)) if matches!(feed_disagrees(&rows, &feed, api.kind, w), Ok(false)) => {
+            Ok((rows, next))
+        }
+        Err(err) if prior.is_none() && err.is::<UnsupportedView>() => Ok((rows, None)),
+        // Expiry, interrupted pagination, malformed continuations and changes
+        // that raced the full read all discard the cursor. Build from page one.
+        _ => full(),
+    }
 }
 
 fn zone(name: &str) -> Result<chrono_tz::Tz> {
@@ -298,9 +499,32 @@ fn span(v: &Value, google: bool) -> Result<Span> {
 
 fn marker(v: &Value, google: bool) -> Option<String> {
     if google {
-        return v["extendedProperties"]["private"][GOOGLE_KEY]
-            .as_str()
-            .map(str::to_owned);
+        let private = &v["extendedProperties"]["private"];
+        if private.get("scsAgenda").is_some() {
+            return Some("agenda-output".into());
+        }
+        if private
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|name| name.starts_with("scsOccurrence")))
+        {
+            return Some("paired-output".into());
+        }
+        if let Some(key) = private.get(GOOGLE_KEY) {
+            return Some(key.as_str().unwrap_or("invalid-marker").to_owned());
+        }
+        // The private field may have been stripped in a copy or export.
+        // Digest-shaped IDs are negative evidence only, never edit authority.
+        if v["id"].as_str().is_some_and(|id| {
+            let suffix = if id.len() == 67 {
+                id.strip_prefix("5c5").unwrap_or_default()
+            } else {
+                id
+            };
+            suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Some("suspect-output".into());
+        }
+        return None;
     }
     v["singleValueExtendedProperties"]
         .as_array()?
@@ -309,12 +533,11 @@ fn marker(v: &Value, google: bool) -> Option<String> {
             row["id"]
                 .as_str()
                 .is_some_and(|id| id.eq_ignore_ascii_case(PROPERTY))
-        })?["value"]
-        .as_str()
-        .map(str::to_owned)
+        })
+        .map(|row| row["value"].as_str().unwrap_or("invalid-marker").to_owned())
 }
 
-fn note(v: &Value, google: bool) -> String {
+pub(super) fn note(v: &Value, google: bool) -> String {
     if google {
         return v["description"].as_str().unwrap_or("").to_owned();
     }
@@ -398,6 +621,10 @@ fn safe_original(v: &Value, google: bool) -> bool {
     };
     clean_shape(v)
         && !marked
+        && marker(v, google).is_none()
+        && !v[if google { "iCalUID" } else { "iCalUId" }]
+            .as_str()
+            .is_some_and(|uid| uid.to_ascii_lowercase().ends_with("@agenda.invalid"))
         && !note(v, google).contains(crate::MOBILE_PREFIX)
         && if google {
             v["organizer"]["self"] == true
@@ -412,7 +639,7 @@ fn safe_original(v: &Value, google: bool) -> bool {
         }
 }
 
-fn event(v: &Value, kind: ProviderKind) -> Result<Event> {
+pub(super) fn event(v: &Value, kind: ProviderKind) -> Result<Event> {
     let google = kind == ProviderKind::Google;
     let remote_id = field(v, "id")?.to_owned();
     let series = v[if google {
@@ -446,7 +673,49 @@ fn event(v: &Value, kind: ProviderKind) -> Result<Event> {
     } else {
         v["responseStatus"]["response"] == "declined"
     };
+    let organizer = if google {
+        v["organizer"]["email"].as_str()
+    } else {
+        v["organizer"]["emailAddress"]["address"].as_str()
+    };
+    let creator = if google {
+        v["creator"]["email"].as_str()
+    } else {
+        None
+    };
+    let response = if google {
+        v["attendees"]
+            .as_array()
+            .and_then(|people| people.iter().find(|person| person["self"] == true))
+            .and_then(|p| p["responseStatus"].as_str())
+    } else {
+        v["responseStatus"]["response"].as_str()
+    };
+    let invitation = organizer.is_some()
+        && v["attendees"]
+            .as_array()
+            .is_some_and(|people| !people.is_empty())
+        && (v["organizer"]["self"] == true
+            || v["isOrganizer"] == true
+            || response.is_some_and(|status| {
+                matches!(status, "accepted" | "tentative" | "tentativelyAccepted")
+            }));
+    let manual = google
+        && (matches!(v["eventType"].as_str(), Some("focusTime" | "outOfOffice"))
+            || (v["organizer"]["self"] == true
+                && v["creator"]["self"] == false
+                && creator.is_some()
+                && organizer.is_some()
+                && creator != organizer));
     Ok(Event {
+        evidence: crate::Evidence {
+            organizer: organizer.map(str::to_owned),
+            creator: creator.map(str::to_owned),
+            response: response.map(str::to_owned),
+            invitation,
+            manual,
+            altered: marker(v, google).is_some() && !mirror_shape(v, google),
+        },
         id,
         remote_id,
         ical_uid: v[if google { "iCalUID" } else { "iCalUId" }]
@@ -466,7 +735,7 @@ fn event(v: &Value, kind: ProviderKind) -> Result<Event> {
             .unwrap_or("")
             .to_owned(),
         free: if google {
-            v["transparency"] == "transparent"
+            v["transparency"] == "transparent" || v["eventType"] == "workingLocation"
         } else {
             v["showAs"] == "free" || v["showAs"] == "workingElsewhere"
         },
@@ -478,7 +747,7 @@ fn event(v: &Value, kind: ProviderKind) -> Result<Event> {
     })
 }
 
-fn stamps(span: &Span, google: bool) -> (Value, Value) {
+pub(super) fn stamps(span: &Span, google: bool) -> (Value, Value) {
     match span {
         Span::Timed { start, end } => {
             let time = |v: &DateTime<Utc>| {
@@ -508,8 +777,8 @@ fn payload(m: &Mirror, google: bool, create: bool) -> Value {
     if google {
         let mut v = json!({"summary":m.title,"start":start,"end":end,"transparency":"opaque","visibility":"default",
             "reminders":{"useDefault":false},"extendedProperties":{"private":{GOOGLE_KEY:&m.key}}});
-        if let Some(note) = crate::mobile_note(m) {
-            v["description"] = json!(note);
+        if m.title == "Busy" && m.key.starts_with("scs2-") {
+            v["visibility"] = json!("private");
         }
         if create {
             v["id"] = json!(format!("{:x}", Sha256::digest(m.key.as_bytes())));
@@ -518,8 +787,8 @@ fn payload(m: &Mirror, google: bool, create: bool) -> Value {
     }
     let mut v = json!({"subject":m.title,"start":start,"end":end,"showAs":"busy","sensitivity":"normal",
          "isReminderOn":false,"isAllDay":matches!(m.span,Span::AllDay{..})});
-    if let Some(note) = crate::mobile_note(m) {
-        v["body"] = json!({"contentType":"Text","content":note});
+    if m.title == "Busy" && m.key.starts_with("scs2-") {
+        v["sensitivity"] = json!("private");
     }
     if create {
         v["singleValueExtendedProperties"] = json!([{"id":PROPERTY,"value":m.key}]);
@@ -596,7 +865,45 @@ fn receipt(v: &Value, google: bool, fallback: Option<&str>) -> Result<Receipt> {
     Ok(value)
 }
 
+fn mirror_shape(v: &Value, google: bool) -> bool {
+    let marker = marker(v, google);
+    let modern = marker.as_deref().is_some_and(|k| k.starts_with("scs2-"));
+    let notes = note(v, google);
+    let busy = v[if google { "summary" } else { "subject" }] == "Busy";
+    clean_shape(v)
+        && (notes.trim().is_empty()
+            || (!modern && crate::mobile_digest(&notes, marker.as_deref()).is_some()))
+        && v["attachments"].as_array().is_none_or(Vec::is_empty)
+        && v["hasAttachments"] != true
+        && v["location"].as_str().is_none_or(str::is_empty)
+        && v["location"]["displayName"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        && v["categories"].as_array().is_none_or(Vec::is_empty)
+        && v["reminders"]["useDefault"] != true
+        && v["reminders"]["overrides"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        && v["isReminderOn"] != true
+        && (!modern
+            || if google {
+                v["organizer"]["self"] != false
+                    && v["creator"]["self"] != false
+                    && v["transparency"] != "transparent"
+                    && (!busy || v["visibility"] == "private")
+                    && marker
+                        .is_some_and(|k| v["id"] == format!("{:x}", Sha256::digest(k.as_bytes())))
+            } else {
+                v["isOrganizer"] != false
+                    && v["showAs"] == "busy"
+                    && (!busy || v["sensitivity"] == "private")
+            })
+}
 fn mutation_safe(v: &Value, google: bool, key: &str) -> Result<()> {
+    ensure!(
+        !key.starts_with("scs2-") || mirror_shape(v, google),
+        "A mirror changed outside sync. Review it before writing"
+    );
     ensure!(
         marker(v, google).as_deref() == Some(key),
         "Target no longer identifies as this route’s mirror"
@@ -620,12 +927,44 @@ fn clean_shape(v: &Value) -> bool {
         && v["onlineMeeting"].is_null()
 }
 
-fn existing(api: &Api, kind: ProviderKind, cal: &str, id: &str) -> Result<Option<Value>> {
+pub(super) fn absent(api: &Api, kind: ProviderKind, cal: &str, id: &str) -> Result<bool> {
+    let reply = get(api, event_url(api, kind, cal, id)?)?;
+    if matches!(reply.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        return Ok(true);
+    }
+    let row = reply.json()?;
+    ensure!(
+        field(&row, "id")? == id,
+        "Original lookup returned a different event"
+    );
+    Ok(row["status"] == "cancelled" || row["isCancelled"] == true)
+}
+
+pub(super) fn owner_existing(api: &Api, cal: &str, id: &str) -> Result<Option<Value>> {
+    if api.kind == ProviderKind::Outlook {
+        let mut url = event_url(api, api.kind, cal, id)?;
+        owner_expansion(&mut url);
+        let response = get(api, url)?;
+        if !matches!(response.status.as_u16(), 400 | 405 | 501) {
+            return existing_response(response);
+        }
+    }
+    existing(api, api.kind, cal, id)
+}
+
+pub(super) fn existing(
+    api: &Api,
+    kind: ProviderKind,
+    cal: &str,
+    id: &str,
+) -> Result<Option<Value>> {
     let mut url = event_url(api, kind, cal, id)?;
     if kind == ProviderKind::Outlook {
         expanded(&mut url);
     }
-    let reply = get(api, url)?;
+    existing_response(get(api, url)?)
+}
+fn existing_response(reply: Reply) -> Result<Option<Value>> {
     if matches!(reply.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         return Ok(None);
     }
@@ -702,6 +1041,10 @@ fn update(
             "The destination mirror changed independently; refresh before writing"
         );
     }
+    ensure!(
+        expected.is_some() || !mirror.key.starts_with("scs2-"),
+        "An existing marker has no matching receipt. Review before writing"
+    );
     let stored = event(&row, kind)?;
     if stored.title == mirror.title
         && stored.span == mirror.span
@@ -743,6 +1086,10 @@ pub fn put(
     {
         return update(api, kind, cal, mirror, row, Some(prev));
     }
+    ensure!(
+        previous.is_none() || !mirror.key.starts_with("scs2-"),
+        "A previous mirror disappeared. No replacement was created"
+    );
     if let Some(row) = lookup(api, kind, cal, &mirror.key)? {
         return update(api, kind, cal, mirror, row, None);
     }
@@ -789,7 +1136,7 @@ pub fn redact(
     mutation_safe(&row, google, key)?;
     let current = receipt(&row, google, None)?;
     ensure!(
-        current.id == previous.id,
+        current.id == previous.id && (!key.starts_with("scs2-") || &current == previous),
         "Calendar service returned a different destination item"
     );
     let label = if google { "summary" } else { "subject" };
@@ -804,7 +1151,13 @@ pub fn redact(
         api.request(Method::PATCH, url)?
             .header("If-Match", current.etag)
             .header("Prefer", PREFER)
-            .json(&json!({label:"Busy"})),
+            .json(&if !key.starts_with("scs2-") {
+                json!({label:"Busy"})
+            } else if google {
+                json!({"summary":"Busy","visibility":"private"})
+            } else {
+                json!({"subject":"Busy","sensitivity":"private"})
+            }),
     )?;
     if matches!(reply.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         return Ok(None);

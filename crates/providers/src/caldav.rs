@@ -490,7 +490,58 @@ fn parse_events(
                         .is_some_and(|m| m.eq_ignore_ascii_case(user))
                 }) && param(p, "PARTSTAT").is_some_and(|s| s.eq_ignore_ascii_case("DECLINED"))
             });
+        let response = p
+            .iter()
+            .filter(|prop| prop.name.eq_ignore_ascii_case("ATTENDEE"))
+            .find(|prop| {
+                prop.value.as_deref().is_some_and(|addr| {
+                    addr.to_ascii_lowercase()
+                        .strip_prefix("mailto:")
+                        .is_some_and(|email| email.eq_ignore_ascii_case(user))
+                })
+            })
+            .and_then(|prop| param(prop, "PARTSTAT"));
+        let organizer = value(p, "ORGANIZER");
+        let invitation = organizer.is_some()
+            && response.is_some_and(|v| {
+                v.eq_ignore_ascii_case("ACCEPTED") || v.eq_ignore_ascii_case("TENTATIVE")
+            });
+        let agenda = property_named(p, "X-SYNTHESIS-AGENDA").is_some()
+            || uid.to_ascii_lowercase().ends_with("@agenda.invalid");
+        let mirror_key = if agenda {
+            Some("agenda-output".to_owned())
+        } else {
+            value(p, MARK).map(str::to_owned)
+        };
+        let altered = mirror_key.as_ref().is_some_and(|key| {
+            key.starts_with("scs2-")
+                && ([
+                    "ATTENDEE",
+                    "ORGANIZER",
+                    "RECURRENCE-ID",
+                    "DESCRIPTION",
+                    "LOCATION",
+                    "URL",
+                    "ATTACH",
+                    "CATEGORIES",
+                    "CONFERENCE",
+                ]
+                .iter()
+                .any(|n| property_named(p, n).is_some())
+                    || !component.alarms.is_empty()
+                    || uid != format!("{key}@calendar-sync.synthesiswork.org")
+                    || value(p, "TRANSP").is_some_and(|s| s.eq_ignore_ascii_case("TRANSPARENT"))
+                    || (value(p, "SUMMARY") == Some("Busy")
+                        && value(p, "CLASS") != Some("PRIVATE")))
+        });
         result.push(Event {
+            evidence: crate::Evidence {
+                organizer: organizer.map(str::to_owned),
+                invitation,
+                response: response.map(str::to_owned),
+                altered,
+                ..Default::default()
+            },
             id,
             remote_id: remote_id.into(),
             ical_uid: Some(uid.to_owned()),
@@ -499,13 +550,13 @@ fn parse_events(
                 value(p, MARK),
             ),
             open_url: None,
-            can_rename: !owned && original_shape(p, user),
+            can_rename: !owned && !agenda && original_shape(p, user),
             span,
             declined,
             free: value(p, "TRANSP").is_some_and(|s| s.eq_ignore_ascii_case("TRANSPARENT")),
             title: text_value(value(p, "SUMMARY").unwrap_or("")),
             notes: text_value(value(p, "DESCRIPTION").unwrap_or("")),
-            mirror_key: value(p, MARK).map(str::to_owned),
+            mirror_key,
             etag: Some(etag.into()),
         });
     }
@@ -552,11 +603,21 @@ fn serialize(m: &Mirror) -> String {
     ]
     .map(folded)
     .to_vec();
-    if let Some(note) = crate::mobile_note(m) {
-        lines.push(folded(&format!("DESCRIPTION:{note}")));
+    if m.key.starts_with("scs2-") && m.title == "Busy" {
+        lines.push("CLASS:PRIVATE".into());
     }
     lines.extend(["END:VEVENT".into(), "END:VCALENDAR".into()]);
     lines.join("\r\n") + "\r\n"
+}
+
+pub(super) fn absent(api: &Api, cal: &str, id: &str) -> Result<bool> {
+    let url = item(api, &collection(api, cal)?, id)?;
+    let reply = send(api.request(Method::GET, url)?)?;
+    if matches!(reply.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        return Ok(true);
+    }
+    reply.ok()?;
+    Ok(false)
 }
 
 fn read_owned(api: &Api, url: &Url, key: &str) -> Result<Option<(Receipt, Event, String)>> {
@@ -576,7 +637,7 @@ fn read_owned(api: &Api, url: &Url, key: &str) -> Result<Option<(Receipt, Event,
     let mut events = parse_events(&raw, url.as_str(), &receipt.etag, "", None, true)?;
     let event = events.pop().context("Missing owned VEVENT")?;
     ensure!(
-        event.mirror_key.as_deref() == Some(key),
+        event.mirror_key.as_deref() == Some(key) && !event.evidence.altered,
         "CalDAV resource does not belong to this route"
     );
     Ok(Some((receipt, event, raw)))
@@ -605,6 +666,12 @@ pub fn put(api: &Api, cal: &str, m: &Mirror, previous: Option<&Receipt>) -> Resu
         canonical.clone()
     };
     let mut observed = read_owned(api, &url, &m.key)?;
+    if m.key.starts_with("scs2-") {
+        ensure!(
+            observed.as_ref().map(|(r, _, _)| r) == previous,
+            "CalDAV ownership or version changed. Review before writing"
+        );
+    }
     if observed.is_none() && url != canonical {
         url = canonical;
         observed = read_owned(api, &url, &m.key)?;
@@ -711,6 +778,19 @@ pub fn redact(api: &Api, cal: &str, key: &str, prev: &Receipt) -> Result<Option<
     let Some((current, event, raw)) = read_owned(api, &url, key)? else {
         return Ok(None);
     };
+    if key.starts_with("scs2-") {
+        ensure!(
+            &current == prev,
+            "The destination version changed. Review before redacting"
+        );
+        let mirror = Mirror {
+            key: key.into(),
+            title: "Busy".into(),
+            span: event.span,
+            mobile_link: None,
+        };
+        return put(api, cal, &mirror, Some(prev)).map(Some);
+    }
     if event.title == "Busy" {
         return Ok(Some(current));
     }
@@ -770,12 +850,16 @@ fn original_shape(p: &[Property], user: &str) -> bool {
         "EXDATE",
         "EXRULE",
         MARK,
+        "X-SYNTHESIS-AGENDA",
     ]
     .iter()
     .any(|n| property_named(p, n).is_some())
         && !value(p, "STATUS").is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED"))
         && !value(p, "DESCRIPTION").is_some_and(|s| s.contains(crate::MOBILE_PREFIX))
-        && !value(p, "UID").is_some_and(|s| s.ends_with("@calendar-sync.synthesiswork.org"))
+        && !value(p, "UID").is_some_and(|s| {
+            s.ends_with("@calendar-sync.synthesiswork.org")
+                || s.to_ascii_lowercase().ends_with("@agenda.invalid")
+        })
         && value(p, "ORGANIZER").is_none_or(|o| o.eq_ignore_ascii_case(&format!("mailto:{user}")))
 }
 

@@ -425,6 +425,28 @@ class Participant(Device):
                 result.get("synced") and not result.get("errors"),
                 "The returning Home worker could not sync the cancellation.",
             )
+            require(
+                result["synced"][0].get("withheld") == 1,
+                "An absent occurrence must wait for confirmation.",
+            )
+            if self.info["mode"] == "rehearsal":
+                # Only a disposable rehearsal owns this simulated clock. A physical
+                # person's pilot must wait for a real independent observation.
+                with closing(sqlite3.connect(self.profile / "state.sqlite")) as db, db:
+                    changed = db.execute(
+                        "UPDATE source_proofs SET missing_since=missing_since-61 WHERE route=? AND missing_since IS NOT NULL",
+                        (self.route,),
+                    )
+                    require(
+                        changed.rowcount == 1, "One cancellation proof was expected."
+                    )
+            else:
+                time.sleep(61)
+            result = self.run("sync", self.route)
+            require(
+                result.get("synced") and not result.get("errors"),
+                "Cancellation failed independent verification.",
+            )
         elif stage == "retire":
             require(
                 state["holder"] == self.info["names"]["home"] and len(rows) == 1,
@@ -432,6 +454,11 @@ class Participant(Device):
             )
             self.run("pause", self.route)
             self.known_policies.add(self.group_state()["policy"])
+            preview = self.run("route", "remove", self.route, "--dry-run")
+            require(
+                preview["coverage_complete"] and preview["count"] == 1,
+                "Preview must contain only the remaining invented occurrence.",
+            )
             self.run("route", "remove", self.route, "--confirm")
             self.known_policies.add(self.group_state()["policy"])
             require(

@@ -1,4 +1,4 @@
-#define Product "Synthesis Calendar Sync"
+#define Product "Synthesis Calendar"
 [Setup]
 AppId={{D9546757-752F-4301-A842-6FD9967BA151}
 AppName={#Product}
@@ -21,6 +21,7 @@ ChangesEnvironment=yes
 DisableProgramGroupPage=yes
 
 [Files]
+Source: "{#Bin}\smollm2-135m-12fd25f7\*"; DestDir: "{app}\smollm2-135m-12fd25f7"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#Bin}\synthesis-calendar-sync.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\synthesis-calendar-sync-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#LicenseFile}"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
@@ -72,7 +73,7 @@ begin
   Cli := AddBackslash(App) + 'synthesis-calendar-sync.exe';
   Gui := AddBackslash(App) + 'synthesis-calendar-sync-desktop.exe';
   if FileExists(Cli) then begin
-    if not Exec(Cli, 'service uninstall', App, SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
+    if not Exec(Cli, 'service uninstall --installed-app', App, SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
       Log('Could not stop calendar synchronization. Exit code ' + IntToStr(ExitCode));
       SuppressibleMsgBox('Calendar Sync could not stop its background job. Try uninstalling again.', mbError, MB_OK, IDOK);
       Abort;

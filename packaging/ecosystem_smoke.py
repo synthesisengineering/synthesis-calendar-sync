@@ -109,7 +109,7 @@ def linux_menu(gui):
                 windows = smoke.command(
                     "xwininfo", "-root", "-tree", capture_output=True, text=True
                 ).stdout
-                if '"Synthesis Calendar Sync"' in windows:
+                if '"Synthesis Calendar"' in windows:
                     return
             time.sleep(0.1)
         raise ValueError("The installed desktop menu did not open its calendar window")
@@ -157,7 +157,7 @@ def exercise(installer, files, target, screenshot, tmp):
     windows = os.name == "nt"
     if windows:
         os.environ["LOCALAPPDATA"] = str(tmp / "Local AppData")
-        shortcut = windows_programs() / "Synthesis Calendar Sync.lnk"
+        shortcut = windows_programs() / "Synthesis Calendar.lnk"
     else:
         os.environ["XDG_DATA_HOME"] = str(tmp / "Desktop data")
         os.environ["XDG_CONFIG_HOME"] = str(tmp / "Desktop config")

@@ -30,7 +30,9 @@ Use an Apple Account with two-factor authentication, generate an app-specific pa
 
 ## Operating systems and local models
 
-On Linux, unlock a Secret Service keyring in your desktop session. On all platforms, leave Ollama accessible on its default loopback address, 127.0.0.1 port 11434. Calendar Sync only chooses an installed, supported GGUF model. The owner can download one by name in the model controls. A shared computer should use separate operating system logins for different people. [Ollama downloads](https://ollama.com/download)
+On Linux, unlock a Secret Service keyring in your desktop session. Use a separate operating system login for each person. Calendar Lite is included. The optional [SmolLM2 135M Instruct model](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac) uses the bundled CPU runtime and a local tokenizer. Allow 272 MB for the download. The offline package already has these files. The device recommendation uses storage, memory and processor count. Selection requires a successful local example. Pausing suggestions keeps the files. To reclaim a separate download, switch to Lite and remove the download in Manage. Removing a selection leaves the app’s own resources intact.
+
+You can separately choose an existing Apple on-device model on supported Macs or a trusted local Ollama installation. They are optional. An unverified suggestion cannot approve a route or a removal.
 
 ## Distributing a build
 

@@ -1,11 +1,11 @@
-# Installing Synthesis Calendar Sync
+# Installing Synthesis Calendar
 
 Each native package contains the desktop app and the `synthesis-calendar-sync` command. Open the app to explore the invented calendar. In **Assistant view**, compare the exact titles displayed on each sample destination. Connecting an account and enabling a route are separate actions.
 
 | Platform | Install | Remove |
 | --- | --- | --- |
-| macOS 13 or later | Open the `.pkg` for Apple Silicon or Intel and launch **Synthesis Calendar Sync** from Applications. The installer puts its CLI link in `/usr/local/bin`. For an account without administrator access, extract the `.zip` and move the app into your own Applications folder. The command is inside the app under `Contents/MacOS`. | In **Sync health**, choose **Remove background startup** if enabled. Quit the app and move it to the Trash. If you used the package, remove the `/usr/local/bin/synthesis-calendar-sync` link pointing to that app. |
-| Windows x64 | Open the `-setup.exe`. The user installer adds the desktop app to Start and its CLI directory to the user’s PATH. New terminals pick up the change. For a portable copy, extract both executables from the `.zip` to the same folder. | Select **Synthesis Calendar Sync** under **Settings → Apps → Installed apps** and choose **Uninstall**. For a portable copy, turn off background startup in the app, quit and remove the extracted folder. |
+| macOS 13 or later | Open the `.pkg` for Apple Silicon or Intel and launch **Synthesis Calendar** from Applications. The installer puts its CLI link in `/usr/local/bin`. For an account without administrator access, extract the `.zip` and move the app into your own Applications folder. The command is inside the app under `Contents/MacOS`. | In **Sync health**, choose **Remove background startup** if enabled. Quit the app and move it to the Trash. If you used the package, remove the `/usr/local/bin/synthesis-calendar-sync` link pointing to that app. |
+| Windows x64 | Open the `-setup.exe`. The user installer adds the desktop app to Start and its CLI directory to the user’s PATH. New terminals pick up the change. For a portable copy, extract both executables from the `.zip` to the same folder. | Select **Synthesis Calendar** under **Settings → Apps → Installed apps** and choose **Uninstall**. For a portable copy, turn off background startup in the app, quit and remove the extracted folder. |
 | Debian or Ubuntu, x64 or ARM64 | Open the `.deb` with the system package installer. The app appears in the applications menu. The package declares its required graphics libraries and glibc version. | Turn off background startup in **Sync health**, then remove the package using the system package manager. |
 | Other glibc Linux desktops, x64 or ARM64 | Extract the `.tar.gz` and run its `install.sh` as your regular user. The script installs the desktop launcher and puts command links in `~/.local/bin`. The app uses the desktop’s X11 or Wayland, OpenGL and Secret Service facilities. | Run the supplied `uninstall.sh` from `${XDG_DATA_HOME:-$HOME/.local/share}/synthesis-calendar-sync`. |
 
@@ -22,6 +22,8 @@ python3 packaging/smoke.py --packages artifacts --target aarch64-apple-darwin --
 ```
 
 Substitute the Rust target matching the machine. The smoke check renders the owner calendar and assistant view in real native windows. Its `--install` mode exercises the system installer on a disposable runner. The packaged demo uses invented calendars and an isolated data directory.
+
+For an offline edition, run `python3 packaging/prepare_model.py --bin-dir target/release` before packaging. To build without network access, add `--source DIRECTORY` with the pinned tokenizer and model weights. This stages only the files verified against the manifest and their Apache 2.0 notice. Keep the signed in-app manifest and the model revision together. Test using `python3 packaging/verify_model.py --cli target/release/synthesis-calendar-sync --source target/release/smollm2-135m-12fd25f7`, adding the Windows executable extension where needed. It uses temporary profiles, invented titles and a corrupted copy. This check is independent of the desktop publisher signature.
 
 ## Release configuration
 

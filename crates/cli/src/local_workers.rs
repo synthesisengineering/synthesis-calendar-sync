@@ -1,5 +1,4 @@
-//! Read only the aggregate reports of the separate, single-Mac jobs.
-//! No worker configuration, ledger, provider or launchd access.
+//! Local scheduled reports only. No calendar, coordinator or launchd operations.
 use chrono::DateTime;
 use serde_json::{Value, json};
 use std::fs;
@@ -21,12 +20,12 @@ fn private(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn read(dir: &Path) -> Option<Value> {
+pub(super) fn read_json(dir: &Path, name: &str) -> Option<Value> {
     let parent = dir.symlink_metadata().ok()?;
     if !parent.is_dir() || !private(&parent) {
         return None;
     }
-    let path = dir.join("status.json");
+    let path = dir.join(name);
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || !private(&meta) || meta.len() > MAX_REPORT {
         return None;
@@ -124,6 +123,11 @@ fn summary(kind: &str, report: Value, now: i64) -> Option<Value> {
 }
 
 pub fn reports(base: &Path, now: i64) -> Vec<Value> {
+    // Retired jobs keep their files for recovery. Once paired, even a broken
+    // report must not make these old jobs look like current writers.
+    if let Some(row) = crate::paired_health::report(base, now) {
+        return vec![row];
+    }
     ["google-group", "personal-direction"]
         .into_iter()
         .filter_map(|kind| {
@@ -132,7 +136,7 @@ pub fn reports(base: &Path, now: i64) -> Vec<Value> {
                 return None;
             }
             Some(
-                read(&dir)
+                read_json(&dir, "status.json")
                     .and_then(|report| summary(kind, report, now))
                     .unwrap_or_else(|| json!({"kind":kind,"state":"unavailable"})),
             )

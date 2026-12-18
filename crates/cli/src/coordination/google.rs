@@ -1,5 +1,6 @@
 //! A private, owner-paired Google document serves as a revision-checked authority.
 mod dispatch;
+pub(super) mod workers;
 use super::{
     Envelope, Request, authority,
     client::{Client, database},
@@ -40,10 +41,6 @@ impl Binding {
     pub(super) fn group_fingerprint(&self) -> String {
         fingerprint(&["google-coordination-group-v1", &self.owner, &self.document])
     }
-    #[cfg(any(
-        feature = "google-coordination-pilot",
-        feature = "disposable-providers"
-    ))]
     pub(super) fn matches_profile(&self, store: &Store) -> Result<bool> {
         Ok(self.vault == vault(store)?
             && get(store, "google_coord_owner")?.as_deref() == Some(self.owner.as_str()))
@@ -389,7 +386,12 @@ fn transact(
         key: &raw,
         aad: aad.as_bytes(),
     };
-    if !matches!(e.request, Request::RetirementEvidence { .. }) {
+    // A status request cannot initiate settlement. Leave pending dispatches
+    // visible to the authorized worker until its next reconciliation.
+    if !matches!(
+        e.request,
+        Request::Status | Request::RetirementEvidence { .. }
+    ) {
         group.settle()?;
     }
     let op = authority::nonce()?;
@@ -417,6 +419,14 @@ fn transact(
             s
         };
         let mut db = state.database()?;
+        if let Some(workers) = &state.workers {
+            ensure!(
+                matches!(e.request, Request::Status),
+                "This group is dedicated to the paired Mac jobs. Use their joint controls."
+            );
+            let current = authority::apply(&mut db, None, e, Some(old.server_time))?;
+            return workers.public_status(current, old.server_time);
+        }
         let mut result = authority::apply(&mut db, None, e.clone(), Some(old.server_time))?;
         if bootstrap {
             result = authority::apply(

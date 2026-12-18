@@ -12,12 +12,17 @@ mod cloud;
 pub use cloud::SimulatedGoogleCalendar;
 pub mod google_coordination;
 mod http;
+mod owner;
+pub use owner::{OwnerCalendar, OwnerDraft, PreparedOwner};
 #[cfg(test)]
 mod tests;
 mod vault;
 
 use anyhow::{Result, ensure};
-pub use auth::{authorize_readers, authorize_writes, connect_icloud, connect_oauth, disconnect};
+pub use auth::{
+    authorize_readers, authorize_writes, connect_icloud, connect_oauth, connect_viewer, disconnect,
+    reconnect_calendar,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +100,23 @@ pub enum Span {
 }
 
 impl Span {
+    pub fn window(&self) -> Window {
+        match self {
+            Self::Timed { start, end } => Window {
+                start: *start,
+                end: *end,
+            },
+            Self::AllDay { start, end } => Window {
+                start: start.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+                end: end.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+            },
+        }
+    }
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let a = self.window();
+        let b = other.window();
+        a.start < b.end && b.start < a.end
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             match self {
@@ -113,8 +135,20 @@ pub struct Window {
     pub end: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Evidence {
+    pub organizer: Option<String>,
+    pub response: Option<String>,
+    pub creator: Option<String>,
+    pub invitation: bool,
+    pub manual: bool,
+    pub altered: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Event {
+    #[serde(default)]
+    pub evidence: Evidence,
     /// Stable identity of this source occurrence, even after it moves.
     pub id: String,
     /// Provider object ID for conditional writes to previously owned mirrors.
@@ -177,7 +211,7 @@ pub fn definite_write_rejection(error: &anyhow::Error) -> bool {
 fn valid_key(key: &str) -> bool {
     let fields: Vec<_> = key.split('-').collect();
     fields.len() == 3
-        && fields[0] == "scs1"
+        && matches!(fields[0], "scs1" | "scs2")
         && fields[1].len() == 24
         && fields[2].len() == 32
         && fields[1..].iter().all(|s| {
@@ -192,12 +226,6 @@ fn valid_digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn mobile_note(m: &Mirror) -> Option<String> {
-    m.mobile_link
-        .as_ref()
-        .map(|digest| format!("{MOBILE_PREFIX}{}:{digest}", m.key))
 }
 
 fn mobile_digest(note: &str, key: Option<&str>) -> Option<String> {
@@ -323,6 +351,56 @@ impl Provider {
         Ok(events)
     }
 
+    /// A full snapshot alone cannot establish a disappearance. Ask about the
+    /// original provider identity directly, including cancellations and permissions.
+    pub fn absent(&self, calendar: &str, id: &str) -> Result<bool> {
+        ensure!(!id.is_empty(), "A source object identity is required");
+        match self.kind {
+            ProviderKind::Icloud => caldav::absent(&self.api, calendar, id),
+            kind => cloud::absent(&self.api, kind, calendar, id),
+        }
+    }
+
+    fn verify_gap(
+        &self,
+        calendar: &str,
+        mirror: &Mirror,
+        expected: Option<&Receipt>,
+        after: bool,
+    ) -> Result<()> {
+        let window = mirror.span.window();
+        let mut matches = 0;
+        for event in self.events(calendar, &window)? {
+            if event.mirror_key.as_deref() == Some(&mirror.key) {
+                matches += 1;
+                ensure!(
+                    expected.is_some_and(|proof| proof.id == event.remote_id
+                        && event.etag.as_ref() == Some(&proof.etag))
+                        && !event.evidence.altered
+                        && !event.free
+                        && !event.declined,
+                    "A destination marker is duplicated, edited, or missing its proof"
+                );
+                ensure!(
+                    !after
+                        || (event.title == mirror.title
+                            && event.span == mirror.span
+                            && event.mobile_link.is_none()),
+                    "The destination copy differs from the requested private block"
+                );
+            } else if !event.free && !event.declined && event.span.overlaps(&mirror.span) {
+                anyhow::bail!(
+                    "The destination is already occupied. Refresh coverage before continuing"
+                );
+            }
+        }
+        ensure!(
+            matches <= 1 && (!after || matches == 1),
+            "The provider did not confirm exactly one busy block"
+        );
+        Ok(())
+    }
+
     pub fn put(
         &self,
         calendar_id: &str,
@@ -331,8 +409,8 @@ impl Provider {
     ) -> Result<Receipt> {
         ensure!(valid_key(&mirror.key), "Invalid mirror identity");
         ensure!(
-            mirror.mobile_link.as_deref().is_none_or(valid_digest),
-            "Invalid mobile correlation digest"
+            mirror.mobile_link.is_none(),
+            "Private markers cannot use visible notes"
         );
         ensure!(
             TITLES.contains(&mirror.title.as_str()),
@@ -342,10 +420,18 @@ impl Provider {
         if let Some(receipt) = previous {
             http::check_receipt(receipt)?;
         }
-        match self.kind {
+        let protected = mirror.key.starts_with("scs2-");
+        if protected {
+            self.verify_gap(calendar_id, mirror, previous, false)?;
+        }
+        let receipt = match self.kind {
             ProviderKind::Icloud => caldav::put(&self.api, calendar_id, mirror, previous),
             kind => cloud::put(&self.api, kind, calendar_id, mirror, previous),
+        }?;
+        if protected {
+            self.verify_gap(calendar_id, mirror, Some(&receipt), true)?;
         }
+        Ok(receipt)
     }
 
     /// Downgrade an existing owned title using its current remote interval.
@@ -358,10 +444,23 @@ impl Provider {
     ) -> Result<Option<Receipt>> {
         ensure!(valid_key(key), "Invalid mirror identity");
         http::check_receipt(previous)?;
-        match self.kind {
+        let changed = match self.kind {
             ProviderKind::Icloud => caldav::redact(&self.api, calendar_id, key, previous),
             kind => cloud::redact(&self.api, kind, calendar_id, key, previous),
+        }?;
+        if key.starts_with("scs2-")
+            && let Some(proof) = changed.as_ref()
+        {
+            ensure!(
+                self.lookup_owned(calendar_id, key, Some(proof))?
+                    .is_some_and(|row| row.title == "Busy"
+                        && !row.evidence.altered
+                        && !row.free
+                        && row.etag.as_ref() == Some(&proof.etag)),
+                "The destination did not confirm private availability"
+            );
         }
+        Ok(changed)
     }
 
     pub fn remove(&self, calendar_id: &str, key: &str, previous: &Receipt) -> Result<()> {
@@ -370,7 +469,16 @@ impl Provider {
         match self.kind {
             ProviderKind::Icloud => caldav::remove(&self.api, calendar_id, key, previous),
             kind => cloud::remove(&self.api, kind, calendar_id, key, previous),
+        }?;
+        if key.starts_with("scs2-") {
+            ensure!(
+                self.lookup_owned(calendar_id, key, Some(previous))?
+                    .is_none()
+                    && self.lookup_owned(calendar_id, key, None)?.is_none(),
+                "Retirement needs independent readback"
+            );
         }
+        Ok(())
     }
 
     /// Rename an original after checking its current calendar, ownership, revision and event shape.

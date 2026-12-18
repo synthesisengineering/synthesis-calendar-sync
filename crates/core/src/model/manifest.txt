@@ -1,0 +1,3 @@
+calendar-lite-v1
+Apache-2.0
+929d4e868493c465ce2cf9364196fa4a3cb021d893c84cdb9483ec8f92bc02b4

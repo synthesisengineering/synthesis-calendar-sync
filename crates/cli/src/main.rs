@@ -6,17 +6,22 @@ mod local_workers;
 #[cfg(target_os = "macos")]
 mod mac;
 mod migration;
+mod my_agenda;
+mod owner;
+#[cfg(any(test, target_os = "macos"))]
+mod paired_health;
+#[cfg(target_os = "macos")]
+mod paired_settings;
+#[cfg(any(test, target_os = "macos"))]
+mod paired_snapshot;
 mod pilot;
 mod portable;
+mod review;
 mod service;
 mod store;
 
 use anyhow::{Context, Result, ensure};
-use calendar_sync_core::{
-    Category, Endpoint, Policy, Route,
-    model::{MODELS, Model},
-    sample::demo,
-};
+use calendar_sync_core::{Category, Endpoint, Policy, Route, sample::demo};
 use calendar_sync_providers::{Account, BUILD_MODE, BuildMode, Provider, ProviderKind};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 pub(crate) use portable::{import_config, portable_config};
@@ -33,7 +38,7 @@ use store::Store;
 #[command(
     name = "synthesis-calendar-sync",
     version,
-    about = "See your availability on every calendar. Start with 'demo'."
+    about = "Synthesis Calendar. See your availability on every calendar. Start with 'demo'."
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -45,6 +50,13 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Review and change the two-Mac worker's calendars and private directions.
+    #[cfg(target_os = "macos")]
+    PairedSettings {
+        /// Read a JSON object from standard input for changes. Use show for the current choices.
+        #[arg(value_parser=["show","preview","approve","cancel","sign-in","review","classify","agenda","pause-writes","preview-batch","approve-batch"])]
+        action: String,
+    },
     /// Read selected calendars already on this Mac without adding accounts or routes.
     #[cfg(target_os = "macos")]
     Mac {
@@ -66,6 +78,8 @@ enum Command {
         #[command(subcommand)]
         action: migration::Command,
     },
+    /// Filtered read-only My Agenda action or isolated local calendar export. Disabled by default.
+    MyAgenda(my_agenda::Options),
     /// Owner's calendar with verified availability copies grouped under their originals.
     Agenda {
         #[arg(long)]
@@ -74,6 +88,18 @@ enum Command {
         days: u64,
         #[arg(long)]
         sample: bool,
+        /// Show the five invented commitments and their shared coverage.
+        #[arg(long, conflicts_with = "sample")]
+        story: bool,
+        #[arg(long, hide=true, conflicts_with_all=["sample","story"])]
+        track_changes: bool,
+    },
+    /// Record the owner's decision for one verified ambiguous occurrence.
+    Resolve,
+    /// Review one standalone calendar action on stdin and commit only its exact preview.
+    OwnerAction {
+        #[arg(long)]
+        confirm: bool,
     },
     /// Rename one writable original. Supply the new title on standard input.
     EditTitle {
@@ -107,6 +133,10 @@ enum Command {
     /// Show connected accounts, routes and last synchronization.
     Status,
     Accounts,
+    /// Renew access for the same verified calendar owner.
+    Reconnect {
+        account: String,
+    },
     /// Connect a Google, Outlook or iCloud account and store credentials in the OS vault.
     Connect {
         #[arg(value_enum)]
@@ -176,9 +206,22 @@ enum Command {
 #[derive(Subcommand)]
 enum ModelCommand {
     Status,
-    /// Download a supported local model using the Ollama service on this computer.
+    /// Obtain one verified segment. Partial downloads never activate automatically.
+    Fetch,
+    /// Remove downloaded model files. Calendar records are never removed.
+    ClearDownload,
+    #[command(hide = true)]
+    LocalInference,
+    #[command(hide = true)]
+    Infer,
+    #[command(hide = true)]
+    ExternalInference,
+    Pause,
+    Resume,
+    Remove,
+    /// Install the bundled offline classifier.
     Setup {
-        #[arg(long, default_value = "qwen2.5:1.5b")]
+        #[arg(long, default_value = "calendar-lite")]
         model: String,
     },
 }
@@ -335,20 +378,21 @@ fn connect(
         "Reader verification is an optional Microsoft work/school permission"
     );
     let vault = s.vault(&account)?;
-    match provider {
+    let identity = match provider {
         ProviderKind::Icloud => {
             let apple = user.context("Enter the Apple account email with --username")?;
             let pass = secret(stdin, true)?.context("An app-specific password is required")?;
             calendar_sync_providers::connect_icloud(&vault, &apple, &pass)?;
+            apple
         }
         _ => {
             let default_id = match provider {
                 ProviderKind::Google => option_env!("SCS_GOOGLE_CLIENT_ID"),
                 _ => option_env!("SCS_MICROSOFT_CLIENT_ID"),
             };
-            let id=client.as_deref().or(default_id).filter(|s|!s.is_empty()).context("This build needs a desktop OAuth client ID. Supply --client-id from your organization's app registration.")?;
+            let id=client.as_deref().or(default_id).filter(|s|!s.is_empty()).context("This build has no provider registration. Use a supported device account or a publisher-configured build.")?;
             let private = secret(stdin, false)?;
-            calendar_sync_providers::connect_oauth(
+            calendar_sync_providers::connect_viewer(
                 &vault,
                 id,
                 private
@@ -356,16 +400,17 @@ fn connect(
                     .or(option_env!("SCS_GOOGLE_DESKTOP_SECRET")
                         .filter(|_| provider == ProviderKind::Google)),
                 verify_readers,
-                migration::observing(s)?,
                 open_auth_browser,
-            )?;
+            )?
         }
-    }
+    };
     if let Err(e) = s.add_account(&account) {
         let _ = calendar_sync_providers::disconnect(&vault);
         return Err(e);
     }
-    Ok(json!({"account":account_value(&account),"observation":migration::observing(s)?}))
+    Ok(
+        json!({"account":account_value(&account),"identity":identity,"observation":migration::observing(s)?}),
+    )
 }
 
 fn set_observation(store: &Store, observe: bool) -> Result<()> {
@@ -571,7 +616,14 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         Command::Agenda {
             from,
             days,
+            story: true,
+            ..
+        } => return agenda::story(from.unwrap_or(agenda::example_day()), days),
+        Command::Agenda {
+            from,
+            days,
             sample: true,
+            ..
         } => {
             return agenda::invented(
                 from.unwrap_or(chrono::NaiveDate::from_ymd_opt(2027, 3, 16).unwrap()),
@@ -585,6 +637,18 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             google_view,
         } => {
             if google_audience.is_none() && google_view.is_none() {
+                if fresh {
+                    let profile = match dir.as_ref() {
+                        Some(path) => path.to_path_buf(),
+                        None => {
+                            directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
+                                .context("Could not locate the user data directory")?
+                                .data_local_dir()
+                                .to_path_buf()
+                        }
+                    };
+                    calendar_sync_core::model::Model::profile(&profile)?;
+                }
                 return demo(&scenario, fresh);
             }
             ensure!(
@@ -613,15 +677,7 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             }
             return Ok(data);
         }
-        Command::Model { command } => {
-            if let ModelCommand::Setup { model } = command {
-                Model::setup(&model)?;
-            }
-            let m = Model::discover()?;
-            return Ok(
-                json!({"available":m.name.is_some(),"model":m.name,"digest":m.digest,"supported":MODELS,"inference":"local"}),
-            );
-        }
+        Command::Model { command } => return service::model(dir.as_deref(), command),
         _ => {}
     }
     ensure!(
@@ -630,8 +686,8 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             || dir.is_some(),
         "Use --data-dir with a dedicated physical pilot profile"
     );
-    #[cfg(target_os = "macos")]
-    let native_profile = dir.is_none() && BUILD_MODE == BuildMode::Standard;
+    let native_profile =
+        cfg!(target_os = "macos") && dir.is_none() && BUILD_MODE == BuildMode::Standard;
     let dir = match dir {
         Some(d) => d,
         None => directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
@@ -639,6 +695,15 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             .data_local_dir()
             .to_path_buf(),
     };
+    calendar_sync_core::model::Model::profile(&dir)?;
+    #[cfg(target_os = "macos")]
+    if let Command::PairedSettings { action } = command {
+        ensure!(
+            native_profile,
+            "Paired settings are available only in the installed profile"
+        );
+        return paired_settings::run(&dir, &action);
+    }
     // Registration belongs to the OS. A missing or unreadable calendar
     // database must not prevent a user from stopping the background job.
     if let Command::Service { command } = command {
@@ -663,6 +728,9 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
     if matches!(
         &command,
         Command::Connect { .. }
+            | Command::OwnerAction { .. }
+            | Command::Resolve
+            | Command::Reconnect { .. }
             | Command::Disconnect { .. }
             | Command::AuthorizeReaders { .. }
             | Command::AuthorizeWrites { .. }
@@ -676,6 +744,12 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             #[cfg(target_os = "macos")]
             let local = if native_profile {
                 local_workers::reports(&dir, chrono::Utc::now().timestamp())
+            } else if BUILD_MODE == BuildMode::Standard {
+                // An explicit profile can supply its own isolated pair. Never
+                // fall back to reports from the signed-in user's installation.
+                paired_health::report(&dir, chrono::Utc::now().timestamp())
+                    .into_iter()
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -690,11 +764,35 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         Command::Accounts => {
             Ok(json!({"accounts":s.accounts()?.iter().map(account_value).collect::<Vec<_>>()}))
         }
+        Command::MyAgenda(options) => my_agenda::run(&s, native_profile, options),
+        Command::Agenda {
+            from,
+            days,
+            track_changes: true,
+            ..
+        } => agenda::refresh(
+            &s,
+            from.unwrap_or_else(|| chrono::Local::now().date_naive()),
+            days,
+        ),
         Command::Agenda { from, days, .. } => agenda::read(
             &s,
             from.unwrap_or_else(|| chrono::Local::now().date_naive()),
             days,
         ),
+        Command::Resolve => review::resolve(&s),
+        Command::OwnerAction { confirm } => {
+            ensure!(
+                BUILD_MODE == BuildMode::Standard,
+                "The standalone editor requires a standard calendar profile."
+            );
+            ensure!(
+                !s.dir.join("paired-live").try_exists()?,
+                "Choose the enrolled calendar in this app to edit on a paired Mac."
+            );
+            require_original_edit(&s)?;
+            owner::run(&s, confirm)
+        }
         Command::EditTitle {
             calendar,
             event,
@@ -712,7 +810,7 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             secret_stdin,
             verify_readers,
         } => {
-            let _lock = s.lock()?;
+            let _account_guard = s.account_lock()?;
             connect(
                 &s,
                 provider,
@@ -723,7 +821,32 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
                 verify_readers,
             )
         }
+        Command::Reconnect { account } => {
+            let _account_guard = s.account_lock()?;
+            let principal = s.provider_account(&account)?;
+            let observing = migration::observing(&s)?;
+            let identity = calendar_sync_providers::reconnect_calendar(
+                &principal,
+                observing,
+                open_auth_browser,
+                || {
+                    let lock = s.lock()?;
+                    let current = s.provider_account(&account)?;
+                    ensure!(
+                        current.id == principal.id
+                            && current.provider == principal.provider
+                            && observing == migration::observing(&s)?,
+                        "Account or access changed. No reconnection was saved."
+                    );
+                    Ok(lock)
+                },
+            )?;
+            Ok(
+                json!({"account":account_value(&s.account(&account)?),"identity":identity,"reconnected":true}),
+            )
+        }
         Command::AuthorizeReaders { account } => {
+            let _account_guard = s.account_lock()?;
             let _lock = s.lock()?;
             calendar_sync_providers::authorize_readers(
                 &s.provider_account(&account)?,
@@ -733,6 +856,7 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             Ok(json!({"account":account,"reader_verification":true}))
         }
         Command::AuthorizeWrites { account } => {
+            let _account_guard = s.account_lock()?;
             let _lock = s.lock()?;
             ensure!(
                 !migration::observing(&s)?,
@@ -745,6 +869,7 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             Ok(json!({"account":account,"event_write_access":true}))
         }
         Command::Disconnect { account } => {
+            let _account_guard = s.account_lock()?;
             let _lock = s.lock()?;
             ensure!(
                 !s.routes()?
@@ -752,9 +877,11 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
                     .any(|r| r.from.account == account || r.to.account == account),
                 "Remove this account's routes first"
             );
-            calendar_sync_providers::disconnect(&s.provider_account(&account)?)?;
+            let provider = s.provider_account(&account)?;
+            let (_agenda_guard, modified) = my_agenda::disconnect(&s, &account)?;
+            calendar_sync_providers::disconnect(&provider)?;
             s.forget_account(&account)?;
-            Ok(json!({"disconnected":account}))
+            Ok(json!({"disconnected":account,"modified_agenda":modified}))
         }
         Command::Route { command } => config(&s, command),
         Command::Preview { route, viewer } => engine::preview(&s, route.as_deref(), viewer),
@@ -779,9 +906,9 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             publish_config(&s)?;
             route_value(&s, &r)
         }
-        Command::Sync { route } => engine::sync(&s, route.as_deref()),
+        Command::Sync { route } => sync_pass(&s, route.as_deref()),
         Command::Watch { interval } => loop {
-            match engine::sync(&s, None) {
+            match sync_pass(&s, None) {
                 Ok(value) => println!("{value}"),
                 Err(_) => eprintln!("Sync could not complete. See route status for details."),
             }
@@ -791,11 +918,37 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         _ => unreachable!(),
     }
 }
+fn sync_pass(s: &Store, route: Option<&str>) -> Result<Value> {
+    let mut result = engine::sync(s, route);
+    let settled = result.as_ref().is_ok_and(|x| {
+        x["errors"].as_array().is_some_and(Vec::is_empty)
+            && x.get("authority_unavailable").is_none()
+    });
+    let outcome = my_agenda::scheduled(s, "connected", settled);
+    if let Ok(report) = &mut result {
+        match outcome {
+            Ok(status) if status["enabled"] == true || status["review"] == true => {
+                report["agenda"] = status
+            }
+            Err(_) => report["agenda"] = json!({"review":true}),
+            _ => {}
+        }
+    }
+    result
+}
 fn print_human(value: &Value) {
     if migration::print_human(value) {
         return;
     }
     if let Some(items) = value["items"].as_array() {
+        if value["complete"] == false {
+            println!("Incomplete agenda. Review uncertain entries before booking.");
+        }
+        if let (Some(missing), Some(excluded)) =
+            (value["unresolved"].as_u64(), value["omitted"].as_u64())
+        {
+            println!("{missing} unresolved · {excluded} omitted");
+        }
         for event in items {
             println!(
                 "{} – {}   {}  [{}]",
@@ -821,6 +974,9 @@ fn print_human(value: &Value) {
                     error["error"].as_str().unwrap_or("Read failed")
                 );
             }
+        }
+        if let Some(token) = value["approval"].as_str() {
+            println!("Review token · {token}");
         }
         if items.is_empty() {
             println!("No events visible in this interval.");

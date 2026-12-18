@@ -61,7 +61,7 @@ FORMULA = Template("""class SynthesisCalendarSync < Formula
     cli = "synthesis-calendar-sync"
     gui = "#{cli}-desktop"
     if OS.mac?
-      app = "Synthesis Calendar Sync.app"
+      app = "Synthesis Calendar.app"
       system "/usr/bin/ditto", "-x", "-k", Dir["*.zip"].fetch(0), "unpacked"
       prefix.install buildpath/"unpacked"/app
       bin.install_symlink [prefix/app/"Contents/MacOS"/cli, prefix/app/"Contents/MacOS"/gui]
@@ -83,7 +83,7 @@ FORMULA = Template("""class SynthesisCalendarSync < Formula
     assert_includes titles, "May book over — focus time"
     assert_predicate bin/"synthesis-calendar-sync-desktop", :executable?
     if OS.mac?
-      system "/usr/bin/codesign", "--verify", "--deep", "--strict", prefix/"Synthesis Calendar Sync.app"
+      system "/usr/bin/codesign", "--verify", "--deep", "--strict", prefix/"Synthesis Calendar.app"
     else
       assert_predicate share/"applications/org.synthesiswork.CalendarSync.desktop", :file?
       assert_predicate share/"icons/hicolor/256x256/apps/org.synthesiswork.CalendarSync.png", :file?
@@ -108,7 +108,7 @@ def release_hashes(manifest):
 
 def check_payload(path):
     if path.suffix == ".zip":
-        contents = "Synthesis Calendar Sync.app/Contents/"
+        contents = "Synthesis Calendar.app/Contents/"
         required = {
             contents + "Info.plist",
             contents + "MacOS/" + PRODUCT,

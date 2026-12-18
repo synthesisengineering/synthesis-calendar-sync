@@ -7,24 +7,37 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "macos")]
+#[path = "owner_client.rs"]
+mod owner_client;
+
 #[derive(Clone)]
 pub struct Client {
     binary: PathBuf,
+    launch: crate::upgrade::Launch,
     pub data_dir: Option<PathBuf>,
 }
 
 impl Client {
     pub fn installed(data_dir: Option<PathBuf>) -> Result<Self, String> {
         let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut binary = executable;
+        let mut binary = executable.clone();
         binary.set_file_name(format!(
             "synthesis-calendar-sync{}",
             std::env::consts::EXE_SUFFIX
         ));
         if !binary.is_file() {
-            return Err("The Calendar Sync command is missing from this installation. Reinstall the package that contains both applications.".into());
+            return Err("The Synthesis Calendar command is missing from this installation. Reinstall the package that contains both applications.".into());
         }
-        Ok(Self { binary, data_dir })
+        let launch = crate::upgrade::Launch::record(&executable, &binary)?;
+        Ok(Self {
+            binary,
+            data_dir,
+            launch,
+        })
+    }
+    pub fn replaced(&self) -> bool {
+        self.launch.changed()
     }
 
     pub fn execute(
@@ -32,8 +45,32 @@ impl Client {
         args: Vec<String>,
         secret: Option<Zeroizing<String>>,
     ) -> Result<Value, String> {
+        if self.replaced() {
+            return Err(crate::upgrade::CHANGED.into());
+        }
+        if args.first().is_some_and(|a| a == "owner-action")
+            && (secret.is_none() || !(args.len() == 1 || args.len() == 2 && args[1] == "--confirm"))
+        {
+            return Err("Invalid standalone editor request.".into());
+        }
+        if args.first().is_some_and(|a| a == "owner-event") {
+            #[cfg(target_os = "macos")]
+            if args.len() == 1
+                && self.data_dir.is_none()
+                && let Some(request) = secret
+            {
+                return owner_client::submit(&self.binary, &request);
+            }
+            return Err("Open the installed paired Mac calendar to make changes.".into());
+        }
         // Never echo external diagnostics from a request that could contain a pairing key.
         let private_failure = match args.as_slice() {
+            [action] if action == "owner-action" => {
+                Some("Could not verify this draft. Check the account and refresh.")
+            }
+            [action, flag] if action == "owner-action" && flag == "--confirm" => {
+                Some("No confirmation. Check the original calendar before acting.")
+            }
             [group, action, ..] if group == "coordination" => match action.as_str() {
                 "google-join" => Some(
                     "Pairing failed. Check the code and the signed-in Google account, then try again.",
@@ -69,7 +106,7 @@ impl Client {
             .stderr(Stdio::piped());
         let mut child = command
             .spawn()
-            .map_err(|error| format!("Could not open the Calendar Sync command: {error}"))?;
+            .map_err(|error| format!("Could not open the Synthesis Calendar command: {error}"))?;
         if let Some(secret) = secret {
             let mut pipe = child
                 .stdin
@@ -78,7 +115,7 @@ impl Client {
             pipe.write_all(secret.as_bytes())
                 .and_then(|()| pipe.write_all(b"\n"))
                 .map_err(|error| {
-                    format!("Could not pass private input to Calendar Sync: {error}")
+                    format!("Could not pass private input to Synthesis Calendar: {error}")
                 })?;
         }
         let output = child
@@ -111,7 +148,7 @@ impl Client {
                 message
             };
             return Err(if message.is_empty() {
-                format!("Calendar Sync exited with {}.", output.status)
+                format!("Synthesis Calendar exited with {}.", output.status)
             } else {
                 message.chars().take(1500).collect()
             });
@@ -126,10 +163,12 @@ pub enum Job {
     DeviceCalendars,
     Agenda(String),
     Rename,
+    OwnerEvent,
     Demo,
     Status,
     Model,
     SetupModel,
+    ModelTransfer,
     Service,
     Connect,
     AuthorizeReaders(String),
@@ -156,6 +195,9 @@ pub enum Job {
     DeviceChange,
     DeviceGoogleSignIn,
     DevicePairCode,
+    PairedSettings,
+    PairedReview(String),
+    Projection(String),
 }
 
 pub struct Reply {

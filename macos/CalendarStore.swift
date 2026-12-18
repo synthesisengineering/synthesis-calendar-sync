@@ -33,11 +33,11 @@ struct Snapshot {
     var destinationEvents = [String: EKEvent]()
 }
 
-private func calendarKey(_ cal: EKCalendar) -> String {
+func calendarKey(_ cal: EKCalendar) -> String {
     String(hash(cal.source.sourceIdentifier + "\u{0}" + cal.calendarIdentifier).prefix(32))
 }
 
-private func displayKey(_ cal: EKCalendar) -> String {
+func displayKey(_ cal: EKCalendar) -> String {
     hash(cal.source.title + "\u{0}" + cal.title)
 }
 
@@ -73,19 +73,24 @@ final class Reader {
     let begin: Date
     let end: Date
     private var imported: Imported?
+    private var pairedTarget = false
 
-    init(route: Route, now: Int64) throws {
+    func acceptPrimary(_ originals: [Original], held: [String], count: Int) throws {
+        guard route.connector == nil, count > 0, count >= originals.count + held.count,
+              originals.allSatisfy({ $0.key.count == 64 && $0.period.end > now &&
+                  $0.period.start < Int64(end.timeIntervalSince1970) }) else { throw Stop.incomplete }
+        imported = Imported(rows: originals, held: held, sourceCount: count, copies: 0,
+                            inactive: 0, review: 0, covered: 0, applied: [])
+        pairedTarget = true
+    }
+
+    init(route: Route, now: Int64, zone: TimeZone) throws {
         self.route = route
         self.now = now
-        guard let zone = TimeZone(identifier: route.zone), route.zone == TimeZone.current.identifier,
-              route.device == hash(ProcessInfo.processInfo.hostName),
-              route.source != route.destination, route.source.count == 32, route.destination.count == 32 else {
-            throw Stop.configuration
-        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         begin = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(now)))
-        guard let limit = calendar.date(byAdding: .day, value: 30, to: begin) else { throw Stop.configuration }
+        guard let limit = calendar.date(byAdding: .day, value: 30, to: begin) else { throw Stop.dateRange }
         end = limit
     }
 
@@ -124,7 +129,7 @@ final class Reader {
         let to = list.filter { calendarKey($0) == route.destination && displayKey($0) == route.destinationName }
         guard to.count == 1, let target = to.first, target.allowsContentModifications,
               !target.isSubscribed, target.type == .calDAV else { throw Stop.identity }
-        if route.connector != nil { return (nil, target) }
+        if route.connector != nil || pairedTarget { return (nil, target) }
         guard from.count == 1, let source = from.first, source.type == .calDAV,
               source.source.sourceIdentifier != target.source.sourceIdentifier else {
             throw Stop.identity

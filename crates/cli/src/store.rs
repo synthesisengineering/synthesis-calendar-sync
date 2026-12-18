@@ -44,6 +44,15 @@ impl Store {
          CREATE TABLE IF NOT EXISTS account_proofs(account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,digest TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS routes(id TEXT PRIMARY KEY,value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS tracked(route TEXT NOT NULL REFERENCES routes(id) ON DELETE CASCADE,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(route,key));
+         CREATE TABLE IF NOT EXISTS retirement_previews(
+            route TEXT PRIMARY KEY REFERENCES routes(id) ON DELETE CASCADE,
+            digest TEXT NOT NULL,expires INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS source_proofs(
+            route TEXT NOT NULL REFERENCES routes(id) ON DELETE CASCADE,
+            key TEXT NOT NULL,remote TEXT NOT NULL,missing_since INTEGER,PRIMARY KEY(route,key));
+         CREATE TABLE IF NOT EXISTS coexistence(
+            route TEXT NOT NULL REFERENCES routes(id) ON DELETE CASCADE,
+            digest TEXT NOT NULL,PRIMARY KEY(route,digest));
          CREATE TABLE IF NOT EXISTS health(route TEXT PRIMARY KEY REFERENCES routes(id) ON DELETE CASCADE,value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS previews(route TEXT PRIMARY KEY REFERENCES routes(id) ON DELETE CASCADE,token TEXT NOT NULL,digest TEXT NOT NULL,expires INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -59,12 +68,20 @@ impl Store {
         &self.db
     }
     pub fn lock(&self) -> Result<File> {
+        self.operation_lock("sync.lock")
+    }
+    // Browser consent may take minutes. Serialize setup separately so it
+    // cannot starve an already authorized calendar's scheduled pass.
+    pub fn account_lock(&self) -> Result<File> {
+        self.operation_lock("accounts.lock")
+    }
+    fn operation_lock(&self, name: &str) -> Result<File> {
         let f = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.dir.join("sync.lock"))?;
+            .open(self.dir.join(name))?;
         FileExt::try_lock_exclusive(&f)
             .context("Another update is running. Retry when it finishes.")?;
         Ok(f)
@@ -207,7 +224,41 @@ impl Store {
              params![route,t.mirror.key,serde_json::to_string(t)?])?;
         Ok(())
     }
+    pub fn note_origin(&self, route: &str, key: &str, remote: &str) -> Result<()> {
+        self.db.execute("INSERT INTO source_proofs VALUES(?1,?2,?3,NULL) ON CONFLICT(route,key) DO UPDATE SET remote=excluded.remote,missing_since=NULL",params![route,key,remote])?;
+        Ok(())
+    }
+    /// Never infer absence from a single successful listing. The source must
+    /// remain absent across independent completed scans and a direct lookup.
+    pub fn missing_origin(&self, route: &str, key: &str, now: i64) -> Result<Option<String>> {
+        self.db.execute("UPDATE source_proofs SET missing_since=COALESCE(missing_since,?3) WHERE route=?1 AND key=?2",params![route,key,now])?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT remote FROM source_proofs WHERE route=?1 AND key=?2 AND missing_since<=?3",
+                params![route, key, now - 60],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+    pub fn observe_copy(&self, route: &str, digest: &str, preview: bool) -> Result<bool> {
+        if preview {
+            self.db.execute(
+                "INSERT OR IGNORE INTO coexistence VALUES(?1,?2)",
+                params![route, digest],
+            )?;
+        }
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coexistence WHERE route=?1 AND digest=?2)",
+            params![route, digest],
+            |row| row.get(0),
+        )?)
+    }
     pub fn forget(&self, route: &str, key: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM source_proofs WHERE route=?1 AND key=?2",
+            params![route, key],
+        )?;
         self.db.execute(
             "DELETE FROM tracked WHERE route=?1 AND key=?2",
             params![route, key],

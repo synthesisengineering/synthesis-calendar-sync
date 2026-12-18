@@ -121,6 +121,8 @@ fn project(
                 Endpoint::parse(destination)?,
                 policy.clone(),
             )?;
+            // The two simulated passes must refer to the same invented installation.
+            route.marker_seed = Some(crate::safety::MarkerSeed::sample());
             let audience = if destination.starts_with("outlook/") && scenario != "wider" {
                 Audience::Readers(vec!["assistant".into()])
             } else if destination == GOOGLE && scenario != "wider" && approval != "unknown" {
@@ -246,6 +248,10 @@ pub fn source_events(scenario: &str) -> Vec<(&'static str, Event, Category)> {
         .into_iter()
         .map(|(source, id, subject, notes, category, sh, sm, eh, em)| {
             let event = Event {
+                evidence: calendar_sync_providers::Evidence {
+                    manual: id == "hold",
+                    ..Default::default()
+                },
                 id: id.into(),
                 remote_id: id.into(),
                 ical_uid: None,

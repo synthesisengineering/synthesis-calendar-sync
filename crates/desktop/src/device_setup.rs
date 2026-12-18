@@ -118,16 +118,12 @@ pub struct DeviceSetup {
     name: String,
     ssh_host: String,
     local_folder: String,
-    client_id: String,
-    client_secret: Zeroizing<String>,
     incoming_code: Zeroizing<String>,
     pair_code: PairCode,
 }
 
 impl DeviceSetup {
     pub fn clear_private_fields(&mut self) {
-        self.client_id.clear();
-        self.client_secret.zeroize();
         self.incoming_code.zeroize();
         self.pair_code = PairCode::Hidden;
     }
@@ -154,8 +150,8 @@ impl DeviceSetup {
         card()
             .show(ui, |ui| {
                 ui.strong("Google sign-in");
-                muted(ui, "Sign in again with the Google account that owns this device group. Calendar Sync uses the saved application registration.");
-                ui.add_enabled_ui(!changing, |ui| self.authorization(ui, "Reconnect Google")).inner
+                muted(ui, "Sign in again with the Google account that owns this device group. Synthesis Calendar uses the saved application registration.");
+                ui.add_enabled_ui(!changing, |ui| Self::authorization(ui, "Reconnect Google", true)).inner
             })
             .inner
     }
@@ -242,7 +238,11 @@ impl DeviceSetup {
                     "Sign in on your home computer, then create the private document and pair your other computers."
                 },
             );
-            return self.authorization(ui, "Sign in with Google");
+            return Self::authorization(
+                ui,
+                "Sign in with Google",
+                crate::standalone::google_registered(),
+            );
         }
 
         input(
@@ -290,44 +290,21 @@ impl DeviceSetup {
         None
     }
 
-    fn authorization(&mut self, ui: &mut Ui, button: &str) -> Option<Request> {
-        ui.collapsing(
-            "Use an organization’s Google application registration",
-            |ui| {
-                input(
-                    ui,
-                    "Desktop application client ID",
-                    &mut self.client_id,
-                    "Google desktop OAuth client ID",
-                    false,
-                );
-                input(
-                    ui,
-                    "Desktop client secret",
-                    &mut self.client_secret,
-                    "If required by this registration",
-                    true,
-                );
-            },
-        );
-        if !primary(ui, button, true) {
+    fn authorization(ui: &mut Ui, button: &str, configured: bool) -> Option<Request> {
+        if !configured {
+            muted(
+                ui,
+                "The publisher hasn’t enabled new Google pairing in this build. You can use one computer without pairing or install a version with Google pairing enabled.",
+            );
             return None;
         }
-        let mut request = Request::new(
-            Job::DeviceGoogleSignIn,
-            "Waiting for Google device-coordination consent",
-            &["coordination", "google-sign-in"],
-        );
-        if !self.client_id.trim().is_empty() {
-            request
-                .args
-                .extend(words(&["--client-id", self.client_id.trim()]));
-        }
-        if !self.client_secret.is_empty() {
-            request.args.push("--secret-stdin".into());
-            request.private_input = Some(std::mem::take(&mut self.client_secret));
-        }
-        Some(request)
+        primary(ui, button, true).then(|| {
+            Request::new(
+                Job::DeviceGoogleSignIn,
+                "Waiting for Google device-coordination consent",
+                &["coordination", "google-sign-in"],
+            )
+        })
     }
 
     fn address_ui(&mut self, ui: &mut Ui) -> Option<Request> {

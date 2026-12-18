@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -20,16 +19,6 @@ enum Tab {
     Migration,
     Devices,
     Health,
-}
-
-#[derive(Default)]
-struct AccountForm {
-    provider: usize,
-    name: String,
-    client_id: String,
-    username: String,
-    secret: String,
-    verify_readers: bool,
 }
 
 #[derive(Default)]
@@ -78,7 +67,7 @@ impl RulesForm {
         if self.guidance {
             muted(
                 ui,
-                "Enter the provider identities of everyone permitted to read titles, separated by commas. Calendar Sync checks the destination’s actual readers before sharing either detail.",
+                "Enter the provider identities of everyone permitted to read titles, separated by commas. Synthesis Calendar checks the destination’s actual readers before sharing either detail.",
             );
             input(
                 ui,
@@ -152,12 +141,12 @@ pub struct Desktop {
     isolated_demo: bool,
     details: bool,
     status: Value,
+    paired_editor: crate::paired_settings::Editor,
     last_refresh: Instant,
     model: Value,
-    setup_model: String,
     service: Value,
     calendars: BTreeMap<String, Value>,
-    account: AccountForm,
+    setup: crate::standalone::Setup,
     reader_consent: Option<String>,
     route: RouteForm,
     mesh_mode: bool,
@@ -184,17 +173,27 @@ impl Desktop {
         view::style(ctx);
         let mut worker = Worker::new(options.data_dir);
         let isolated_demo = matches!(options.view, StartView::GoogleDemo);
-        worker.start(
-            ctx,
-            Job::Demo,
-            "Opening invented calendars",
-            if isolated_demo {
-                options.google.args()
-            } else {
-                words(&["demo"])
-            },
-            None,
-        );
+        if isolated_demo || matches!(options.view, StartView::Assistant) {
+            worker.start(
+                ctx,
+                Job::Demo,
+                "Opening examples",
+                if isolated_demo {
+                    options.google.args()
+                } else {
+                    words(&["demo"])
+                },
+                None,
+            );
+        }
+        // Automated screenshots and smoke tests must never open a personal agenda.
+        let sample_capture = options.smoke_test || options.screenshot.is_some();
+        let mut agenda = Agenda::default();
+        if sample_capture {
+            agenda.switch(true);
+        } else if !isolated_demo {
+            agenda.display_options(ctx);
+        }
         if !isolated_demo {
             worker.start(
                 ctx,
@@ -232,10 +231,10 @@ impl Desktop {
                 StartView::Routes => Tab::Routes,
                 StartView::Health => Tab::Health,
             },
-            agenda: Agenda::default(),
+            agenda,
             migration: Migration::new(options.view),
             devices: Devices::default(),
-            initial_status: true,
+            initial_status: !sample_capture,
             demo: Vec::new(),
             demo_finished: false,
             demo_scenario: "normal".into(),
@@ -243,12 +242,12 @@ impl Desktop {
             isolated_demo,
             details: false,
             status: Value::Null,
+            paired_editor: Default::default(),
             last_refresh: Instant::now(),
             model: Value::Null,
-            setup_model: "qwen2.5:1.5b".into(),
             service: Value::Null,
             calendars: BTreeMap::new(),
-            account: AccountForm::default(),
+            setup: Default::default(),
             reader_consent: None,
             route: RouteForm::default(),
             mesh_mode: false,
@@ -283,6 +282,22 @@ impl Desktop {
     fn apply_reply(&mut self, ctx: &Context, reply: Reply) {
         if let Job::RetirementPreview(generation) = reply.job {
             self.retirement.accept(generation, reply.value);
+            return;
+        }
+        if let Job::Projection(key) = &reply.job {
+            self.agenda.projection.accept(key, reply.value);
+            return;
+        }
+        if let Job::PairedReview(action) = &reply.job {
+            self.agenda.review_response(action, &reply.value);
+            if self.paired_editor.review.accept(action, reply.value) {
+                self.agenda.refresh();
+                self.refresh(ctx);
+            }
+            return;
+        }
+        if matches!(reply.job, Job::PairedSettings) {
+            self.paired_editor.accept(reply.value);
             return;
         }
         if matches!(reply.job, Job::DeviceStatus) {
@@ -330,6 +345,10 @@ impl Desktop {
             self.agenda.accept(request, reply.value);
             return;
         }
+        if matches!(&reply.job, Job::OwnerEvent) {
+            self.agenda.owner_result(reply.value);
+            return;
+        }
         if let Job::Rename = &reply.job {
             self.agenda.renamed(reply.value);
             return;
@@ -340,8 +359,13 @@ impl Desktop {
         let value = match reply.value {
             Ok(v) => v,
             Err(err) => {
+                if matches!(reply.job, Job::ModelTransfer) {
+                    self.setup.pause_download();
+                }
                 if matches!(reply.job, Job::Status) {
-                    self.status = Value::Null;
+                    if self.initial_status {
+                        self.status = Value::Null;
+                    }
                     if self.startup_retirement.take().is_some() {
                         self.retirement.failed(err.clone());
                     }
@@ -368,12 +392,8 @@ impl Desktop {
                         self.notice = Some((true, error));
                     }
                 }
-                if self.initial_status
-                    && !self.unattended
-                    && self.capture.is_none()
-                    && !list(&value, "accounts").is_empty()
-                {
-                    self.agenda.switch(false);
+                if self.initial_status && !self.agenda.sample {
+                    self.agenda.open_today(&value);
                 }
                 self.initial_status = false;
                 self.status = value;
@@ -381,6 +401,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             Job::DeviceCalendars => unreachable!(),
             Job::Agenda(_)
+            | Job::OwnerEvent
             | Job::Rename
             | Job::MigrationReview(_)
             | Job::MigrationChange(_)
@@ -391,7 +412,14 @@ impl Desktop {
                 self.agenda.refresh();
                 self.refresh(ctx);
             }
-            Job::DeviceStatus | Job::DeviceProfile | Job::DevicePairCode => unreachable!(),
+            Job::Projection(_)
+            | Job::PairedReview(_)
+            | Job::PairedSettings
+            | Job::DeviceStatus
+            | Job::DeviceProfile
+            | Job::DevicePairCode => {
+                unreachable!()
+            }
             job @ (Job::DeviceChange | Job::DeviceGoogleSignIn) => {
                 self.devices.refresh_after_change();
                 self.start(
@@ -413,16 +441,25 @@ impl Desktop {
                     "Device choice recorded.".into()
                 });
             }
+            Job::ModelTransfer => {
+                self.setup
+                    .received(ctx, &mut self.worker, &mut self.model, value);
+            }
             Job::Model => self.model = value,
             Job::SetupModel => {
                 self.model = value;
-                message = Some("Model download finished. Calendar Sync can use supported models on this computer.".into());
+                message = Some("Local model settings updated.".into());
             }
             Job::Service => self.service = value,
             Job::Connect => {
-                message =
-                    Some("Account connected. Discover its calendars to choose a route.".to_owned());
-                self.account = AccountForm::default();
+                self.setup.connected(&value);
+                message = Some(format!(
+                    "Connected {} · review your visible calendars in Accounts.",
+                    field(&value, "identity")
+                ));
+                self.selected = Tab::Calendar;
+                self.agenda.switch(false);
+                self.initial_status = true;
                 self.refresh(ctx);
             }
             Job::AuthorizeReaders(_) => {
@@ -438,7 +475,16 @@ impl Desktop {
                 self.preview = None;
                 self.retirement.clear();
                 self.mesh_calendars.clear();
-                message = Some("Removed. Local settings have been refreshed.".into());
+                self.agenda.projection = Default::default();
+                self.agenda.refresh();
+                message = Some(
+                    if value["modified_agenda"] == true {
+                        "Access revoked. The manually edited export file was left untouched."
+                    } else {
+                        "Removed. Local settings have been refreshed."
+                    }
+                    .into(),
+                );
                 self.refresh(ctx);
             }
             Job::SetPolicy(route) | Job::EditEvent(route) => {
@@ -543,69 +589,144 @@ impl Desktop {
     }
 
     fn header(&mut self, ctx: &Context) {
+        let mut target = None;
         egui::TopBottomPanel::top("header")
             .frame(
                 Frame::new()
-                    .fill(view::PINE)
-                    .inner_margin(Margin::symmetric(24, 13)),
+                    .fill(Color32::WHITE)
+                    .inner_margin(Margin::symmetric(20, 11)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let compact = ui.available_width() < 850.;
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(30., 30.), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(rect, 8., view::PINE);
+                    for k in [0., 1., 2.] {
+                        let y = rect.top() + 8. + k * 6.;
+                        p.line_segment(
+                            [
+                                egui::pos2(rect.left() + 7. + k * 2., y),
+                                egui::pos2(rect.right() - 7. - (2. - k) * 2., y),
+                            ],
+                            egui::Stroke::new(2.6_f32, Color32::WHITE),
+                        );
+                    }
                     ui.label(
-                        RichText::new("Synthesis Calendar Sync")
-                            .color(Color32::WHITE)
-                            .size(19.)
-                            .strong(),
+                        RichText::new(if compact {
+                            "Synthesis"
+                        } else {
+                            "Synthesis Calendar"
+                        })
+                        .size(18.)
+                        .family(view::semibold()),
                     );
-                });
-            });
-        if self.isolated_demo {
-            return;
-        }
-        egui::TopBottomPanel::top("navigation")
-            .frame(
-                Frame::new()
-                    .fill(view::WASH)
-                    .inner_margin(Margin::symmetric(18, 7)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (tab, label) in [
-                        (Tab::Calendar, "Calendar"),
-                        (Tab::Schedule, "Assistant view"),
-                        (Tab::Accounts, "Accounts"),
-                        (Tab::Routes, "Routes"),
-                        (Tab::Migration, "Migration"),
-                        (Tab::Devices, "Sync devices"),
-                        (Tab::Health, "Sync health"),
-                    ] {
-                        if ui.selectable_label(self.selected == tab, label).clicked() {
-                            if self.selected == Tab::Devices && tab != Tab::Devices {
-                                self.devices.clear_private_fields();
-                            }
-                            self.selected = tab;
-                            self.notice = None;
-                            if tab != Tab::Schedule {
-                                self.refresh(ctx);
-                            }
-                            if tab == Tab::Health {
-                                self.start(
-                                    ctx,
-                                    Job::Model,
-                                    "Checking local model",
-                                    &["model", "status"],
-                                );
-                                self.start(
-                                    ctx,
-                                    Job::Service,
-                                    "Checking background startup",
-                                    &["service", "status"],
-                                );
+                    if self.isolated_demo {
+                        return;
+                    }
+                    ui.add_space(if compact { 0. } else { 16. });
+                    if ui
+                        .selectable_label(self.selected == Tab::Calendar, "Calendar")
+                        .clicked()
+                    {
+                        target = Some(Tab::Calendar);
+                    }
+                    if self.agenda.review_header(ui, &self.status, compact) {
+                        target = Some(Tab::Calendar);
+                    }
+                    if !compact
+                        && ui
+                            .selectable_label(self.selected == Tab::Accounts, "Accounts")
+                            .clicked()
+                    {
+                        target = Some(Tab::Accounts);
+                    }
+                    ui.menu_button("Manage", |ui| {
+                        for (tab, label) in [
+                            (Tab::Accounts, "Accounts"),
+                            (Tab::Routes, "Sync directions"),
+                            (Tab::Devices, "Sync devices"),
+                            (Tab::Migration, "Migration"),
+                            (Tab::Health, "Sync health"),
+                        ] {
+                            if ui.selectable_label(self.selected == tab, label).clicked() {
+                                target = Some(tab);
+                                ui.close();
                             }
                         }
-                    }
+                        ui.separator();
+                        if ui.button("Example calendar").clicked() {
+                            self.agenda.switch(true);
+                            target = Some(Tab::Calendar);
+                            ui.close();
+                        }
+                        if ui.button("Assistant view demo").clicked() {
+                            target = Some(Tab::Schedule);
+                            ui.close();
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let pair = crate::health::paired(&self.status);
+                        let good = pair.is_some_and(|v| {
+                            v["state"] == "current" && v["healthy"] == v["directions"]
+                        });
+                        let label = match pair {
+                            Some(_v) if compact => "Sync".to_string(),
+                            Some(v) if good => {
+                                format!("{}  ·  {} in sync", field(v, "primary"), v["healthy"])
+                            }
+                            Some(_) => "Check sync".into(),
+                            None => "Sync health".into(),
+                        };
+                        let color = if good {
+                            view::PINE
+                        } else if pair.is_some() {
+                            Color32::from_rgb(155, 87, 20)
+                        } else {
+                            view::MUTED
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(label).size(13.).color(color))
+                                    .fill(if good { view::WASH } else { view::PAPER }),
+                            )
+                            .on_hover_text(crate::health::summary(&self.status))
+                            .clicked()
+                        {
+                            target = Some(Tab::Health);
+                        }
+                    });
                 });
             });
+        if let Some(tab) = target {
+            if self.selected == Tab::Devices && tab != Tab::Devices {
+                self.devices.clear_private_fields();
+            }
+            self.selected = tab;
+            self.notice = None;
+            if tab == Tab::Schedule {
+                if !self.demo_finished {
+                    self.start(ctx, Job::Demo, "Opening examples", &["demo"]);
+                }
+            } else {
+                self.refresh(ctx);
+            }
+            if tab == Tab::Health {
+                self.start(
+                    ctx,
+                    Job::Model,
+                    "Checking local model",
+                    &["model", "status"],
+                );
+                self.start(
+                    ctx,
+                    Job::Service,
+                    "Checking background startup",
+                    &["service", "status"],
+                );
+            }
+        }
     }
 
     fn samples(&mut self, ui: &mut Ui) {
@@ -798,109 +919,9 @@ impl Desktop {
             });
         }
         ui.add_space(8.);
-        card().show(ui, |ui| {
-            ui.set_max_width(640.);
-            ui.heading(RichText::new("Connect an account").size(22.));
-            ui.horizontal_wrapped(|ui| {
-                for (idx, name) in ["Google", "Outlook", "iCloud"].iter().enumerate() {
-                    if ui
-                        .selectable_label(self.account.provider == idx, *name)
-                        .clicked()
-                        && idx != self.account.provider
-                    {
-                        self.account.secret.zeroize();
-                        self.account.client_id.clear();
-                        self.account.username.clear();
-                        self.account.verify_readers = false;
-                        self.account.provider = idx;
-                    }
-                }
-            });
-            input(
-                ui,
-                "Account name",
-                &mut self.account.name,
-                "For example, Consulting",
-                false,
-            );
-            if self.account.provider == 2 {
-                input(
-                    ui,
-                    "Apple Account email",
-                    &mut self.account.username,
-                    "Email used for iCloud",
-                    false,
-                );
-                input(
-                    ui,
-                    "App-specific password",
-                    &mut self.account.secret,
-                    "Generated in your Apple Account",
-                    true,
-                );
-                ui.hyperlink_to("Manage Apple Account app-specific passwords", "https://account.apple.com/");
-            } else {
-                let google = self.account.provider == 0;
-                let configured = if google { option_env!("SCS_GOOGLE_CLIENT_ID") } else { option_env!("SCS_MICROSOFT_CLIENT_ID") }.is_some_and(|id| !id.is_empty());
-                let registration = |ui: &mut Ui| {
-                    input(ui, "Application client ID", &mut self.account.client_id, "Registered desktop application ID", false);
-                    if google {
-                        input(ui, "Desktop client secret", &mut self.account.secret, "From the Google desktop OAuth client", true);
-                    }
-                };
-                if configured {
-                    ui.collapsing("Use a different application registration", registration);
-                } else {
-                    muted(ui, "This build uses your organization’s application registration. Enter its desktop client ID to sign in.");
-                    let mut registration = registration;
-                    registration(ui);
-                }
-                muted(ui, "Continue in your browser to authorize calendar access.");
-                if self.account.provider == 1 {
-                    ui.checkbox(&mut self.account.verify_readers, "Verify named coworkers for booking guidance");
-                    muted(ui, "Work or school accounts can grant directory access to identify title readers. Busy-only routes work with calendar access alone.");
-                }
-            }
-            let name = self.account.name.trim();
-            let valid_name = !name.is_empty() && name.chars().count() <= 80 && !name.contains('/') && !name.chars().any(char::is_control);
-            if !name.is_empty() && !valid_name {
-                muted(ui, "Use up to 80 characters with no slash or control character.");
-            }
-            let ready = valid_name
-                && if self.account.provider == 2 {
-                    !self.account.username.trim().is_empty() && !self.account.secret.is_empty()
-                } else {
-                    true
-                };
-            if primary(
-                ui,
-                if self.account.provider == 2 {
-                    "Connect to iCloud"
-                } else {
-                    "Continue to sign in"
-                },
-                ready && !self.worker.pending.contains_key(&Job::Connect),
-            ) {
-                let provider = ["google", "outlook", "icloud"][self.account.provider];
-                let mut args = words(&["connect", provider, "--name", self.account.name.trim()]);
-                if !self.account.client_id.trim().is_empty() {
-                    args.extend(words(&["--client-id", self.account.client_id.trim()]));
-                }
-                if provider == "icloud" {
-                    args.extend(words(&["--username", self.account.username.trim()]));
-                }
-                if provider == "outlook" && self.account.verify_readers {
-                    args.push("--verify-readers".into());
-                }
-                let secret = (!self.account.secret.is_empty())
-                    .then(|| Zeroizing::new(std::mem::take(&mut self.account.secret)));
-                if secret.is_some() {
-                    args.push("--secret-stdin".into());
-                }
-                self.worker
-                    .start(ui.ctx(), Job::Connect, "Connecting account", args, secret);
-            }
-        });
+        if self.setup.connect(ui, &mut self.worker, &self.status) {
+            self.selected = Tab::Calendar;
+        }
     }
 
     fn choose_end(&mut self, ui: &mut Ui, source: bool) {
@@ -980,7 +1001,7 @@ impl Desktop {
     fn mesh(&mut self, ui: &mut Ui) {
         muted(
             ui,
-            "Select each calendar where you can write. Calendar Sync creates a Busy-only route in each direction. You can preview and enable them individually.",
+            "Select each calendar where you can write. Synthesis Calendar creates a Busy-only route in each direction. You can preview and enable them individually.",
         );
         for account in list(&self.status, "accounts").to_vec() {
             let id = field(&account, "id");
@@ -1120,6 +1141,11 @@ impl Desktop {
         if routes.is_empty() {
             if list(&self.status, "local_workers").is_empty() {
                 muted(ui, "No calendar routes have been created.");
+            } else if crate::health::paired(&self.status).is_some() {
+                muted(
+                    ui,
+                    "Home and Travel share calendar sync. See Sync health for each direction. Avoid enabling the same direction twice.",
+                );
             } else {
                 muted(
                     ui,
@@ -1382,85 +1408,65 @@ impl Desktop {
     }
 
     fn health(&mut self, ui: &mut Ui) {
-        title(
-            ui,
-            "Sync health",
-            "Check the latest reports on this computer. Refreshing reads status without running a sync.",
-        );
+        let paired = crate::health::paired(&self.status).is_some();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Refresh health").clicked() {
-                self.refresh(ui.ctx());
-                self.start(
-                    ui.ctx(),
-                    Job::Model,
-                    "Checking local model",
-                    &["model", "status"],
-                );
-                self.start(
-                    ui.ctx(),
-                    Job::Service,
-                    "Checking background startup",
-                    &["service", "status"],
-                );
-            }
-        });
-        crate::health::local(ui, &self.status);
-        crate::health::routes(ui, &self.status);
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.strong("Private event classification");
-            if self.model["available"] == true {
-                ui.label(format!("Using {} on this computer", field(&self.model, "model")));
-            } else if !self.model.is_null() {
-                muted(ui, "Calendar Sync shares a Busy block when it cannot classify an event locally.");
-            }
-            let supported = list(&self.model, "supported");
-            ui.collapsing("Set up a local model", |ui| {
-                muted(ui, "Run Ollama on this computer, then choose a model. Downloading its weights uses your internet connection. Event titles and notes are classified on this computer.");
-                ui.hyperlink_to("Download Ollama", "https://ollama.com/download");
-                egui::ComboBox::from_id_salt("setup-model")
-                    .selected_text(&self.setup_model)
-                    .show_ui(ui, |ui| {
-                        for name in supported.iter().filter_map(Value::as_str) {
-                            ui.selectable_value(&mut self.setup_model, name.to_owned(), name);
-                        }
-                    });
-                if primary(ui, "Download selected model", !supported.is_empty() && !self.worker.pending.contains_key(&Job::SetupModel)) {
-                    self.worker.start(ui.ctx(), Job::SetupModel, "Downloading model to local Ollama", words(&["model", "setup", "--model", &self.setup_model]), None);
+            ui.heading(RichText::new("Sync health").size(34.).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::view::primary(
+                    ui,
+                    "Refresh health",
+                    !self.worker.pending.contains_key(&Job::Status),
+                ) {
+                    self.refresh(ui.ctx());
+                    if paired && list(&self.status, "routes").is_empty() {
+                        return;
+                    }
+                    self.start(
+                        ui.ctx(),
+                        Job::Model,
+                        "Checking local model",
+                        &["model", "status"],
+                    );
+                    self.start(
+                        ui.ctx(),
+                        Job::Service,
+                        "Checking background startup",
+                        &["service", "status"],
+                    );
                 }
             });
         });
-        card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.strong("Background sync for account routes");
-            if self.service.is_null() {
-                muted(ui, "Checking this user’s startup settings…");
-            } else if self.service["registered"] == true {
-                ui.label("Registered for this user session.");
-            } else if self.service["installed"] == true {
-                ui.label("Startup is configured. Use Start at sign-in to register it again.");
-            } else {
-                ui.label("Account routes have no startup job. Separate single-Mac jobs keep their own schedules.");
+        if !paired {
+            muted(
+                ui,
+                "Check the latest reports on this computer. Refreshing reads status without running a sync.",
+            );
+        }
+        ui.add_space(7.);
+        crate::health::local(ui, &self.status);
+        if paired {
+            if ui.button("Review events and coverage").clicked() {
+                self.agenda.open_review();
+                self.selected = Tab::Calendar;
             }
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Start at sign-in").clicked() {
-                self.start(
-                    ui.ctx(),
-                    Job::SetService(true),
-                    "Installing background startup",
-                    &["service", "install"],
-                );
-            }
-            if ui.button("Remove background startup").clicked() {
-                self.start(
-                    ui.ctx(),
-                    Job::SetService(false),
-                    "Removing background startup",
-                    &["service", "uninstall"],
-                );
-            }
-        });
+            self.paired_editor.show(ui, &mut self.worker);
+        }
+        crate::health::routes(ui, &self.status);
+        if paired && list(&self.status, "routes").is_empty() {
+            ui.collapsing("Other account settings", |ui| self.account_health(ui));
+        } else {
+            self.account_health(ui);
+        }
+    }
+
+    fn account_health(&mut self, ui: &mut Ui) {
+        self.setup.health(
+            ui,
+            &mut self.worker,
+            &self.status,
+            &self.model,
+            &self.service,
+        );
         ui.collapsing("Local sync record", |ui| {
             fields(ui, &self.status, 0);
         });
@@ -1473,17 +1479,17 @@ impl Desktop {
         let (heading, note, button) = match action {
             Confirmation::Enable(_) => (
                 "Enable this route?",
-                "Calendar Sync can create, update and remove its own busy blocks on this destination. The source events stay on their original calendar.",
+                "Synthesis Calendar can create, update and remove its own busy blocks on this destination. The source events stay on their original calendar.",
                 "Enable route",
             ),
             Confirmation::Remove(_) => (
                 "Remove this route?",
-                "Calendar Sync will remove this paused route and its own destination blocks. Original appointments stay on their calendars.",
+                "Synthesis Calendar will remove this paused route and its own destination blocks. Original appointments stay on their calendars.",
                 "Remove route",
             ),
             Confirmation::Disconnect(_) => (
                 "Disconnect this account?",
-                "This removes its stored credentials. Remove any routes that use the account before disconnecting it.",
+                "Remove routes using this account first. Disconnecting removes its credentials, turns off any My Agenda reader using this account and removes its unmodified local export. Other copies may remain.",
                 "Disconnect account",
             ),
         };
@@ -1741,7 +1747,78 @@ impl eframe::App for Desktop {
             }
             ctx.request_repaint_after(Duration::from_secs(15));
         }
+        if !self.isolated_demo
+            && !self.unattended
+            && self.worker.client.as_ref().is_ok_and(|c| c.replaced())
+        {
+            crate::upgrade::notice(ctx, self.agenda.has_local_draft());
+        }
         self.header(ctx);
+        if self.selected == Tab::Calendar {
+            if !self.isolated_demo
+                && let Some(action) = self
+                    .agenda
+                    .review_panel(ctx, &mut self.worker, &self.status)
+            {
+                match action {
+                    "health" => {
+                        self.selected = Tab::Health;
+                        self.refresh(ctx);
+                    }
+                    "accounts" => self.selected = Tab::Accounts,
+                    "migration" => self.selected = Tab::Migration,
+                    _ => self.refresh(ctx),
+                }
+            }
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(Color32::WHITE))
+                .show(ctx, |ui| {
+                    if let Some((error, message)) = &self.notice {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(14.);
+                            ui.colored_label(
+                                if *error {
+                                    Color32::DARK_RED
+                                } else {
+                                    view::PINE
+                                },
+                                message,
+                            );
+                        });
+                    }
+                    if self.initial_status && !self.agenda.sample {
+                        ui.centered_and_justified(|ui| {
+                            if self.worker.pending.contains_key(&Job::Status) {
+                                ui.spinner();
+                            } else if ui.button("Retry calendar connections").clicked() {
+                                self.notice = None;
+                                self.refresh(ctx);
+                            }
+                        });
+                    } else if !self.agenda.sample
+                        && !self.isolated_demo
+                        && !self.agenda.has_device_selection()
+                        && list(&self.status, "accounts").is_empty()
+                        && crate::health::paired(&self.status).is_none()
+                        && self.setup.show_welcome()
+                    {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if self.setup.welcome(ui, &mut self.worker, &self.status) {
+                                self.agenda.switch(true);
+                            }
+                        });
+                    } else {
+                        self.agenda.ui(
+                            ui,
+                            &mut self.worker,
+                            !list(&self.status, "accounts").is_empty(),
+                            crate::health::paired(&self.status).is_some(),
+                        );
+                    }
+                });
+            self.check_capture(ctx);
+            return;
+        }
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -1768,10 +1845,8 @@ impl eframe::App for Desktop {
                                 muted(ui, label);
                             });
                         }
-                        if matches!(
-                            self.selected,
-                            Tab::Calendar | Tab::Routes | Tab::Migration | Tab::Devices
-                        ) && !list(&self.status, "local_workers").is_empty()
+                        if matches!(self.selected, Tab::Routes | Tab::Migration | Tab::Devices)
+                            && !list(&self.status, "local_workers").is_empty()
                         {
                             ui.horizontal_wrapped(|ui| {
                                 muted(ui, crate::health::summary(&self.status));
@@ -1795,11 +1870,7 @@ impl eframe::App for Desktop {
                             });
                         }
                         match self.selected {
-                            Tab::Calendar => self.agenda.ui(
-                                ui,
-                                &mut self.worker,
-                                !list(&self.status, "accounts").is_empty(),
-                            ),
+                            Tab::Calendar => unreachable!("dedicated calendar layout"),
                             Tab::Schedule => self.samples(ui),
                             Tab::Accounts => self.accounts(ui),
                             Tab::Routes => self.routes(ui),

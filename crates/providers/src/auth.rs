@@ -19,11 +19,21 @@ enum Credentials {
         client_id: String,
         client_secret: Option<String>,
         refresh: String,
+        // Only the OS vault holds the verified principal and the scopes of this grant.
+        #[serde(default)]
+        binding: Option<Binding>,
     },
     Apple {
         user: String,
         password: String,
     },
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Binding {
+    id: String,
+    reading_only: bool,
+    readers: bool,
 }
 
 pub(super) fn calendar_vault(account: &Account) -> Result<Vault> {
@@ -44,6 +54,22 @@ fn load(account: &Account) -> Result<Credentials> {
     calendar_vault(account)?
         .read()?
         .context("This account has not been connected on this device")
+}
+
+pub(super) fn owner_principal(account: &Account) -> Result<String> {
+    crate::require_calendar_credentials()?;
+    let Credentials::OAuth {
+        binding: Some(binding),
+        ..
+    } = load(account)?
+    else {
+        bail!("Reconnect to verify the original calendar account.")
+    };
+    ensure!(
+        !binding.reading_only && !binding.id.trim().is_empty(),
+        "This account is read only."
+    );
+    Ok(binding.id)
 }
 
 fn save(account: &Account, credentials: &Credentials) -> Result<()> {
@@ -249,23 +275,181 @@ pub fn connect_oauth(
     open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     crate::require_calendar_credentials()?;
-    if verify_readers {
+    let requested = if verify_readers {
         ensure!(
             account.provider == ProviderKind::Outlook,
             "Individual reader verification is for Microsoft work or school accounts"
         );
-        let prior = calendar_vault(account)?.read()?;
-        return reader_grant(account, client_id, prior.as_ref(), observing, open_browser);
-    }
-    let s = calendar_grant(account.provider, observing)?;
-    let (authorized, _) = grant(
-        account.provider,
-        &s,
+        work_directory(observing)
+    } else {
+        calendar_grant(account.provider, observing)?
+    };
+    let existing = calendar_vault(account)?.read()?;
+    authorize_bound(
+        account,
+        existing.as_ref(),
+        &requested,
         client_id,
         google_client_secret,
         open_browser,
-    )?;
-    save(account, &authorized)
+    )
+    .map(drop)
+}
+
+/// New connections in the desktop always begin with viewing, even after setup.
+pub fn connect_viewer(
+    account: &Account,
+    client_id: &str,
+    google_client_secret: Option<&str>,
+    verify_readers: bool,
+    launch: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
+    crate::require_calendar_credentials()?;
+    ensure!(
+        calendar_vault(account)?.read::<Credentials>()?.is_none(),
+        "A saved credential already uses this name. Reconnect the existing account or choose another name."
+    );
+    let requested = if verify_readers {
+        ensure!(
+            account.provider == ProviderKind::Outlook,
+            "Reader verification requires Microsoft work or school sign-in"
+        );
+        work_directory(true)
+    } else {
+        calendar_grant(account.provider, true)?
+    };
+    authorize_bound(
+        account,
+        None,
+        &requested,
+        client_id,
+        google_client_secret,
+        launch,
+    )
+}
+
+/// Use only previously authorized scopes. An expired token can be recovered
+/// without trusting the alias or asking the invalid token for its identity.
+pub fn reconnect_calendar<G>(
+    account: &Account,
+    observing: bool,
+    launch: impl FnOnce(&str) -> Result<()>,
+    verify_before_save: impl FnOnce() -> Result<G>,
+) -> Result<String> {
+    crate::require_calendar_credentials()?;
+    let saved = load(account)?;
+    let Credentials::OAuth {
+        client_id,
+        client_secret,
+        binding,
+        ..
+    } = &saved
+    else {
+        bail!(
+            "Check iCloud in Internet Accounts or replace the app-specific password in your Apple Account."
+        );
+    };
+    let service = recovery_grant(account.provider, binding.as_ref(), observing)?;
+    authorize_and_commit(
+        account,
+        Some(&saved),
+        &service,
+        client_id,
+        client_secret.as_deref(),
+        launch,
+        verify_before_save,
+    )
+}
+
+fn recovery_grant(
+    kind: ProviderKind,
+    prior: Option<&Binding>,
+    observing: bool,
+) -> Result<Service<'static>> {
+    let reading_only = observing || prior.is_none_or(|b| b.reading_only);
+    if prior.is_some_and(|b| b.readers) {
+        ensure!(kind == ProviderKind::Outlook, "Unrecognized permission set");
+        Ok(work_directory(reading_only))
+    } else {
+        calendar_grant(kind, reading_only)
+    }
+}
+
+fn check_principal(expected: Option<&str>, selected: &str) -> Result<()> {
+    ensure!(
+        !selected.trim().is_empty() && expected.is_none_or(|id| selected == id),
+        "The browser authorized a different account. Your saved connection was kept"
+    );
+    Ok(())
+}
+
+fn authorize_bound(
+    account: &Account,
+    prior: Option<&Credentials>,
+    requested: &Service<'_>,
+    client_id: &str,
+    secret: Option<&str>,
+    launch: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
+    authorize_and_commit(account, prior, requested, client_id, secret, launch, || {
+        Ok(())
+    })
+}
+
+fn authorize_and_commit<G>(
+    account: &Account,
+    prior: Option<&Credentials>,
+    requested: &Service<'_>,
+    client_id: &str,
+    secret: Option<&str>,
+    launch: impl FnOnce(&str) -> Result<()>,
+    verify_before_save: impl FnOnce() -> Result<G>,
+) -> Result<String> {
+    let expected = match prior {
+        Some(Credentials::OAuth {binding: Some(b), ..}) => Some(b.id.clone()),
+        Some(previous) => Some(identity(&from_credentials(account, previous, false)
+            .context("The previous account identity cannot be verified. No new account was connected.")?.api)?),
+        None => None,
+    };
+    let (mut authorized, access) = grant(account.provider, requested, client_id, secret, launch)?;
+    let api = Api {
+        write_guard: None,
+        client: client()?,
+        root: Url::parse(requested.root)?,
+        kind: account.provider,
+        auth: Auth::Bearer(access.context("The provider did not return an access token")?),
+    };
+    let (id, label) = if account.provider == ProviderKind::Outlook {
+        let mut url = api.endpoint(&["me"])?;
+        url.query_pairs_mut()
+            .append_pair("$select", "id,mail,userPrincipalName");
+        let body = send(api.request(reqwest::Method::GET, url)?)?.json()?;
+        let id = crate::http::field(&body, "id")?.to_owned();
+        let label = ["mail", "userPrincipalName"]
+            .iter()
+            .find_map(|k| body[*k].as_str().filter(|s| !s.is_empty()))
+            .context("Microsoft did not return a signed-in account name")?
+            .to_owned();
+        (id, label)
+    } else {
+        let id = identity(&api)?;
+        (id.clone(), id)
+    };
+    check_principal(expected.as_deref(), &id)?;
+    let Credentials::OAuth { binding, .. } = &mut authorized else {
+        bail!("Expected browser authorization")
+    };
+    let scopes = requested.scope.split_ascii_whitespace().collect::<Vec<_>>();
+    *binding = Some(Binding {
+        id,
+        reading_only: !scopes
+            .iter()
+            .any(|s| *s == "Calendars.ReadWrite" || s.ends_with("/calendar.events")),
+        readers: scopes.contains(&"User.ReadBasic.All"),
+    });
+    let _guard = verify_before_save()?;
+    save(account, &authorized)?;
+    Ok(label)
 }
 
 pub fn authorize_readers(
@@ -282,7 +466,18 @@ pub fn authorize_readers(
     let Credentials::OAuth { client_id, .. } = &existing else {
         bail!("The saved account does not use Microsoft sign-in")
     };
-    reader_grant(account, client_id, Some(&existing), observing, open_browser)
+    // Directory consent alone must never promote a read grant to write access.
+    let write_granted =
+        matches!(&existing, Credentials::OAuth{binding: Some(b), ..} if !b.reading_only);
+    authorize_bound(
+        account,
+        Some(&existing),
+        &work_directory(observing || !write_granted),
+        client_id,
+        None,
+        open_browser,
+    )
+    .map(drop)
 }
 
 fn work_directory(observing: bool) -> Service<'static> {
@@ -316,30 +511,6 @@ pub(super) fn identity(api: &Api) -> Result<String> {
     .to_owned())
 }
 
-fn reader_grant(
-    account: &Account,
-    client_id: &str,
-    previous: Option<&Credentials>,
-    observing: bool,
-    launch: impl FnOnce(&str) -> Result<()>,
-) -> Result<()> {
-    let service = work_directory(observing);
-    let (authorized, access) = grant(account.provider, &service, client_id, None, launch)?;
-    let active = Api {
-        write_guard: None,
-        client: client()?,
-        root: Url::parse(service.root)?,
-        kind: account.provider,
-        auth: Auth::Bearer(access.context("The provider did not return an access token")?),
-    };
-    let new_id = identity(&active)?;
-    if let Some(prior) = previous {
-        let old = from_credentials(account, prior, false)?;
-        verify_identity(&old.api, &new_id)?;
-    }
-    save(account, &authorized)
-}
-
 /// Upgrade an existing OAuth connection only after both grants identify the same account.
 pub fn authorize_writes(account: &Account, launch: impl FnOnce(&str) -> Result<()>) -> Result<()> {
     crate::require_calendar_credentials()?;
@@ -352,32 +523,26 @@ pub fn authorize_writes(account: &Account, launch: impl FnOnce(&str) -> Result<(
     else {
         bail!("iCloud uses the permissions on its connected CalDAV account")
     };
-    let service = calendar_grant(account.provider, false)?;
-    let prior = from_credentials(account, &existing, false)?;
-    let (authorized, access) = grant(
-        account.provider,
+    let readers = matches!(&existing, Credentials::OAuth{binding: Some(b), ..} if b.readers);
+    let service = if readers {
+        work_directory(false)
+    } else {
+        calendar_grant(account.provider, false)?
+    };
+    authorize_bound(
+        account,
+        Some(&existing),
         &service,
         client_id,
         client_secret.as_deref(),
         launch,
-    )?;
-    let active = Api {
-        client: client()?,
-        root: Url::parse(service.root)?,
-        kind: account.provider,
-        write_guard: None,
-        auth: Auth::Bearer(access.context("Missing provider access token")?),
-    };
-    verify_identity(&prior.api, &identity(&active)?)?;
-    save(account, &authorized)
+    )
+    .map(drop)
 }
 
+#[cfg(test)]
 fn verify_identity(old: &Api, new_id: &str) -> Result<()> {
-    ensure!(
-        identity(old)? == new_id,
-        "The browser authorized a different account. Your saved connection was kept"
-    );
-    Ok(())
+    check_principal(Some(&identity(old)?), new_id)
 }
 
 fn scopes_granted(tokens: &serde_json::Value, expected: &str) -> bool {
@@ -496,6 +661,7 @@ fn grant(
             client_id: client_id.into(),
             client_secret: secret.map(str::to_owned),
             refresh,
+            binding: None,
         },
         tokens["access_token"].as_str().map(str::to_owned),
     ))
@@ -548,6 +714,7 @@ fn from_credentials(
             client_id,
             client_secret,
             refresh,
+            binding,
         } => {
             let s = service(account.provider)?;
             let mut fields = vec![
@@ -569,6 +736,7 @@ fn from_credentials(
                         client_id: client_id.clone(),
                         client_secret: client_secret.clone(),
                         refresh: rotated.into(),
+                        binding: binding.clone(),
                     },
                 )?;
             }
@@ -594,6 +762,48 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::thread;
+
+    #[test]
+    fn recovery_binds_the_selected_identity_and_cannot_promote_a_read_grant() {
+        let prior = Binding {
+            id: "one".into(),
+            reading_only: true,
+            readers: false,
+        };
+        assert!(check_principal(Some(&prior.id), "two").is_err());
+        assert!(check_principal(Some(&prior.id), "one").is_ok());
+        assert!(check_principal(None, "").is_err());
+        for previous in [None, Some(&prior)] {
+            let microsoft = recovery_grant(ProviderKind::Outlook, previous, false).unwrap();
+            assert!(
+                !microsoft.scope.contains("ReadWrite") && !microsoft.scope.contains("Basic.All")
+            );
+            assert!(
+                recovery_grant(ProviderKind::Google, previous, false)
+                    .unwrap()
+                    .scope
+                    .contains("events.readonly")
+            );
+        }
+        let prior = Binding {
+            reading_only: false,
+            readers: true,
+            ..prior
+        };
+        assert!(
+            recovery_grant(ProviderKind::Outlook, Some(&prior), false)
+                .unwrap()
+                .scope
+                .contains("ReadWrite")
+        );
+        assert!(
+            !recovery_grant(ProviderKind::Outlook, Some(&prior), true)
+                .unwrap()
+                .scope
+                .contains("ReadWrite")
+        );
+        assert!(recovery_grant(ProviderKind::Google, Some(&prior), false).is_err());
+    }
 
     #[test]
     fn longer_device_approval_window_is_confined_to_drive_sign_in() {
@@ -742,6 +952,7 @@ mod tests {
                 client_id,
                 client_secret,
                 refresh,
+                ..
             } = result.0
             else {
                 panic!("Expected an OAuth grant");

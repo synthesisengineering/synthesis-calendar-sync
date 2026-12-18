@@ -119,7 +119,7 @@ fn a_local_google_binding_can_renew_consent_during_an_outage_without_exposing_ot
 }
 
 #[test]
-fn google_sign_in_only_starts_from_its_button_and_uses_private_input() {
+fn google_sign_in_requires_publisher_setup_and_never_collects_developer_credentials() {
     let ctx = Context::default();
     let mut setup = DeviceSetup::default();
     let fresh = json!({"attached":false,"google_signed_in":false});
@@ -129,33 +129,29 @@ fn google_sign_in_only_starts_from_its_button_and_uses_private_input() {
     assert!(first.contains_text("Create on first computer"));
     assert!(first.contains_text("Join on another computer"));
     assert!(!first.contains_text("Reveal pairing code"));
-    let event = first.click("Sign in with Google");
-    let sign_in = draw(&ctx, &mut setup, &fresh, Some(event)).request.unwrap();
+    let button = "Sign in with Google";
+    assert_eq!(
+        first.contains_text(button),
+        crate::standalone::google_registered()
+    );
+    let missing = render(&ctx, None, |ui| {
+        DeviceSetup::authorization(ui, button, false)
+    });
+    assert!(missing.contains_text("publisher"));
+    assert!(!missing.contains_text(button));
+    let available = render(&ctx, None, |ui| {
+        DeviceSetup::authorization(ui, button, true)
+    });
+    assert!(!available.contains_text("client ID"));
+    assert!(!available.contains_text("client secret"));
+    let sign_in = render(&ctx, Some(available.click(button)), |ui| {
+        DeviceSetup::authorization(ui, button, true)
+    })
+    .request
+    .unwrap();
     assert!(sign_in.job == Job::DeviceGoogleSignIn);
     assert_eq!(sign_in.args, words(&["coordination", "google-sign-in"]));
     assert!(sign_in.private_input.is_none());
-
-    setup.client_id = "fixture-client".into();
-    setup.client_secret = Zeroizing::new("fixture-client-private".into());
-    let event = draw(&ctx, &mut setup, &fresh, None).click("Sign in with Google");
-    let custom = draw(&ctx, &mut setup, &fresh, Some(event)).request.unwrap();
-    assert_eq!(
-        custom.args,
-        words(&[
-            "coordination",
-            "google-sign-in",
-            "--client-id",
-            "fixture-client",
-            "--secret-stdin"
-        ])
-    );
-    assert_eq!(
-        custom.private_input.unwrap().as_str(),
-        "fixture-client-private"
-    );
-    assert!(setup.client_secret.is_empty());
-    setup.clear_private_fields();
-    assert!(setup.client_id.is_empty());
 }
 
 #[test]

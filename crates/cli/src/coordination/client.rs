@@ -59,7 +59,7 @@ enum Transport {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Client {
     pub device: String,
-    secret: String,
+    pub(super) secret: String,
     transport: Transport,
     #[serde(skip)]
     pub seen: Option<String>,
@@ -197,10 +197,6 @@ impl Client {
             _ => None,
         }
     }
-    #[cfg(any(
-        feature = "google-coordination-pilot",
-        feature = "disposable-providers"
-    ))]
     pub fn verify_google_retirement(&self, store: &Store, group: &str, device: &str) -> Result<()> {
         let binding = self
             .binding()

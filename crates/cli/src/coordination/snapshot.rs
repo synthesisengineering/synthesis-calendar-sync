@@ -29,6 +29,7 @@ const TABLES: &[(&str, bool)] = &[
     ("tombstones", false),
     ("confirmed", true),
     ("dispatch_proofs", false),
+    ("write_attempts", false),
 ];
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -45,6 +46,8 @@ pub(super) struct Snapshot {
     pub sequence: i64,
     operations: VecDeque<String>,
     tables: Tables,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workers: Option<super::google::workers::Jobs>,
 }
 impl Snapshot {
     pub fn empty() -> Result<Self> {
@@ -55,6 +58,7 @@ impl Snapshot {
             sequence: 0,
             operations: VecDeque::new(),
             tables: tables(&db)?,
+            workers: None,
         })
     }
     pub fn contains(&self, id: &str) -> bool {
@@ -62,7 +66,7 @@ impl Snapshot {
     }
     pub fn database(&self) -> Result<Connection> {
         ensure!(
-            self.version == 1 && self.tables.len() == TABLES.len(),
+            self.valid_format() && (TABLES.len() - 1..=TABLES.len()).contains(&self.tables.len()),
             "Unsupported coordination data format"
         );
         let mut db = Connection::open_in_memory()?;
@@ -90,6 +94,18 @@ impl Snapshot {
         tx.commit()?;
         Ok(db)
     }
+    fn valid_format(&self) -> bool {
+        matches!(
+            (self.version, self.workers.is_some()),
+            (1, false) | (2, true)
+        )
+    }
+    pub(super) fn record_workers(&mut self, id: &str) -> Result<()> {
+        ensure!(self.workers.is_some(), "Missing job records");
+        // Older clients reject format 2 before they can replace the job journal.
+        self.version = 2;
+        self.advance(id)
+    }
     /// Pure polls need no new revision. The clock floor advances along with real state changes.
     pub fn record(&mut self, db: &Connection, id: &str) -> Result<bool> {
         let current = tables(db)?;
@@ -101,6 +117,10 @@ impl Snapshot {
             return Ok(false);
         }
         self.tables = current;
+        self.advance(id)?;
+        Ok(true)
+    }
+    fn advance(&mut self, id: &str) -> Result<()> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -109,7 +129,7 @@ impl Snapshot {
             self.operations.pop_front();
         }
         self.operations.push_back(id.to_owned());
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -135,6 +155,11 @@ fn tables(db: &Connection) -> Result<Tables> {
             entries.push(cells);
         }
         result.push(entries);
+    }
+    // Unchanged groups without standalone attempts keep their original shape.
+    // A previous client rejects a table it cannot understand instead of dropping the limit.
+    if result.last().is_some_and(Vec::is_empty) {
+        result.pop();
     }
     Ok(result)
 }
@@ -199,7 +224,7 @@ pub(super) fn decode(text: &str, raw_key: &[u8], associated: &[u8]) -> Result<Sn
     let snapshot: Snapshot =
         serde_json::from_slice(&plain).context("Invalid coordination history")?;
     ensure!(
-        snapshot.version == 1
+        snapshot.valid_format()
             && snapshot.sequence > 0
             && (1..=64).contains(&snapshot.operations.len()),
         "Invalid Google coordination history"

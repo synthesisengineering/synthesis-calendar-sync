@@ -76,6 +76,9 @@ pub enum Command {
     Status,
     /// Show the saved device and transport even when the authority is offline.
     Profile,
+    /// Private pipe between the two scheduled Mac workers and their paired authority.
+    #[command(hide = true)]
+    Workers,
     /// Serve one authenticated coordination request on standard input.
     #[command(hide = true)]
     Serve,
@@ -92,6 +95,7 @@ struct Fence {
 pub(super) enum Kind {
     Put,
     Delete,
+    Retire,
     Redact,
 }
 
@@ -331,6 +335,7 @@ pub fn run(store: &Store, command: Command) -> Result<Value> {
         } => google::create(store, &device, lease_seconds),
         Command::GoogleJoin { device } => google::join(store, &device),
         Command::GooglePairCode => google::pair(store),
+        Command::Workers => google::workers::run(store),
         Command::Serve => {
             let mut bytes = Vec::new();
             io::stdin().lock().take(8_388_609).read_to_end(&mut bytes)?;

@@ -51,8 +51,28 @@ private func receiptChecks() throws {
 }
 
 @main struct Verification {
-    static func main() throws {
+    static func main() async throws {
         try receiptChecks()
+        func check(_ names: [String?], pin: String = "travel.local",
+                   current: String = "UTC", delays: [UInt64] = [], failure: Stop? = nil) async throws {
+            var index = 0, attempts = 0
+            var waits = [UInt64]()
+            do {
+                let zone = try await checkedZone(device: hash(pin), zone: "UTC", attempts: &attempts,
+                    sample: { defer { index += 1 }; return (names[index], current) },
+                    wait: { waits.append($0) })
+                precondition(failure == nil && zone == TimeZone(identifier: "UTC"))
+            } catch let cause as Stop { precondition(cause == failure) }
+            precondition(waits == delays && attempts == index && index == names.count)
+        }
+        try await check(["travel"])
+        try await check(["travel"], pin: "travel")
+        try await check([nil, "", "travel"], delays: [2, 5])
+        try await check([nil, nil, nil, nil], delays: [2, 5, 15], failure: .deviceUnavailable)
+        try await check(["home"], failure: .deviceMismatch)
+        try await check([nil, "home"], delays: [2], failure: .deviceMismatch)
+        try await check(["travel.example"], failure: .deviceMismatch)
+        try await check(["travel"], current: "Asia/Tokyo", failure: .timeZoneMismatch)
         let window = Period(start: 1000, end: 2000, day: false)
         let later = Period(start: 2200, end: 2400, day: false)
         let item = Original(key: "a", period: window, uid: "uid-a")
@@ -64,11 +84,37 @@ private func receiptChecks() throws {
             try Plan.make(src, dst, receipts, now: at, held: held)
         }
         let initial = try plan([item])
+        let stableUID = hash("external")
+        let travel = try Receipt(local: "travel", uid: stableUID, period: window).portable()
+        let home = Target(local: "home", uid: stableUID, period: window, untouched: true, busy: true)
+        let otherUID = Target(local: "travel", uid: hash("other"), period: window, untouched: true, busy: true)
+        precondition(travel.local.isEmpty && travel.matches(home) && !travel.matches(otherUID))
+        let recovered = try plan([item], [home], ["a":travel])
+        precondition(recovered.kept == 1 && recovered.changes.isEmpty)
+        do {
+            _ = try plan([item], [otherUID], ["a":travel])
+            preconditionFailure("adopted a different event by local ID")
+        } catch Stop.conflict {}
+        do {
+            _ = try Receipt(local:"one", uid:"", period:window).portable()
+            preconditionFailure("accepted an unreplicated receipt")
+        } catch Stop.identity {}
         precondition(initial.changes.count == 1 && initial.changes[0].kind == .create)
         let repeated = try plan([item], [actual], ["a":receipt])
         precondition(repeated.kept == 1 && repeated.changes.isEmpty)
         let foreign = try plan([item], [actual])
         precondition(foreign.changes.isEmpty && foreign.covered == 1)
+        let middle = Target(local:"manual",uid:"manual",period:Period(start:1200,end:1800,day:false),untouched:false,busy:true)
+        let split = try plan([item],[middle])
+        precondition(split.changes.map(\.period) == [Period(start:1000,end:1200,day:false), Period(start:1800,end:2000,day:false)])
+        let pieces = split.changes.map { Target(local:$0.key,uid:"u-"+$0.key,period:$0.period,untouched:true,busy:true) }
+        let claims = Dictionary(uniqueKeysWithValues:pieces.map{ ($0.local,Receipt(local:$0.local,uid:$0.uid,period:$0.period,missingSince:1)) })
+        let replay = try plan([item],pieces+[middle],claims)
+        precondition(replay.changes.isEmpty && replay.kept == 2)
+        let unlinked = try plan([item],pieces+[middle])
+        precondition(unlinked.changes.isEmpty && unlinked.covered == 1)
+        let cancelled = try plan([],pieces+[middle],claims,at:611)
+        precondition(cancelled.changes.count == 2 && cancelled.changes.allSatisfy{ $0.kind == .retire && $0.target?.local != "manual" })
         let twin = try plan([item, Original(key:"b",period:window,uid:"uid-b")])
         precondition(twin.review == 2 && twin.changes.isEmpty)
         let change = try plan([moved], [actual], ["a":receipt])

@@ -299,7 +299,8 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
                 "Joining must attach the device as a viewer and keep its key private",
             )
         groups = [
-            device.run("coordination", "profile")["group_fingerprint"] for device in profiles
+            device.run("coordination", "profile")["group_fingerprint"]
+            for device in profiles
         ]
         check(
             all(isinstance(group, str) and len(group) == 64 for group in groups)
@@ -460,7 +461,13 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
         )
     else:
         home.run("coordination", "claim")
-    check(home.state()["holder"] == "home", "Home did not acquire ownership")
+    travel.run("sync")
+    for device in (home, travel):
+        settled = device.state()
+        check(
+            settled["holder"] == "home" and not settled["conflict"],
+            "A standby poll reopened the settled owner choice",
+        )
     check(viewer.state()["role"] == "viewer", "A new viewer could elect itself")
     step("Home is the sync computer; Travel is an enrolled standby", home)
     server.capture = fault_provider
@@ -483,10 +490,15 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
         before_crash = audit()
         committed = before_crash["writes"][-1]
         key, remote_id = committed["key"], committed["id"]
-        check(
-            committed["action"] == "create" and committed["device"] == "home",
-            "Expected a committed Home create",
-        )
+        if committed["action"] != "create" or committed["device"] != "home":
+            out, err = stop(worker)
+            summary = [
+                (w["device"], w["provider"], w["action"])
+                for w in before_crash["writes"]
+            ]
+            raise AssertionError(
+                f"Expected a committed Home create. Fixture writes={summary}. Home result={out or err}"
+            )
         server.invisible.add(key)
         interrupted_at = time.monotonic()
         stop(worker)
@@ -529,7 +541,12 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
                 blocked = travel.run("sync")
                 full_poll_at = time.monotonic() + 2
             else:
-                blocked = travel.run("sync", key.split("-")[1])
+                pending_route = next(
+                    row["route_id"]
+                    for row in finished_poll["synced"]
+                    if row.get("pending_readback")
+                )
+                blocked = travel.run("sync", pending_route)
             check(
                 any(
                     r["state"] == "pending_readback" and r["pending_readback"] > 0
@@ -612,7 +629,11 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
         step("Home returns; Travel keeps syncing while the owner chooses", travel)
         # Hold a real conditional Outlook PATCH before it reaches server state. The current writer
         # may go offline with this request in flight as the owner asks Home to take over.
-        focus = next(e for e in owned(result)["outlook"] if focus_route in e["key"])
+        focus = next(
+            e
+            for e in owned(result)["outlook"]
+            if e["data"]["start"]["dateTime"].startswith(instant(15)[:-1])
+        )
         server.cloud_original(
             "google",
             "focus",
@@ -661,6 +682,19 @@ def run(binary, root, server, repeat, fault_provider, transport="local"):
         )
         with server.lock:
             del server.records["google"]["focus"]
+        first = home.run("sync")
+        check(
+            sum(item.get("withheld", 0) for item in first["synced"]) == 2,
+            "A single absent listing must not retire mirrors.",
+        )
+        with closing(sqlite3.connect(home.profile / "state.sqlite")) as db, db:
+            changed = db.execute(
+                "UPDATE source_proofs SET missing_since=missing_since-61 WHERE missing_since IS NOT NULL"
+            )
+            check(
+                changed.rowcount == 2,
+                "Two independent cancellation proofs were expected.",
+            )
         home.run("sync")
         result = audit()
         check(

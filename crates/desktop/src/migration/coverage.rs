@@ -296,7 +296,7 @@ impl Coverage {
                 muted(ui, if sample {
                     "Save a local baseline of the invented calendars. Then compare it with a scenario in which a former blocker disappears."
                 } else {
-                    "Save this reading while the existing blocker is running. Compare again after changing that blocker. Calendar Sync reads the same time window both times."
+                    "Save this reading while the existing blocker is running. Compare again after changing that blocker. Synthesis Calendar reads the same time window both times."
                 });
                 if primary(ui, "Save baseline", enabled) { action = Some(Action::Save { replace: false }); }
             });

@@ -3,10 +3,13 @@
 import argparse
 import hashlib
 import json
+import re
+import sqlite3
 import subprocess
 import tempfile
 import threading
 from collections import Counter
+from contextlib import closing
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +25,9 @@ from migration_coverage import (
     summarize,
 )
 
-GAPS = ("lost", "moved", "removed")
+LEGACY_STOPPED = ("lost", "moved", "removed")
+# The independent workshop already occupies "lost".
+GAPS = ("moved", "removed")
 MOVED_ID = "moved-physical-replacement"
 
 
@@ -75,7 +80,11 @@ def watch(service, sources, foreign, keys, expected_owned, cover=True):
             name = "moved" if native_id == MOVED_ID else native_id
             exact = [
                 item
-                for item in (foreign_now.get("legacy-" + name), by_key.get(keys[name]))
+                for item in (
+                    foreign_now.get("legacy-" + name)
+                    or (foreign_now.get("independent") if name == "lost" else None),
+                    by_key.get(keys.get(name)),
+                )
                 if item is not None and span(item) == span(src)
             ]
             check(
@@ -222,7 +231,7 @@ def interrupted_move(cli, service, previous_id):
 def exercise(binary, profile, service):
     cli = LocalCLI(binary, profile, service)
     refs = confirm_previous_coverage(cli, service)
-    keys = {name: f"scs1-{cli.route}-{ref}" for name, ref in refs.items()}
+    keys = {}
     reverse = cli.run(
         "route",
         "add",
@@ -250,7 +259,7 @@ def exercise(binary, profile, service):
     with service.lock:
         # The separate legacy service stops maintaining these three blocks. A fourth
         # original is canceled while its old foreign copy remains in the destination.
-        for name in GAPS:
+        for name in LEGACY_STOPPED:
             del service.records["outlook"]["legacy-" + name], foreign["legacy-" + name]
         del service.records["google"]["sibling"], sources["sibling"]
     verify_reverse(cli, reverse, before_src)
@@ -274,6 +283,22 @@ def exercise(binary, profile, service):
         "Only the owner-approved Busy route may enter managed sync.",
     )
     sync(cli, all_routes=True)
+    # Freeze the issued, destination-specific keys by unique provider interval.
+    # A reader who only knows a source reference must not reconstruct a key.
+    for name in GAPS:
+        issued = [
+            row["key"]
+            for row in service.audit()["events"]["outlook"]
+            if row["key"] and span(row["data"]) == span(sources[name])
+        ]
+        check(
+            len(issued) == 1
+            and re.fullmatch(r"scs2-[a-f0-9]{24}-[a-f0-9]{32}", issued[0])
+            and cli.route not in issued[0]
+            and refs[name] not in issued[0],
+            "Missing or correlatable destination key.",
+        )
+        keys[name] = issued[0]
     ids = watch(service, sources, foreign, keys, GAPS)
     created = changes_since(service, 0, "POST", ids.values())
     after_cutover = len(sources)
@@ -309,8 +334,17 @@ def exercise(binary, profile, service):
         del sources["removed"], service.records["google"]["removed"]
     checkpoint = len(service.history)
     sync(cli)
+    changes_since(service, checkpoint, "DELETE", [])
+    # A single absent listing must not authorize a retirement.
+    with closing(sqlite3.connect(profile / "state.sqlite")) as database, database:
+        changed = database.execute(
+            "UPDATE source_proofs SET missing_since=missing_since-61 WHERE route=? AND key=? AND missing_since IS NOT NULL",
+            (cli.route, keys["removed"]),
+        )
+        check(changed.rowcount == 1, "The first missing observation did not persist.")
+    sync(cli)
     cancelled = changes_since(service, checkpoint, "DELETE", [ids["removed"]])
-    remaining = {name: ids[name] for name in ("lost", "moved")}
+    remaining = {name: ids[name] for name in ("moved",)}
     check(
         watch(service, sources, foreign, keys, remaining) == remaining,
         "Canceling one original changed another copy.",
@@ -370,7 +404,7 @@ def exercise(binary, profile, service):
         del service.records["google"][MOVED_ID]
         for name in ("moved", "removed", "sibling"):
             service.records["google"][name] = deepcopy(before_src[name])
-        for name in GAPS:
+        for name in LEGACY_STOPPED:
             key = "legacy-" + name
             service.records["outlook"][key] = deepcopy(before_dest[key])
     cli.run("migration", "observe")

@@ -781,16 +781,8 @@ fn mobile_digest_requires_ownership_and_exact_text_and_native_links_reject_other
         s.done();
         let mut mirror = mirror();
         mirror.mobile_link = Some(digest.clone());
-        let created = if g { gevent() } else { mevent() };
-        let s = Mock::new(kind, vec![json(json!({page:[]})), json(created)]);
-        s.provider.put("folder", &mirror, None).unwrap();
-        let sent = s.done()[1].json();
-        if g {
-            assert_eq!(sent["description"], line)
-        } else {
-            assert_eq!(sent["body"], json!({"contentType":"Text","content":line}))
-        }
         let s = Mock::new(kind, vec![]);
+        assert!(s.provider.put("folder", &mirror, None).is_err());
         mirror.mobile_link = Some("original event subject".into());
         assert!(s.provider.put("folder", &mirror, None).is_err());
         assert!(s.done().is_empty());
@@ -886,16 +878,15 @@ fn caldav_mobile_note_survives_line_folding_and_privacy_redaction() {
     let digest = "e".repeat(64);
     m.mobile_link = Some(digest.clone());
     let line = format!("{}{}:{digest}", crate::MOBILE_PREFIX, KEY);
-    let s = Mock::new(
-        ProviderKind::Icloud,
-        vec![raw(404, ""), version("", "\"a\"")],
-    );
+    let s = Mock::new(ProviderKind::Icloud, vec![]);
     let cal = format!("{}cal/", s.root);
-    s.provider.put(&cal, &m, None).unwrap();
-    let text = s.done()[1].body.clone();
-    assert!(
-        text.replace("\r\n ", "")
-            .contains(&format!("DESCRIPTION:{line}"))
+    assert!(s.provider.put(&cal, &m, None).is_err());
+    assert!(s.done().is_empty());
+    // A historical resource can still be recognized. New writes never add this note.
+    let text = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{KEY}@calendar-sync.synthesiswork.org\r\nDTSTART:20260316T090000Z\r\nDTEND:20260316T100000Z\r\nSUMMARY:Focus time\r\nX-SYNTHESIS-CALENDAR-SYNC:{KEY}\r\nDESCRIPTION:{}\r\n {}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        &line[..60],
+        &line[60..]
     );
     let prop = props(
         "/cal/copy.ics",
@@ -1083,4 +1074,38 @@ fn isolated_calendars_contact_only_the_literal_loopback_service() {
             .unwrap()
             .starts_with("Basic ")
     );
+}
+
+#[test]
+fn paired_properties_and_stripped_identifiers_never_become_editable_sources() {
+    let mut paired = gevent();
+    paired["extendedProperties"] = json!({"private":{"scsOccurrenceV1":"opaque"}});
+    let mut stripped = paired.clone();
+    stripped["extendedProperties"] = json!({});
+    stripped["id"] = json!("e".repeat(64));
+    let mut agenda = paired.clone();
+    agenda["id"] = json!("agenda");
+    agenda["extendedProperties"] = json!({"private":{"scsAgenda":"1"}});
+    let mock = Mock::new(
+        ProviderKind::Google,
+        vec![json(json!({"items":[paired,stripped,agenda]}))],
+    );
+    let rows = mock.provider.events("destination", &window()).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|e| e.mirror_key.is_some() && !e.can_rename));
+    assert_eq!(rows[2].mirror_key.as_deref(), Some("agenda-output"));
+    mock.done();
+}
+
+#[test]
+fn independent_guard_rejects_a_late_manual_reservation_before_post() {
+    let mut m = mirror();
+    m.key = KEY.replacen("scs1", "scs2", 1);
+    m.title = "Busy".into();
+    let mut hold = gevent();
+    hold["summary"] = json!("Reserved");
+    hold["extendedProperties"] = json!({});
+    let mock = Mock::new(ProviderKind::Google, vec![json(json!({"items":[hold]}))]);
+    assert!(mock.provider.put("destination", &m, None).is_err());
+    assert!(mock.done().iter().all(|r| r.method == "GET"));
 }

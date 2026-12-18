@@ -354,6 +354,19 @@ pub fn protected_sources(
     Ok(review::analyze(route, source, destination, &relations, false)?.held)
 }
 
+pub fn linked_outputs(store: &Store, route: &Route, source: &[Event]) -> Result<BTreeSet<String>> {
+    let linked: BTreeSet<_> = storage::decisions(store, false)?
+        .into_iter()
+        .filter(|r| r.disposition == "linked")
+        .map(|r| r.destination)
+        .collect();
+    Ok(source
+        .iter()
+        .filter(|e| linked.contains(&item_key(&route.from, &e.id)))
+        .map(|e| e.id.clone())
+        .collect())
+}
+
 pub fn coverage(
     store: &Store,
     route: &Route,

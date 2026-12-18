@@ -16,9 +16,11 @@ import zipfile
 import zlib
 from pathlib import Path
 
+import prepare_model
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-TITLE = "Synthesis Calendar Sync"
+TITLE = "Synthesis Calendar"
 APP_ID = "org.synthesiswork.CalendarSync"
 CLI = "synthesis-calendar-sync"
 GUI = CLI + "-desktop"
@@ -82,16 +84,39 @@ def macos(binary, out, staging, version, stem):
     mac = contents / "MacOS"
     resources = contents / "Resources"
     resources.mkdir(parents=True)
+    shutil.copyfile(ROOT / "macos/owner_events.py", resources / "owner_events.py")
     include_binaries(binary, mac)
+    prepare_model.include(binary, resources)
     reader = mac / "MacCalendarReader"
     arch = "arm64" if stem.endswith("aarch64-apple-darwin") else "x86_64"
     run(
-        "xcrun", "swiftc", "-O", "-parse-as-library",
-        "-target", arch + "-apple-macosx13.0",
+        "xcrun",
+        "swiftc",
+        "-O",
+        "-parse-as-library",
+        "-target",
+        arch + "-apple-macosx13.0",
         ROOT / "ios/Sources/CalendarIndex/CalendarIndex.swift",
-        HERE / "LocalBlockLinks.swift", HERE / "MacCalendarReader.swift", "-o", reader,
+        ROOT / "ios/Sources/CalendarIndex/Agenda.swift",
+        HERE / "LocalBlockLinks.swift",
+        HERE / "MacCalendarReader.swift",
+        "-o",
+        reader,
     )
     run(reader, "self-check")
+    language = mac / "CalendarLanguageModel"
+    run(
+        "xcrun",
+        "swiftc",
+        "-O",
+        "-parse-as-library",
+        "-target",
+        arch + "-apple-macosx13.0",
+        HERE / "CalendarLanguageModel.swift",
+        "-o",
+        language,
+    )
+    run(language, "self-check")
     shutil.copy2(ROOT / "LICENSE", resources)
     with (contents / "Info.plist").open("wb") as dest:
         plistlib.dump(
@@ -123,7 +148,7 @@ def macos(binary, out, staging, version, stem):
     sign = ["codesign", "--force", "--sign", identity]
     if identity != "-":
         sign.extend(["--timestamp", "--options", "runtime"])
-    for path in [reader, mac / CLI, mac / GUI, app]:
+    for path in [reader, language, mac / CLI, mac / GUI, app]:
         run(*sign, path)
     run("codesign", "--verify", "--deep", "--strict", app)
     link = root / "usr/local/bin" / CLI
@@ -193,6 +218,7 @@ def macos(binary, out, staging, version, stem):
 def windows(binary, out, staging, version, stem):
     bundled = staging / "binaries"
     include_binaries(binary, bundled, ".exe")
+    prepare_model.include(binary, bundled)
     signer = os.environ.get("CALENDAR_WINDOWS_CERTIFICATE_SHA1")
     dlib = os.environ.get("CALENDAR_WINDOWS_SIGNING_DLIB")
     metadata = os.environ.get("CALENDAR_WINDOWS_SIGNING_METADATA")
@@ -229,6 +255,10 @@ def windows(binary, out, staging, version, stem):
         for name in [CLI, GUI]:
             archive.write(bundled / (name + ".exe"), name + ".exe")
         archive.write(ROOT / "LICENSE", "LICENSE.txt")
+        model = bundled / prepare_model.FOLDER
+        if model.is_dir():
+            for resource in sorted(model.iterdir()):
+                archive.write(resource, resource.relative_to(bundled))
     program = (
         shutil.which("ISCC.exe")
         or Path(os.environ.get("ProgramFiles(x86)", "")) / "Inno Setup 6/ISCC.exe"
@@ -262,6 +292,7 @@ def windows(binary, out, staging, version, stem):
 def linux(binary, out, staging, version, stem, target):
     payload = staging / stem
     include_binaries(binary, payload / "bin")
+    prepare_model.include(binary, payload / "bin")
     (payload / "calendar-sync.png").write_bytes(icon(256))
     for file in ["calendar-sync.desktop", "install.sh", "uninstall.sh"]:
         shutil.copy2(HERE / file, payload / file)
@@ -273,6 +304,8 @@ def linux(binary, out, staging, version, stem, target):
         archive.add(payload, arcname=stem)
     root = staging / "debian"
     include_binaries(binary, root / "usr/bin")
+    (root / "usr/share/synthesis-calendar-sync").mkdir(parents=True, exist_ok=True)
+    prepare_model.include(binary, root / "usr/share/synthesis-calendar-sync")
     for source, relative in [
         (
             payload / "calendar-sync.png",

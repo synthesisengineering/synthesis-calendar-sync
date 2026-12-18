@@ -1,6 +1,6 @@
 use crate::view::{self, card, field, list, muted};
-use chrono::{DateTime, Utc};
-use eframe::egui::{Color32, Ui};
+use chrono::{DateTime, Local, Utc};
+use eframe::egui::{self, Color32, RichText, Ui};
 use serde_json::Value;
 
 fn worker_state(row: &Value) -> (&'static str, &'static str) {
@@ -65,6 +65,12 @@ fn badge(ui: &mut Ui, ok: bool, label: &str) {
 }
 
 pub fn summary(status: &Value) -> String {
+    if let Some(pair) = paired(status) {
+        let owner = pair["primary"]
+            .as_str()
+            .map_or_else(|| "Primary unconfirmed".into(), |s| format!("{s} primary"));
+        return format!("{owner} · {}", headline(pair));
+    }
     let jobs = list(status, "local_workers");
     if jobs.iter().any(|row| {
         matches!(
@@ -101,7 +107,275 @@ pub fn summary(status: &Value) -> String {
     format!("This Mac · {directions} {noun} · Busy only{review}")
 }
 
+pub fn paired(status: &Value) -> Option<&Value> {
+    list(status, "local_workers")
+        .iter()
+        .find(|r| r["kind"] == "paired")
+}
+
+fn report_state(pair: &Value) -> &str {
+    let state = field(pair, "state");
+    if state == "settings_pending"
+        && pair["holds"].is_null()
+        && list(pair, "devices").iter().any(|m| m["state"] == "failed")
+    {
+        return "failed";
+    }
+    state
+}
+
+fn headline(pair: &Value) -> String {
+    let n = list(pair, "routes").len();
+    match report_state(pair) {
+        "no_directions" => "No active sync directions".into(),
+        "settings_pending" => "Waiting for both Macs to check the new settings".into(),
+        "current" if n == 0 => "Only protected time is active".into(),
+        "current" if n == 1 => "One direction is up to date".into(),
+        "current" => format!("All {n} directions are up to date"),
+        "standby_attention" => format!(
+            "{} of {n} directions verified · Check both Macs",
+            count(pair, "healthy")
+        ),
+        "review" => format!(
+            "{} of {n} directions verified · Review needed",
+            count(pair, "healthy")
+        ),
+        "conflict" => "The two Macs disagree about the primary".into(),
+        "pending" => "Waiting for a calendar to confirm a change".into(),
+        "failed" => "A scheduled check failed".into(),
+        "paused" => "Sync is paused".into(),
+        "stale" | "expired" => "The last check is overdue".into(),
+        "checking" => "Waiting for the next full calendar check".into(),
+        _ => "Waiting for a current primary report".into(),
+    }
+}
+
+fn when(value: &Value) -> String {
+    let Some(t) = value
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+    else {
+        return "No report yet".into();
+    };
+    let local = t.with_timezone(&Local);
+    let now = Local::now();
+    let age = now.signed_duration_since(local).num_seconds();
+    let relative = match age {
+        ..0 => "Check clock".to_string(),
+        0..60 => "Just now".into(),
+        60..3600 => format!("{} min ago", age / 60),
+        3600..86400 => format!("{} hr ago", age / 3600),
+        _ => format!("{} days ago", age / 86400),
+    };
+    let format = if now.date_naive() == local.date_naive() {
+        "%-I:%M:%S %p"
+    } else {
+        "%b %-d, %-I:%M %p"
+    };
+    format!("{} · {relative}", local.format(format))
+}
+
+fn mac_card(ui: &mut Ui, mac: &Value) {
+    let state = field(mac, "state");
+    let role = match state {
+        "primary" => "Primary",
+        "standby" => "Standby",
+        "checking" => "Checking",
+        "failed" => "Check failed",
+        "stale" | "expired" => "Check overdue",
+        "invalid" => "Check clock",
+        "paused" => "Paused",
+        "pending" => "Pending change",
+        "conflict" => "Conflict",
+        "previous" => "Previous check",
+        _ => "Waiting for report",
+    };
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(field(mac, "name")).size(19.).strong());
+            if mac["here"] == true {
+                muted(ui, "This Mac");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (fill, ink) = match state {
+                    "primary" => (view::PINE, Color32::WHITE),
+                    "standby" => (view::WASH, view::PINE),
+                    _ => (
+                        Color32::from_rgb(255, 241, 220),
+                        Color32::from_rgb(128, 65, 18),
+                    ),
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(role).color(ink).strong());
+                    });
+            });
+        });
+        muted(ui, "Last check-in");
+        ui.label(when(&mac["at"]));
+    });
+}
+
+fn show_pair(ui: &mut Ui, pair: &Value) {
+    let ok = pair["state"] == "current";
+    let color = if ok {
+        view::PINE
+    } else {
+        Color32::from_rgb(136, 67, 23)
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(headline(pair))
+                .color(color)
+                .size(19.)
+                .strong(),
+        );
+        if let Some(primary) = pair["primary"].as_str() {
+            ui.strong(format!("· {primary} primary"));
+        }
+    });
+    let devices = list(pair, "devices");
+    ui.add_space(4.);
+    if devices.len() == 2 && ui.available_width() >= 565. {
+        ui.columns(2, |cols| {
+            for (col, mac) in cols.iter_mut().zip(devices) {
+                mac_card(col, mac);
+            }
+        });
+    } else {
+        for mac in devices {
+            mac_card(ui, mac);
+        }
+    }
+    if !ok {
+        let help = match report_state(pair) {
+            "failed" => {
+                "The last check could not confirm coverage. Keep the jobs running. Check again after the next five-minute pass."
+            }
+            "settings_pending" => {
+                "The Macs reported different sync settings. Wait for both to check the same version before changing any directions."
+            }
+            "standby_attention" => {
+                "The primary checked coverage. The other Mac has not confirmed standby. Check whether it is awake, signed in and receiving iCloud Drive updates."
+            }
+            "pending" | "checking" => {
+                "The next completed primary pass will confirm coverage. Keep the current sync jobs running."
+            }
+            "review" => {
+                "Review the affected destination before making changes. Directions to the same calendar share a coverage check."
+            }
+            "conflict" => {
+                "Wait for both Macs to report the same writer. Do not start another sync job."
+            }
+            "paused" => "The paired workers are observing only.",
+            _ => {
+                "Coverage is unconfirmed. Check that both Macs are signed in, online and receiving iCloud Drive updates."
+            }
+        };
+        ui.label(help);
+    }
+    ui.add_space(4.);
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Busy time").strong().size(18.));
+            if let Some(n) = pair["holds"].as_u64() {
+                muted(ui, format!("{n} managed blocks · Next 30 days"));
+            }
+        });
+        for route in list(pair, "routes") {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!(
+                    "{} to {}",
+                    field(route, "from"),
+                    field(route, "to")
+                ));
+                let state = field(route, "state");
+                let label = match state {
+                    "current" => "Up to date",
+                    "gap" => "Gap found",
+                    "pending" => "Pending",
+                    "review" => "Review needed",
+                    _ => "Unconfirmed",
+                };
+                if let Some(n) = route["holds"].as_u64() {
+                    let unit = if route["shared"] == true {
+                        "combined"
+                    } else {
+                        "blocks"
+                    };
+                    muted(ui, format!("{n} {unit}"));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    badge(ui, state == "current", label)
+                });
+            });
+        }
+        if pair["checked_at"].is_string() {
+            ui.separator();
+            muted(
+                ui,
+                format!(
+                    "Coverage checked {} · {} protected times covered once",
+                    when(&pair["checked_at"]),
+                    count(pair, "protected")
+                ),
+            );
+            muted(
+                ui,
+                format!(
+                    "{} gaps · {} new duplicates · {} returned copies · {} seconds overlapping",
+                    count(pair, "missing"),
+                    count(pair, "duplicates"),
+                    count(pair, "returned"),
+                    count(pair, "overlap_seconds")
+                ),
+            );
+            if pair["unresolved"].is_number() || pair["gap_minutes"].is_number() {
+                ui.label(format!(
+                    "{} awaiting a decision · {} excluded · {} unprotected minutes",
+                    count(pair, "unresolved"),
+                    count(pair, "excluded"),
+                    count(pair, "gap_minutes")
+                ));
+                if pair["unresolved"].as_u64().unwrap_or_default() > 0 {
+                    muted(
+                        ui,
+                        "Open Review reservations below to decide what needs protection.",
+                    );
+                }
+            }
+            if pair["review"] != 0 || pair["delayed"] != 0 {
+                ui.label(format!(
+                    "iCloud · {} to review · {} awaiting confirmation",
+                    count(pair, "review"),
+                    count(pair, "delayed")
+                ));
+            }
+        }
+    });
+    muted(
+        ui,
+        "Both Macs check every five minutes. Times are local. Combined counts include all sources and count once per destination.",
+    );
+    ui.collapsing("How automatic failover works",|ui|{
+        if let Some(t)=pair["expires"].as_str(){
+            ui.label(format!("Last reported lease ends {}",view::local_stamp(t)));
+        }
+        ui.label("Only the primary writes. After 15 minutes without renewal, the other Mac can take over on its next successful check. A handoff waits for pending writes to settle. Refresh reads reports only.");
+    });
+}
+
 pub fn local(ui: &mut Ui, status: &Value) {
+    if let Some(pair) = paired(status) {
+        show_pair(ui, pair);
+        return;
+    }
     let workers = list(status, "local_workers");
     if workers.is_empty() {
         return;
@@ -194,6 +468,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_failed_check_takes_precedence_over_missing_settings() {
+        let status = json!({"local_workers":[{"kind":"paired","state":"settings_pending",
+          "devices":[{"name":"Home","state":"failed"},{"name":"Travel","state":"expired"}]}]});
+        assert_eq!(
+            summary(&status),
+            "Primary unconfirmed · A scheduled check failed"
+        );
+        let mut ui = Screen::new();
+        ui.frame(None, |ui, _| local(ui, &status));
+        assert!(ui.has("Check failed"));
+        assert!(ui.has("A scheduled check failed"));
+    }
+    #[test]
     fn summary_distinguishes_schedule_from_failed_or_old_reports() {
         let mut data = json!({"local_workers":[{"state":"current","directions":4},{"state":"review","directions":1}]});
         assert_eq!(
@@ -228,5 +515,46 @@ mod tests {
         assert!(!screen.has("private title"));
         assert_eq!(age("1970-01-01T00:00:00Z", 900), Some(900));
         assert_eq!(age("1970-01-01T00:00:01Z", 0), None);
+    }
+}
+
+#[cfg(test)]
+mod paired_tests {
+    use super::*;
+    use crate::test_ui::Screen;
+    use serde_json::json;
+    #[test]
+    fn displays_both_devices_seven_directions_and_a_stale_warning() {
+        let mut status = json!({"local_workers":[{"kind":"paired","primary":"Travel","state":"current","healthy":7,"directions":7,"holds":14,
+            "devices":[{"name":"Home","state":"standby","at":"2027-03-16T17:02:01Z"},{"name":"Travel","state":"primary","here":true,"at":"2027-03-16T17:03:04Z"}],
+            "routes":[{"from":"A","to":"B","state":"current"},{"from":"B","to":"A","state":"current"},{"from":"A","to":"C","state":"current","shared":true,"holds":3},{"from":"B","to":"C","state":"current","shared":true,"holds":3},{"from":"C","to":"A","state":"current"},{"from":"C","to":"B","state":"current"},{"from":"A","to":"iCloud","state":"current"}]}]});
+        let mut ui = Screen::new();
+        ui.frame(None, |ui, _| local(ui, &status));
+        for expected in [
+            "Home",
+            "Travel",
+            "This Mac",
+            "Standby",
+            "Primary",
+            "Last check-in",
+            "A to B",
+            "B to A",
+            "B to C",
+            "A to C",
+            "C to A",
+            "C to B",
+            "All 7 directions are up to date",
+            "A to iCloud",
+            "14 managed blocks",
+            "3 combined",
+        ] {
+            assert!(ui.has(expected), "{expected}");
+        }
+        assert!(!ui.has("Scheduled on this Mac"));
+        assert!(summary(&status).contains("Travel primary"));
+        status["local_workers"][0]["state"] = json!("stale");
+        status["local_workers"][0]["primary"] = Value::Null;
+        assert!(summary(&status).contains("overdue"));
+        assert!(!summary(&status).contains("up to date"));
     }
 }

@@ -125,6 +125,73 @@ fn enrolled(tx: &Transaction<'_>, id: &str) -> Result<bool> {
         .optional()?
         .unwrap_or(false))
 }
+/// Attempts count at dispatch, including lost replies and explicit rejections.
+/// Only the authority clock advances this rolling window.
+fn attempts(tx: &Transaction<'_>, now: i64) -> Result<Value> {
+    let mut total = 0;
+    let mut retirements = 0;
+    let mut by_destination = serde_json::Map::new();
+    let mut stmt=tx.prepare("SELECT destination,SUM(1-retired),SUM(retired) FROM write_attempts WHERE sent>?1 GROUP BY destination")?;
+    let mut records = stmt.query([now - 600])?;
+    while let Some(row) = records.next()? {
+        let count: i64 = row.get(1)?;
+        total += count;
+        retirements += row.get::<_, i64>(2)?;
+        by_destination.insert(row.get(0)?, json!(count));
+    }
+    Ok(json!({"total":total,"retirements":retirements,"destinations":by_destination}))
+}
+fn count_attempt(
+    tx: &Transaction<'_>,
+    cipher: &JournalCipher,
+    intent: &Intent,
+    token: &str,
+    policy: &str,
+    now: i64,
+) -> Result<()> {
+    let body: Vec<u8> = tx.query_row("SELECT body FROM portable WHERE id=1", [], |r| r.get(0))?;
+    let snapshot: Value = open(cipher, policy, body)?;
+    let destination = if let Some(routes) = snapshot["routes"].as_array() {
+        let raw = routes
+            .iter()
+            .find(|route| route["id"] == intent.route)
+            .context("The approved direction is missing")?;
+        let route: calendar_sync_core::Route = serde_json::from_value(raw.clone())?;
+        ensure!(
+            route.protected() && intent.mirror.key.starts_with(&route.prefix()),
+            "The destination marker does not match the current direction"
+        );
+        ensure!(
+            route.enabled != matches!(intent.kind, Kind::Retire),
+            "The requested action does not match the active direction"
+        );
+        fingerprint(&["destination-budget", &route.to.account, &route.to.calendar])
+    } else {
+        // The isolated authority harness has no accounts or provider connections.
+        ensure!(cfg!(test), "The authority lacks a verified route snapshot");
+        intent.route.clone()
+    };
+    if matches!(intent.kind, Kind::Redact | Kind::Retire) {
+        return Ok(());
+    }
+    tx.execute("DELETE FROM write_attempts WHERE sent<=?1", [now - 600])?;
+    let usage = attempts(tx, now)?;
+    let retired = matches!(intent.kind, Kind::Delete);
+    ensure!(
+        if retired {
+            usage["retirements"].as_i64().unwrap_or(2) < 2
+        } else {
+            usage["total"].as_i64().unwrap_or(12) < 12
+                && usage["destinations"][&destination].as_i64().unwrap_or(0) < 5
+        },
+        "Ten-minute write allowance reached. Review the remaining changes"
+    );
+    tx.execute(
+        "INSERT INTO write_attempts VALUES(?1,?2,?3,?4)",
+        params![token, destination, now, retired],
+    )?;
+    Ok(())
+}
 fn status(tx: &Transaction<'_>, device: &str, now: i64) -> Result<Value> {
     let s = state(tx)?;
     let eligible = enrolled(tx, device)?;
@@ -155,7 +222,8 @@ fn status(tx: &Transaction<'_>, device: &str, now: i64) -> Result<Value> {
         json!({"attached":true,"can_configure":can_configure,"device":device,"role":role,"enrolled":eligible,"holder":s.holder,"generation":s.generation,
         "expires":s.expires,"last_progress":s.last,"gap_since":s.gap,"last_gap_seconds":s.last_gap,"authority_time":now,"lease_seconds":s.seconds,
         "conflict":s.conflict.as_deref().map(serde_json::from_str::<Value>).transpose()?,"policy":s.policy,"observing":s.observing,
-        "pending":pending,"in_flight":issued,"settling":s.observing && issued>0,"devices":devices}),
+        "pending":pending,"in_flight":issued,"settling":s.observing && issued>0,"devices":devices,
+        "write_attempts":attempts(tx,now)?}),
     )
 }
 fn validate(s: &State, device: &str, f: &Fence, now: i64) -> Result<()> {
@@ -277,6 +345,11 @@ fn identity(route: &str, key: &str) -> Result<()> {
         valid_route(route)
             && key
                 .strip_prefix(&format!("scs1-{route}-"))
+                .or_else(|| key
+                    .strip_prefix("scs2-")?
+                    .split_once('-')
+                    .filter(|(p, _)| valid_route(p))
+                    .map(|(_, suffix)| suffix))
                 .is_some_and(|s| s.len() == 32
                     && s.bytes()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
@@ -296,7 +369,7 @@ fn valid_policy(value: &str) -> Result<()> {
 }
 pub(super) fn matches_proof(intent: &Intent, result: Option<&Tracked>, replaced: bool) -> bool {
     match (&intent.kind, result) {
-        (Kind::Delete, None) => intent.previous.is_some(),
+        (Kind::Delete | Kind::Retire, None) => intent.previous.is_some(),
         (Kind::Redact, None) => intent.previous.is_some(),
         (Kind::Put, Some(observed)) => {
             observed.mirror == intent.mirror
@@ -336,6 +409,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS ownership_review(id INTEGER PRIMARY KEY CHECK(id=1),previous TEXT,suppressed INTEGER);
     CREATE TABLE IF NOT EXISTS pending_policy(key TEXT PRIMARY KEY,policy TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS dispatch_proofs(token TEXT PRIMARY KEY,operation TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS write_attempts(token TEXT PRIMARY KEY,destination TEXT NOT NULL,sent INTEGER NOT NULL,retired INTEGER NOT NULL CHECK(retired IN (0,1)));
     CREATE TABLE IF NOT EXISTS tombstones(key TEXT PRIMARY KEY,route TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS pending_route ON pending(route);
     CREATE TABLE IF NOT EXISTS confirmed(key TEXT PRIMARY KEY,route TEXT NOT NULL,body BLOB NOT NULL);
@@ -507,17 +581,16 @@ pub(super) fn apply(
                 !s.observing && s.policy.is_some(),
                 "Leave observation with an approved policy before handing back"
             );
-            if s.holder.as_deref() == Some(&target) && s.expires > now {
-                tx.execute(
-                    "UPDATE ownership_review SET suppressed=?1 WHERE id=1",
-                    [s.generation],
-                )?;
+            let retained = s.holder.as_deref() == Some(&target) && s.expires > now;
+            // An explicit choice settles the election even if it changes the
+            // holder. A passive poll from the displaced holder isn't a new bid.
+            tx.execute(
+                "INSERT OR REPLACE INTO ownership_review(id,previous,suppressed) VALUES(1,NULL,?1)",
+                [s.generation + i64::from(!retained)],
+            )?;
+            if retained {
                 tx.execute("UPDATE leadership SET conflict=NULL WHERE id=1", [])?;
             } else {
-                tx.execute(
-                    "INSERT OR REPLACE INTO ownership_review(id,previous) VALUES(1,?1)",
-                    [s.holder.as_deref()],
-                )?;
                 tx.execute(
                     "INSERT OR REPLACE INTO policy_owner VALUES(1,?1)",
                     [&target],
@@ -634,7 +707,16 @@ pub(super) fn apply(
                 "This device does not match the shared approved policy"
             );
             if enrolled(&tx, &device)? {
-                if generation == s.generation && (s.holder.is_none() || s.expires <= now) {
+                let unresolved_bid = s
+                    .conflict
+                    .as_deref()
+                    .map(serde_json::from_str::<Value>)
+                    .transpose()?
+                    .is_some_and(|c| c["kind"] != "returning_device");
+                if !unresolved_bid
+                    && generation == s.generation
+                    && (s.holder.is_none() || s.expires <= now)
+                {
                     tx.execute(
                         "INSERT OR REPLACE INTO ownership_review(id,previous) VALUES(1,?1)",
                         [s.holder.as_deref()],
@@ -644,17 +726,19 @@ pub(super) fn apply(
                         [&device],
                     )?;
                     tx.execute("UPDATE leadership SET holder=?1,generation=generation+1,expires=?2,conflict=NULL WHERE id=1",params![device,now+s.seconds])?;
-                } else if s.holder.as_deref() != Some(&device)
+                } else if !unresolved_bid
+                    && s.holder.as_deref() != Some(&device)
                     && (explicit || generation != s.generation)
-                    && !tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM ownership_review WHERE suppressed=?1)",
-                        [s.generation],
-                        |r| r.get::<_, bool>(0),
-                    )?
+                    && ((explicit && generation == s.generation)
+                        || !tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM ownership_review WHERE suppressed=?1)",
+                            [s.generation],
+                            |r| r.get::<_, bool>(0),
+                        )?)
                 {
                     let conflict = json!({"holder":s.holder,"requester":device,"generation":s.generation,"at":now});
                     tx.execute(
-                        "UPDATE leadership SET conflict=COALESCE(conflict,?1) WHERE id=1",
+                        "UPDATE leadership SET conflict=?1 WHERE id=1",
                         [conflict.to_string()],
                     )?;
                 }
@@ -720,8 +804,22 @@ pub(super) fn apply(
             )?;
             json!({"token":token})
         }
-        Request::Dispatch { fence, key, token } => {
+        Request::Dispatch {
+            fence,
+            key: marker,
+            token,
+        } => {
             validate(&s, &device, &fence, now)?;
+            ensure!(
+                s.conflict.is_none(),
+                "Resolve the sync computer conflict before dispatch"
+            );
+            if marker.starts_with("scs2-") {
+                let cipher = key(dir, &tx)?;
+                let pending = inspect(&tx, &cipher, &marker, &token)?;
+                count_attempt(&tx, &cipher, &pending.intent, &token, &fence.policy, now)?;
+            }
+            let key = marker;
             ensure!(tx.execute("UPDATE pending SET issued=1 WHERE key=?1 AND token=?2 AND generation=?3 AND issued=0",params![key,token,s.generation])?==1,
                 "This write is fenced or has already been issued; completing a readback is required");
             Value::Null

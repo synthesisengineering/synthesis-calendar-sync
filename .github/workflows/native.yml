@@ -221,7 +221,7 @@ jobs:
       - name: Assemble native installer and portable archive
         run: python packaging/package.py --bin-dir target/release --target ${{ matrix.target }} --output artifacts
       - name: Check out the ecosystem installer's verified source for the integration test
-        if: runner.os != 'macOS' && !inputs.signing
+        if: ${{ !inputs.signing }}
         uses: actions/checkout@v4
         with:
           repository: synthesisengineering/synthesis-skills
@@ -240,14 +240,18 @@ jobs:
       - name: Exercise the ecosystem installer, offline reinstall and Start menu (Windows)
         if: runner.os == 'Windows' && !inputs.signing
         run: python packaging/ecosystem_smoke.py --installer ecosystem-fixture/skills/synthesis-onboarding/scripts/calendar_sync_install.py --packages artifacts --target ${{ matrix.target }} --screenshot captures/ecosystem.png
+      - name: Include the independent install and removal check
+        if: ${{ !inputs.signing }}
+        shell: bash
+        run: echo 'CHANNEL_CHECK=--ecosystem ecosystem-fixture/skills/synthesis-onboarding/scripts/calendar_sync_install.py' >> "$GITHUB_ENV"
       - name: Exercise installed CLI and GUI (Linux display)
         if: runner.os == 'Linux'
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
-        run: xvfb-run -a dbus-run-session -- python packaging/smoke.py --install --packages artifacts --target ${{ matrix.target }} --screenshot captures/desktop.png
+        run: xvfb-run -a dbus-run-session -- python packaging/smoke.py --install ${{ env.CHANNEL_CHECK }} --packages artifacts --target ${{ matrix.target }} --screenshot captures/desktop.png
       - name: Exercise installed CLI and GUI (Mac and Windows)
         if: runner.os != 'Linux'
-        run: python packaging/smoke.py --install --packages artifacts --target ${{ matrix.target }} --screenshot captures/desktop.png
+        run: python packaging/smoke.py --install ${{ env.CHANNEL_CHECK }} --packages artifacts --target ${{ matrix.target }} --screenshot captures/desktop.png
       - uses: actions/upload-artifact@v4
         with:
           name: package-${{ matrix.target }}

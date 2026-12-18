@@ -1,6 +1,9 @@
 //! Per-user background runner. The installer never connects or enables a route.
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
+mod classifier;
+mod managed;
+pub(crate) use classifier::model;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -15,7 +18,11 @@ pub enum ServiceCommand {
         dry_run: bool,
     },
     Status,
-    Uninstall,
+    Uninstall {
+        /// Uninstall the application managing this user's job, including custom profiles.
+        #[arg(long)]
+        installed_app: bool,
+    },
 }
 const MARK: &str = "Synthesis Calendar Sync managed background worker";
 
@@ -129,7 +136,7 @@ mod platform {
             .join("systemd/user")
             .join(UNIT))
     }
-    fn quote(s: &str) -> Result<String> {
+    pub(super) fn quote(s: &str) -> Result<String> {
         ensure!(
             !s.contains(['\n', '\r', '\0']),
             "Unsupported character in service path"
@@ -217,8 +224,9 @@ mod platform {
             return Ok(false);
         }
         let raw = String::from_utf8_lossy(&out.stdout).replace('\0', "");
+        let exe = std::env::current_exe()?.canonicalize()?;
         ensure!(
-            raw.contains(MARK),
+            raw.contains(MARK) && raw.contains(&format!("<Command>{}</Command>", xml(text(&exe)?))),
             "A different task already uses this name"
         );
         Ok(true)
@@ -262,7 +270,22 @@ $folder.DeleteTask('Synthesis Calendar Sync',0)"#;
 
 pub fn run(dir: &Path, action: ServiceCommand) -> Result<Value> {
     let path = platform::file(dir)?;
-    let existed = path.try_exists()?;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    if matches!(action, ServiceCommand::Install { dry_run: true }) {
+        let definition = platform::definition(&exe, &std::path::absolute(dir)?)?;
+        return Ok(json!({"dry_run":true,"path":path,"definition":definition}));
+    }
+    let existed = match path.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file(),
+                "The startup definition must be a regular file"
+            );
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
     let saved = if existed {
         let saved = definition_text(fs::read(&path)?)?;
         ensure!(
@@ -273,47 +296,74 @@ pub fn run(dir: &Path, action: ServiceCommand) -> Result<Value> {
     } else {
         None
     };
+    let active = platform::active()?;
+    let matches_installation = if let Some(saved) = saved.as_deref() {
+        let profile = match dir.canonicalize() {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::path::absolute(dir)?,
+            Err(error) => return Err(error.into()),
+        };
+        saved == platform::definition(&exe, &profile)?
+    } else {
+        !active
+    };
     match action {
-        ServiceCommand::Status => {
-            Ok(json!({"installed":existed,"registered":platform::active()?,"path":path}))
-        }
-        ServiceCommand::Uninstall => {
-            // The Windows installer can remove a verified per-user scheduled task
-            // even when an earlier installation used a custom data directory.
-            #[cfg(windows)]
-            if !existed {
-                platform::stop(&path)?;
-            }
+        ServiceCommand::Status => Ok(
+            json!({"installed":existed,"registered":active,"matches_installation":matches_installation,"path":path}),
+        ),
+        ServiceCommand::Uninstall { installed_app } => {
+            let same_program = if installed_app && let Some(saved) = &saved {
+                #[cfg(target_os = "windows")]
+                let marker = format!(
+                    "<Command>{}</Command><Arguments>--data-dir ",
+                    xml(text(&exe)?)
+                );
+                #[cfg(target_os = "macos")]
+                let marker = format!(
+                    "<array><string>{}</string><string>--data-dir</string>",
+                    xml(text(&exe)?)
+                );
+                #[cfg(target_os = "linux")]
+                let marker = format!("ExecStart={} --data-dir ", platform::quote(text(&exe)?)?);
+                saved.contains(&marker)
+            } else {
+                false
+            };
+            ensure!(
+                matches_installation || same_program,
+                "A different app or profile manages this background job. Remove it from the original installation."
+            );
             if existed {
                 platform::stop(&path)?;
                 fs::remove_file(&path)?;
             }
             Ok(json!({"installed":false}))
         }
-        ServiceCommand::Install { dry_run } => {
-            let exe = std::env::current_exe()?.canonicalize()?;
-            let dir = if dry_run {
-                std::path::absolute(dir)?
-            } else {
-                fs::create_dir_all(dir)?;
-                dir.canonicalize()?
-            };
-            let definition = platform::definition(&exe, &dir)?;
-            if dry_run {
-                return Ok(json!({"dry_run":true,"path":path,"definition":definition}));
-            }
-            if saved.as_deref() == Some(definition.as_str()) && platform::active()? {
+        ServiceCommand::Install { .. } => {
+            ensure!(
+                matches_installation,
+                "This computer already has a different startup job. Open the active installation to manage it."
+            );
+            if active {
                 return Ok(json!({"installed":true,"path":path}));
             }
-            if existed {
-                platform::stop(&path)?;
+            if !existed {
+                fs::create_dir_all(dir)?;
+                let definition = platform::definition(&exe, &dir.canonicalize()?)?;
+                fs::create_dir_all(path.parent().context("Invalid service definition path")?)?;
+                #[cfg(windows)]
+                let encoded = windows_xml(&definition);
+                #[cfg(not(windows))]
+                let encoded = definition.as_bytes().to_vec();
+                // Never overwrite an intervening registration from another channel.
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.write_all(&encoded)?;
+                file.sync_all()?;
             }
-            fs::create_dir_all(path.parent().context("Invalid service definition path")?)?;
-            #[cfg(windows)]
-            let encoded = windows_xml(&definition);
-            #[cfg(not(windows))]
-            let encoded = definition.as_bytes();
-            fs::write(&path, encoded)?;
             platform::start(&path)?;
             Ok(json!({"installed":true,"path":path}))
         }

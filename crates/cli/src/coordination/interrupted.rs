@@ -72,9 +72,7 @@ fn verify_keys(route: &Route, keys: &mut [String], evidence: &str) -> Result<()>
     ensure!(
         keys.len() == 2
             && keys[0] != keys[1]
-            && keys
-                .iter()
-                .all(|k| k.starts_with(&format!("scs1-{}-", route.id)))
+            && keys.iter().all(|k| k.starts_with(&route.prefix()))
             && fingerprint(&["interrupted-fixture-v1", &route.id, &keys[0], &keys[1]]) == evidence,
         "The two owned keys do not match the archived provider"
     );

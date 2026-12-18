@@ -4,14 +4,71 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-pub const INK: Color32 = Color32::from_rgb(31, 51, 46);
-pub const MUTED: Color32 = Color32::from_rgb(82, 103, 94);
-pub const PINE: Color32 = Color32::from_rgb(25, 74, 61);
-pub const EDGE: Color32 = Color32::from_rgb(204, 218, 208);
-pub const PAPER: Color32 = Color32::from_rgb(247, 249, 245);
-pub const WASH: Color32 = Color32::from_rgb(233, 241, 233);
+pub const INK: Color32 = Color32::from_rgb(27, 41, 51);
+pub const MUTED: Color32 = Color32::from_rgb(85, 101, 116);
+pub const PINE: Color32 = Color32::from_rgb(12, 101, 91);
+pub const EDGE: Color32 = Color32::from_rgb(222, 229, 233);
+pub const PAPER: Color32 = Color32::from_rgb(248, 250, 251);
+pub const WASH: Color32 = Color32::from_rgb(230, 244, 240);
+
+pub fn semibold() -> egui::FontFamily {
+    egui::FontFamily::Name("Calendar Semibold".into())
+}
+fn platform_fonts(ctx: &egui::Context) {
+    // Load fonts already installed on the device. Never bundle proprietary fonts.
+    let mut defs = egui::FontDefinitions::default();
+    let family = egui::FontFamily::Proportional;
+    let regular = defs.families[&family].clone();
+    defs.families.insert(semibold(), regular);
+    #[cfg(target_os = "macos")]
+    let faces = [
+        ("/System/Library/Fonts/Avenir Next.ttc", 5, family),
+        ("/System/Library/Fonts/Avenir Next.ttc", 2, semibold()),
+    ];
+    #[cfg(target_os = "windows")]
+    let faces = [
+        (r"C:\Windows\Fonts\segoeui.ttf", 0, family),
+        (r"C:\Windows\Fonts\seguisb.ttf", 0, semibold()),
+    ];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let faces = [
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0, family),
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            0,
+            semibold(),
+        ),
+    ];
+    for (path, index, name) in faces {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if index > 0
+            && (bytes.get(0..4) != Some(b"ttcf")
+                || bytes
+                    .get(8..12)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_be_bytes)
+                    .unwrap_or(0)
+                    <= index)
+        {
+            continue;
+        }
+        let key = format!("native-{path}-{index}");
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        defs.font_data.insert(key.clone(), data.into());
+        defs.families
+            .get_mut(&name)
+            .expect("initialized family")
+            .insert(0, key);
+    }
+    ctx.set_fonts(defs);
+}
 
 pub fn style(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Light);
+    platform_fonts(ctx);
     let mut s = egui::Style {
         visuals: egui::Visuals::light(),
         ..(*ctx.style()).clone()
@@ -20,8 +77,21 @@ pub fn style(ctx: &egui::Context) {
     s.visuals.panel_fill = PAPER;
     s.visuals.window_fill = Color32::WHITE;
     s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, EDGE);
-    s.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
-    s.visuals.widgets.hovered.weak_bg_fill = WASH;
+    s.visuals.selection.bg_fill = Color32::from_rgb(210, 235, 228);
+    s.visuals.extreme_bg_color = Color32::WHITE;
+    s.visuals.widgets.inactive.bg_fill = Color32::from_rgb(238, 244, 246);
+    s.visuals.hyperlink_color = PINE;
+    s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(241, 245, 247);
+    s.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(222, 240, 235);
+    s.visuals.widgets.active.weak_bg_fill = WASH;
+    for state in [
+        &mut s.visuals.widgets.inactive,
+        &mut s.visuals.widgets.hovered,
+        &mut s.visuals.widgets.active,
+        &mut s.visuals.widgets.open,
+    ] {
+        state.corner_radius = egui::CornerRadius::same(7);
+    }
     s.visuals.selection.stroke = Stroke::new(1.0_f32, PINE);
     s.spacing.item_spacing = egui::vec2(10., 8.);
     s.spacing.interact_size.y = 32.;
@@ -32,7 +102,32 @@ pub fn style(ctx: &egui::Context) {
         .insert(egui::TextStyle::Button, FontId::proportional(14.0));
     s.text_styles
         .insert(egui::TextStyle::Heading, FontId::proportional(32.0));
-    ctx.set_style(s);
+    ctx.set_style_of(egui::Theme::Light, s.clone());
+    ctx.set_style_of(egui::Theme::Dark, s);
+}
+
+pub fn contrast(ctx: &egui::Context, active: bool) {
+    let mut s = (*ctx.style()).clone();
+    let v = &mut s.visuals;
+    v.override_text_color = Some(if active { Color32::BLACK } else { INK });
+    v.widgets.inactive.bg_stroke = if active {
+        Stroke::new(1.5_f32, INK)
+    } else {
+        Stroke::new(1_f32, EDGE)
+    };
+    v.selection.stroke = if active {
+        Stroke::new(2.5_f32, Color32::BLACK)
+    } else {
+        Stroke::new(1_f32, PINE)
+    };
+    v.hyperlink_color = if active {
+        Color32::from_rgb(0, 54, 92)
+    } else {
+        PINE
+    };
+    v.panel_fill = if active { Color32::WHITE } else { PAPER };
+    ctx.set_style_of(egui::Theme::Light, s.clone());
+    ctx.set_style_of(egui::Theme::Dark, s);
 }
 
 pub fn card() -> Frame {
@@ -97,7 +192,7 @@ pub fn slots(v: &Value) -> Result<Vec<Slot>, String> {
     serde_json::from_value(
         v.get("rows")
             .cloned()
-            .ok_or("Calendar Sync did not return any preview data.")?,
+            .ok_or("Synthesis Calendar did not return any preview data.")?,
     )
     .map_err(|_| {
         "The desktop and command use different preview formats. Reinstall their matching versions."

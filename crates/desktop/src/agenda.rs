@@ -1,22 +1,56 @@
 use crate::client::{Job, Worker, words};
 use crate::view::{self, muted};
-use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Timelike};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+#[cfg(test)]
+use chrono::Local;
+use chrono::{DateTime, Datelike, Days, NaiveDate, Timelike, Utc};
+use chrono_tz::Tz;
+use zones::{Axis, Zones};
+#[path = "zones.rs"]
+mod zones;
+use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[path = "calendar_ui.rs"]
+mod calendar_ui;
+use calendar_ui::{Details, Navigation};
+#[path = "daily.rs"]
+mod daily;
+#[path = "owner_editor.rs"]
+mod owner_editor;
+#[path = "review.rs"]
+mod review;
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
 enum Mode {
     Day,
     Week,
+    Month,
     Agenda,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 struct CopyBlock {
+    #[serde(default)]
+    privacy: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
+    #[serde(default)]
+    creator: Option<String>,
+    #[serde(default)]
+    organizer: Option<String>,
+    #[serde(default)]
+    coverage: Option<String>,
+    #[serde(default)]
+    checked_at: Option<String>,
+    #[serde(default)]
+    verified: bool,
+    #[serde(default)]
+    busy: Option<bool>,
     id: String,
     endpoint: String,
     calendar: String,
@@ -27,8 +61,28 @@ struct CopyBlock {
     all_day: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 struct Event {
+    #[serde(default)]
+    review: Value,
+    #[serde(default)]
+    invitations: Vec<Event>,
+    #[serde(default)]
+    response: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    details: Option<Details>,
+    #[serde(default)]
+    organizer: Option<String>,
+    #[serde(default)]
+    busy: Option<bool>,
+    #[serde(default)]
+    privacy: Option<String>,
+    #[serde(default)]
+    video: Option<String>,
+    #[serde(default)]
+    evidence: Option<String>,
     id: String,
     calendar: String,
     title: String,
@@ -48,8 +102,23 @@ struct Event {
     revision: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, serde::Serialize)]
 struct Page {
+    // Only the live process holds the provider cursors. Never cache or export.
+    #[serde(default, skip_serializing)]
+    refresh_cursors: BTreeMap<String, String>,
+    #[serde(default, skip_serializing)]
+    review_queue: Value,
+    #[serde(default)]
+    owner_accounts: Vec<String>,
+    #[serde(default)]
+    owner_providers: BTreeMap<String, Value>,
+    #[serde(default)]
+    owner_zone: String,
+    #[serde(default)]
+    calendars: BTreeMap<String, String>,
+    #[serde(default)]
+    projection: Value,
     items: Vec<Event>,
     #[cfg(target_os = "macos")]
     #[serde(default)]
@@ -68,7 +137,7 @@ struct Page {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Coverage {
     key: String,
     busy: usize,
@@ -92,12 +161,32 @@ fn calendar_view<'a>(items: &'a [Event], selected: Option<&str>) -> Vec<Cow<'a, 
         return items.iter().map(Cow::Borrowed).collect();
     };
     let mut rows = Vec::new();
-    for event in items {
+    let mut seen = std::collections::BTreeSet::new();
+    for event in items
+        .iter()
+        .flat_map(|e| std::iter::once(e).chain(e.invitations.iter()))
+    {
         if event.endpoint.as_deref() == Some(calendar) {
-            rows.push(Cow::Borrowed(event));
+            let mut own = event.clone();
+            own.copies.clear();
+            own.invitations.clear();
+            rows.push(Cow::Owned(own));
         }
         for copy in event.copies.iter().filter(|copy| copy.endpoint == calendar) {
+            if !seen.insert((&copy.endpoint, &copy.id)) {
+                continue;
+            }
             rows.push(Cow::Owned(Event {
+                invitations: vec![],
+                review: Value::Null,
+                evidence: copy.evidence.clone(),
+                response: None,
+                location: None,
+                details: None,
+                organizer: copy.organizer.clone(),
+                busy: copy.busy,
+                privacy: copy.privacy.clone(),
+                video: None,
                 id: copy.id.clone(),
                 calendar: copy.calendar.clone(),
                 title: copy.title.clone(),
@@ -118,21 +207,35 @@ fn calendar_view<'a>(items: &'a [Event], selected: Option<&str>) -> Vec<Cow<'a, 
 }
 
 pub struct Agenda {
+    review: review::Inbox,
+    daily: daily::Daily,
     pub sample: bool,
+    story: bool,
+    paired: bool,
+    show_all: bool,
+    pub projection: crate::projection::Projection,
     #[cfg(target_os = "macos")]
     device: DeviceSelection,
     device_keys: Vec<String>,
     anchor: NaiveDate,
     mode: Mode,
+    zones: Zones,
+    system: Tz,
+    zone_check: Instant,
+    last_today: NaiveDate,
+    source_zone: Option<Tz>,
+    discovering: bool,
     requested: String,
     loaded: bool,
+    last_read: Option<Instant>,
     pub error: Option<String>,
     page: Page,
     filter: Option<String>,
     selection: Option<(String, String)>,
-    date_entry: String,
+    nav: Navigation,
     new_title: Option<String>,
     rename_error: Option<String>,
+    actions: owner_editor::Actions,
 }
 
 fn example_date() -> NaiveDate {
@@ -141,44 +244,125 @@ fn example_date() -> NaiveDate {
 
 impl Default for Agenda {
     fn default() -> Self {
+        let zones = Zones::read();
+        let system = Zones::system();
+        let today = Utc::now()
+            .with_timezone(&zones.display(system))
+            .date_naive();
+        let mut daily = daily::Daily::default();
+        let mode = daily.restore();
         Self {
-            sample: true,
+            review: Default::default(),
+            daily,
+            sample: false,
+            story: false,
+            paired: false,
+            show_all: false,
+            projection: Default::default(),
             #[cfg(target_os = "macos")]
             device: DeviceSelection::default(),
             device_keys: vec![],
-            anchor: example_date(),
-            mode: Mode::Week,
+            anchor: today,
+            zones,
+            system,
+            zone_check: Instant::now(),
+            last_today: today,
+            source_zone: None,
+            discovering: false,
+            mode,
             requested: String::new(),
             loaded: false,
+            last_read: None,
             error: None,
             page: Page::default(),
             filter: None,
             selection: None,
-            date_entry: String::new(),
+            nav: Navigation::default(),
             new_title: None,
             rename_error: None,
+            actions: Default::default(),
         }
     }
 }
 
 impl Agenda {
+    pub fn display_options(&self, ctx: &egui::Context) {
+        self.daily.display(ctx);
+    }
+    pub fn has_local_draft(&self) -> bool {
+        self.actions.active() || self.daily.pending.is_some()
+    }
+
+    pub fn open_today(&mut self, status: &Value) {
+        self.switch(false);
+        self.paired = crate::health::paired(status).is_some();
+    }
+
     pub fn refresh(&mut self) {
         self.requested.clear();
         self.selection = None;
         self.new_title = None;
     }
     pub fn switch(&mut self, sample: bool) {
+        self.actions = Default::default();
+        self.review = Default::default();
+        self.daily = Default::default();
         self.device_keys.clear();
         self.sample = sample;
-        self.anchor = if sample {
-            example_date()
+        self.zones = if sample {
+            Zones::default()
         } else {
-            Local::now().date_naive()
+            Zones::read()
         };
+        self.system = Zones::system();
+        self.source_zone = None;
+        self.discovering = false;
+        self.last_today = self.today();
+        self.mode = if sample {
+            Mode::Day
+        } else {
+            self.daily.restore()
+        };
+        self.loaded = false;
+        self.last_read = None;
+        self.error = None;
+        self.story = false;
+        self.paired = false;
+        self.show_all = false;
+        self.page = Page::default();
+        self.selection = None;
+        self.new_title = None;
+        self.projection = Default::default();
+        self.anchor = if sample { example_date() } else { self.today() };
         self.filter = None;
+        self.nav = Navigation::default();
         self.requested.clear();
     }
 
+    fn display_zone(&self) -> Tz {
+        self.zones.display(self.system)
+    }
+    fn today(&self) -> NaiveDate {
+        Utc::now().with_timezone(&self.display_zone()).date_naive()
+    }
+    fn source_today(&self) -> NaiveDate {
+        Utc::now()
+            .with_timezone(&self.source_zone.unwrap_or(self.system))
+            .date_naive()
+    }
+    fn read_range(&self) -> (NaiveDate, u64) {
+        let (day, count) = self.range();
+        if self.sample {
+            return (day, count);
+        }
+        zones::read_dates(
+            day,
+            count,
+            self.display_zone(),
+            self.source_zone.unwrap_or(self.system),
+            None,
+        )
+    }
     fn range(&self) -> (NaiveDate, u64) {
         match self.mode {
             Mode::Day => (self.anchor, 1),
@@ -186,20 +370,83 @@ impl Agenda {
                 self.anchor - Days::new(self.anchor.weekday().num_days_from_monday().into()),
                 7,
             ),
+            Mode::Month => calendar_ui::month_range(self.anchor),
             Mode::Agenda => (self.anchor, 7),
         }
     }
 
     pub fn accept(&mut self, request: &str, value: Result<Value, String>) {
-        if request != self.requested {
+        if self.daily.offline || request != self.requested {
             return;
         }
         self.loaded = true;
-        match value.and_then(|v| {
+        self.last_read = Some(Instant::now());
+        let example = self.sample && value.as_ref().is_ok_and(|v| v["invented"] == true);
+        let result: Result<Page, String> = value.and_then(|v| {
+            if self.paired {
+                let (start, days) = if self.discovering {
+                    let tz = v["owner_zone"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Tz>().ok())
+                        .ok_or("The calendar did not report its time zone.")?;
+                    (Utc::now().with_timezone(&tz).date_naive(), 1)
+                } else {
+                    self.read_range()
+                };
+                if v["invented"] != false || v["from"] != start.to_string() || v["days"] != days {
+                    return Err(
+                        "The calendar didn’t return the requested live dates. Please retry.".into(),
+                    );
+                }
+            }
             serde_json::from_value(v)
                 .map_err(|_| "This command returned an unreadable owner calendar.".into())
-        }) {
-            Ok(page) => self.page = page,
+        });
+        match result {
+            Ok(mut page) => {
+                if example {
+                    calendar_ui::example_guests(&mut page.items);
+                }
+                if self.paired && self.page.items.is_empty() {
+                    eprintln!(
+                        "Paired calendar loaded for {} · {} rows · {} warnings",
+                        self.anchor,
+                        page.items.len(),
+                        page.errors.len()
+                    );
+                }
+                if self.paired {
+                    self.source_zone = page.owner_zone.parse().ok();
+                    if self.discovering {
+                        self.discovering = false;
+                        let (first, days) = self.read_range();
+                        if days != 1 || first != self.source_today() {
+                            self.loaded = false;
+                            self.requested.clear();
+                            return;
+                        }
+                        self.requested = format!("false-true-false-{first}-{days}");
+                    }
+                }
+                self.review.ingest(&page, self.paired, self.sample);
+                self.page = page;
+                if !self.sample && self.page.errors.is_empty() {
+                    self.daily.bind(&self.page, self.paired, &self.device_keys);
+                }
+                self.daily.checked =
+                    (!self.sample && self.page.errors.is_empty()).then(|| Utc::now().timestamp());
+                if let Some(checked) = self.daily.checked {
+                    self.daily.save_page(
+                        &self.page,
+                        self.anchor,
+                        self.mode,
+                        self.display_zone(),
+                        self.paired,
+                        checked,
+                    );
+                }
+                self.error = None;
+            }
             Err(message) => self.error = Some(message),
         }
     }
@@ -226,8 +473,11 @@ impl Agenda {
     }
 
     fn load(&mut self, ctx: &egui::Context, worker: &mut Worker) {
-        let (first, days) = self.range();
-        let mut key = format!("{}-{first}-{days}", self.sample);
+        let (first, days) = self.read_range();
+        let mut key = format!(
+            "{}-{}-{}-{first}-{days}",
+            self.sample, self.paired, self.story
+        );
         if !self.device_keys.is_empty() {
             key.push_str(&self.device_keys.join(","));
             #[cfg(target_os = "macos")]
@@ -235,16 +485,48 @@ impl Agenda {
                 key.push_str("-linked");
             }
         }
+        let mut previous = None;
         if self.requested == key {
+            if self.sample
+                || !self.loaded
+                || self.new_title.is_some()
+                || self.actions.active()
+                || worker.pending.contains_key(&Job::Agenda(key.clone()))
+                // A failed read may be a permission prompt. Never replay it unattended.
+                || self.error.is_some()
+                || !self.page.errors.is_empty()
+                || !self.last_read.is_some_and(|read|read.elapsed()>=Duration::from_secs(300))
+            {
+                return;
+            }
+            // Keep the displayed day and selection through a background read.
+        } else {
+            self.loaded = false;
+            self.daily.checked = None;
+            self.error = None;
+            previous = Some(std::mem::take(&mut self.page.refresh_cursors));
+            self.page = Page::default();
+            self.selection = None;
+            self.new_title = None;
+            self.rename_error = None;
+            self.requested.clone_from(&key);
+        }
+        if self.paired {
+            self.discovering = self.source_zone.is_none();
+            let request = if self.discovering {
+                json!({"days":1,"owner_details":true})
+            } else {
+                json!({"from":first.to_string(),"days":days,"owner_details":true})
+            };
+            worker.start(
+                ctx,
+                Job::Agenda(key),
+                "Reading paired calendars",
+                words(&["paired-settings", "agenda"]),
+                Some(Zeroizing::new(request.to_string())),
+            );
             return;
         }
-        self.loaded = false;
-        self.error = None;
-        self.page = Page::default();
-        self.selection = None;
-        self.new_title = None;
-        self.rename_error = None;
-        self.requested.clone_from(&key);
         let mut args = words(&[
             "agenda",
             "--from",
@@ -253,7 +535,7 @@ impl Agenda {
             &days.to_string(),
         ]);
         if self.sample {
-            args.push("--sample".into());
+            args.push(if self.story { "--story" } else { "--sample" }.into());
         }
         if !self.device_keys.is_empty() {
             args.splice(0..1, words(&["mac", "compare", "--include-agenda"]));
@@ -265,11 +547,28 @@ impl Agenda {
                 args.extend(words(&["--calendar", id]));
             }
         }
-        worker.start(ctx, Job::Agenda(key), "Reading calendar events", args, None);
+        let input = if self.sample || !self.device_keys.is_empty() {
+            None
+        } else {
+            args.push("--track-changes".into());
+            let cursors = previous.as_ref().unwrap_or(&self.page.refresh_cursors);
+            Some(Zeroizing::new(json!(cursors).to_string()))
+        };
+        worker.start(
+            ctx,
+            Job::Agenda(key),
+            "Reading calendar events",
+            args,
+            input,
+        );
     }
 
+    pub fn has_device_selection(&self) -> bool {
+        !self.device_keys.is_empty()
+    }
     #[cfg(target_os = "macos")]
     pub fn receive_device_list(&mut self, value: Result<Value, String>) {
+        self.nav.tools = true;
         let mut names = BTreeMap::new();
         self.device.error = match value {
             Err(message) => Some(message),
@@ -297,13 +596,18 @@ impl Agenda {
             .iter()
             .any(|id| !self.device.names.contains_key(id))
         {
-            self.switch(true);
+            self.device.error = Some(
+                "A selected calendar is unavailable. Check the account or select another calendar."
+                    .into(),
+            );
+            self.page = Page::default();
+            self.requested.clear();
         }
     }
 
     #[cfg(target_os = "macos")]
     fn picker(&mut self, ui: &mut Ui, worker: &mut Worker) {
-        ui.collapsing("Calendars on this Mac · read only", |ui| {
+        egui::CollapsingHeader::new("Calendars on this Mac · read only").default_open(true).show(ui, |ui| {
             muted(ui, "macOS asks for full access to let this reader see events. It reads only your selection and never changes a calendar. Nothing is sent to a model.");
             if ui.add_enabled(!worker.pending.contains_key(&Job::DeviceCalendars),
                 egui::Button::new(if self.device.names.is_empty() { "Choose calendars…" } else { "Refresh calendar list" })).clicked() {
@@ -366,273 +670,44 @@ impl Agenda {
             }
         });
     }
+}
 
-    pub fn ui(&mut self, ui: &mut Ui, worker: &mut Worker, connected: bool) {
-        #[cfg(target_os = "macos")]
-        self.picker(ui, worker);
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(
-                RichText::new(self.anchor.format("%B %Y").to_string())
-                    .size(32.)
-                    .strong(),
-            );
-            if self.sample {
-                muted(ui, "Invented calendars");
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let distance = Days::new(if self.mode == Mode::Day { 1 } else { 7 });
-            if ui.button("Previous").clicked()
-                && let Some(day) = self.anchor.checked_sub_days(distance)
-            {
-                self.anchor = day;
-            }
-            if ui
-                .button(if self.sample { "Sample date" } else { "Today" })
-                .clicked()
-            {
-                self.anchor = if self.sample {
-                    example_date()
-                } else {
-                    Local::now().date_naive()
-                };
-            }
-            if ui.button("Next").clicked()
-                && let Some(day) = self.anchor.checked_add_days(distance)
-            {
-                self.anchor = day;
-            }
-            ui.separator();
-            for (mode, label) in [
-                (Mode::Day, "Day"),
-                (Mode::Week, "Week"),
-                (Mode::Agenda, "Agenda"),
-            ] {
-                ui.selectable_value(&mut self.mode, mode, label);
-            }
-            ui.menu_button("Go to date", |ui| {
-                let label = ui.label("Date (YYYY-MM-DD)").id;
-                let response = ui
-                    .text_edit_singleline(&mut self.date_entry)
-                    .labelled_by(label);
-                let date = NaiveDate::parse_from_str(self.date_entry.trim(), "%Y-%m-%d")
-                    .ok()
-                    .filter(|v| (1900..=2200).contains(&v.year()));
-                if (ui
-                    .add_enabled(date.is_some(), egui::Button::new("Go"))
-                    .clicked()
-                    || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-                    && let Some(date) = date
-                {
-                    self.anchor = date;
-                    ui.close();
-                }
-            });
-            if ui.button("Refresh").clicked() {
-                self.requested.clear();
-            }
-        });
-        self.load(ui.ctx(), worker);
-        if let Some(message) = &self.error {
-            ui.colored_label(Color32::DARK_RED, message);
+fn agenda_highlights<'a>(events: &[&'a Event], now: i64) -> (Vec<&'a Event>, Vec<&'a Event>) {
+    let mut ongoing = vec![];
+    let mut next = vec![];
+    let mut soonest = i64::MAX;
+    for &event in events {
+        if event.all_day || event.standalone_copy || event.response.as_deref() == Some("declined") {
+            continue;
         }
-        for error in &self.page.errors {
-            let message = error
-                .as_str()
-                .or_else(|| error["error"].as_str())
-                .or_else(|| error["message"].as_str())
-                .unwrap_or("A connected calendar could not be read.");
-            let calendar = error["calendar"].as_str().unwrap_or_default();
-            ui.colored_label(
-                Color32::from_rgb(127, 68, 29),
-                format!("{calendar} {message}").trim(),
-            );
+        let (Ok(start), Ok(end)) = (
+            DateTime::parse_from_rfc3339(&event.start),
+            DateTime::parse_from_rfc3339(&event.end),
+        ) else {
+            continue;
+        };
+        if end.timestamp() <= now {
+            continue;
         }
-        let calendars: BTreeMap<_, _> =
-            self.page
-                .items
-                .iter()
-                .flat_map(|event| {
-                    event
-                        .endpoint
-                        .iter()
-                        .map(|id| (id.clone(), view::calendar_name(&event.calendar)))
-                        .chain(event.copies.iter().map(|copy| {
-                            (copy.endpoint.clone(), view::calendar_name(&copy.calendar))
-                        }))
-                })
-                .collect();
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_label("Calendar filter")
-                .selected_text(
-                    self.filter
-                        .as_ref()
-                        .and_then(|id| calendars.get(id).cloned())
-                        .unwrap_or_else(|| "All calendars".into()),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.filter, None, "All calendars");
-                    for (id, label) in &calendars {
-                        let duplicate = calendars
-                            .values()
-                            .filter(|name| *name == label)
-                            .nth(1)
-                            .is_some();
-                        ui.selectable_value(
-                            &mut self.filter,
-                            Some(id.clone()),
-                            if duplicate {
-                                format!("{label} ({id})")
-                            } else {
-                                label.clone()
-                            },
-                        );
-                    }
-                });
-            muted(ui, "Local time");
-            if (connected || !self.device_keys.is_empty())
-                && ui
-                    .button(if self.sample {
-                        "Open connected calendars"
-                    } else {
-                        "Open invented calendars"
-                    })
-                    .clicked()
-            {
-                self.switch(!self.sample);
-                ui.ctx().request_repaint();
+        let start = start.timestamp();
+        if start <= now {
+            ongoing.push(event);
+        } else if start <= soonest {
+            if start < soonest {
+                next.clear();
+                soonest = start;
             }
-        });
-        if !self.loaded || self.error.is_some() {
-            return;
-        }
-        #[cfg(target_os = "macos")]
-        if !self.device_keys.is_empty() {
-            self.coverage(ui);
-        }
-        let rows = calendar_view(&self.page.items, self.filter.as_deref());
-        let visible: Vec<_> = rows.iter().map(Cow::as_ref).collect();
-        let (first, count) = self.range();
-        let dates: Vec<_> = (0..count).map(|n| first + Days::new(n)).collect();
-        ui.add_space(6.);
-        match self.mode {
-            Mode::Agenda => {
-                if visible.is_empty() {
-                    muted(ui, "No events in these seven days.");
-                }
-                for day in &dates {
-                    let here = on_date(*day, &visible);
-                    if here.is_empty() {
-                        continue;
-                    }
-                    ui.strong(day.format("%A, %B %-d").to_string());
-                    for span in here {
-                        let event = span.event;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(if event.all_day {
-                                "All day".to_owned()
-                            } else {
-                                format!("{}–{}", time(span.start), time(span.end))
-                            });
-                            if ui.button(&event.title).clicked() {
-                                self.selection = Some((event.calendar.clone(), event.id.clone()));
-                            }
-                            muted(ui, view::calendar_name(&event.calendar));
-                            if event.standalone_copy {
-                                muted(
-                                    ui,
-                                    if self.device_keys.is_empty() {
-                                        "Synced block"
-                                    } else {
-                                        "Calendar copy"
-                                    },
-                                );
-                            } else if !event.copies.is_empty() {
-                                ui.label(format!(
-                                    "{} {}",
-                                    event.copies.len(),
-                                    if self.device_keys.is_empty() {
-                                        "synced"
-                                    } else {
-                                        "other calendars"
-                                    }
-                                ));
-                            }
-                        });
-                    }
-                    ui.separator();
-                }
-            }
-            _ => {
-                if let Some(key) = timetable(ui, &dates, &visible, self.anchor) {
-                    self.selection = Some(key);
-                }
-            }
-        }
-        if let Some(key) = &self.selection
-            && let Some(event) = visible
-                .into_iter()
-                .find(|e| e.calendar == key.0 && e.id == key.1)
-        {
-            let modal = egui::Modal::new(egui::Id::new("owner-event-details")).show(ui.ctx(), |ui| {
-                ui.set_max_width(480.);
-                ui.heading(&event.title);
-                muted(ui, view::calendar_name(&event.calendar));
-                ui.label(range_label(&event.start, &event.end, event.all_day));
-                if event.standalone_copy {
-                    muted(ui, if self.device_keys.is_empty() { "Synced availability. The original is outside the calendars shown here." } else { "This calendar’s own entry. Switch to all calendars to inspect related events." });
-                } else if !event.copies.is_empty() {
-                    let label = if self.device_keys.is_empty() { "Synced copies" } else { "Copies on other calendars" };
-                    ui.collapsing(format!("{label} ({})", event.copies.len()), |ui| {
-                        for copy in &event.copies {
-                            ui.strong(&copy.title);
-                            ui.label(view::calendar_name(&copy.calendar));
-                            muted(ui, range_label(&copy.start, &copy.end, copy.all_day || event.all_day));
-                        }
-                    });
-                }
-                if !event.standalone_copy && let Some(url) = event.open_url.as_ref().filter(|s| s.starts_with("https://")) {
-                    ui.hyperlink_to("Open original in provider calendar", url);
-                }
-                if !self.sample && !event.standalone_copy && event.editable
-                    && let (Some(endpoint), Some(remote_id), Some(revision)) = (event.endpoint.as_deref(), event.remote_id.as_deref(), event.revision.as_deref())
-                    && !endpoint.is_empty() && !remote_id.is_empty() && !revision.is_empty() {
-                    if let Some(value) = &mut self.new_title {
-                        let label = ui.label("Original event title").id;
-                        ui.text_edit_singleline(value).labelled_by(label);
-                        if let Some(error) = &self.rename_error { ui.colored_label(Color32::DARK_RED, error); }
-                        let ready = !value.trim().is_empty() && value.trim() != event.title && !worker.pending.contains_key(&Job::Rename);
-                        if view::primary(ui, "Save title on original calendar", ready) {
-                            let args = words(&["edit-title", "--calendar", endpoint, "--event", remote_id, "--revision", revision, "--confirm"]);
-                            worker.start(ui.ctx(), Job::Rename, "Updating original event", args, Some(Zeroizing::new(value.trim().to_string())));
-                        }
-                    } else if ui.button("Rename original event").clicked() {
-                        self.new_title = Some(event.title.clone());
-                    }
-                }
-                if ui.button("Close").clicked() { ui.close(); }
-            });
-            if modal.should_close() {
-                self.selection = None;
-                self.new_title = None;
-                self.rename_error = None;
-            }
+            next.push(event);
         }
     }
+    (ongoing, next)
 }
 
-fn local(text: &str) -> Option<(NaiveDate, u32)> {
-    let value = DateTime::parse_from_rfc3339(text)
-        .ok()?
-        .with_timezone(&Local);
-    Some((value.date_naive(), value.hour() * 60 + value.minute()))
+fn needs_review(v: &Value) -> bool {
+    !v.is_null() && v != false && v != ""
 }
 
-fn time(minute: u32) -> String {
-    format!("{:02}:{:02}", minute / 60, minute % 60)
-}
-
-fn range_label(start: &str, end: &str, all_day: bool) -> String {
+pub fn range_label(start: &str, end: &str, all_day: bool) -> String {
     view::dated_interval(&view::Slot {
         start: start.into(),
         end: end.into(),
@@ -648,28 +723,14 @@ struct Span<'a> {
     end: u32,
 }
 
-fn on_date<'a>(day: NaiveDate, events: &[&'a Event]) -> Vec<Span<'a>> {
-    let mut spans = Vec::new();
-    for &event in events {
-        let bounds = if event.all_day {
-            let a = NaiveDate::parse_from_str(&event.start, "%Y-%m-%d").ok();
-            let b = NaiveDate::parse_from_str(&event.end, "%Y-%m-%d").ok();
-            a.zip(b).map(|(a, b)| ((a, 0), (b, 0)))
-        } else {
-            local(&event.start).zip(local(&event.end))
-        };
-        let Some(((start_date, start), (end_date, end))) = bounds else {
-            continue;
-        };
-        if day < start_date || day > end_date || (day == end_date && end == 0) {
-            continue;
-        }
-        let start = if day == start_date { start } else { 0 };
-        let end = if day == end_date { end } else { 1440 };
-        if end > start {
-            spans.push(Span { event, start, end });
-        }
-    }
+fn on_date<'a>(axis: Axis, events: &[&'a Event]) -> Vec<Span<'a>> {
+    let mut spans: Vec<_> = events
+        .iter()
+        .filter_map(|&event| {
+            let (start, end) = axis.bounds(event)?;
+            Some(Span { event, start, end })
+        })
+        .collect();
     spans.sort_by_key(|s| (!s.event.all_day, s.start, s.end, &s.event.title));
     spans
 }
@@ -709,207 +770,61 @@ fn lanes<'a>(spans: &[Span<'a>]) -> Vec<(Span<'a>, usize, usize)> {
     result
 }
 
-fn timetable(
-    ui: &mut Ui,
-    dates: &[NaiveDate],
-    events: &[&Event],
-    anchor: NaiveDate,
-) -> Option<(String, String)> {
-    let daily: Vec<_> = dates.iter().map(|&day| on_date(day, events)).collect();
-    let timed = daily.iter().flatten().filter(|s| !s.event.all_day);
-    let first_hour = timed
-        .clone()
-        .map(|s| s.start / 60)
-        .min()
-        .unwrap_or(8)
-        .min(8);
-    let last_hour = timed
-        .map(|s| s.end.div_ceil(60))
-        .max()
-        .unwrap_or(18)
-        .max(18);
-    let all_rows = daily
-        .iter()
-        .map(|day| day.iter().filter(|s| s.event.all_day).count())
-        .max()
-        .unwrap_or(0);
-    let mut selected = None;
-    egui::ScrollArea::horizontal()
-        .id_salt("calendar-time-grid")
-        .show(ui, |ui| {
-            let width = ui
-                .available_width()
-                .max(if dates.len() == 1 { 320. } else { 690. });
-            let header = 43. + all_rows as f32 * 27.;
-            let scale = 55.;
-            let height = header + (last_hour - first_hour) as f32 * scale + 18.;
-            let (bounds, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-            let origin = bounds.min;
-            let painter = ui.painter_at(bounds);
-            painter.rect_filled(bounds, 5., Color32::WHITE);
-            let gutter = 46.;
-            let column = (width - gutter) / dates.len() as f32;
-            let grid_top = origin.y + header;
-            if all_rows > 0 {
-                painter.text(
-                    Pos2::new(origin.x + 3., origin.y + 48.),
-                    Align2::LEFT_TOP,
-                    "All day",
-                    FontId::proportional(11.),
-                    view::MUTED,
-                );
-            }
-            for hour in first_hour..=last_hour {
-                let y = grid_top + (hour - first_hour) as f32 * scale;
-                painter.line_segment(
-                    [
-                        Pos2::new(origin.x + gutter, y),
-                        Pos2::new(bounds.right(), y),
-                    ],
-                    Stroke::new(1_f32, view::EDGE),
-                );
-                painter.text(
-                    Pos2::new(origin.x + 3., y + 1.),
-                    Align2::LEFT_TOP,
-                    format!("{hour:02}:00"),
-                    FontId::proportional(11.),
-                    view::MUTED,
-                );
-            }
-            for (i, (day, spans)) in dates.iter().zip(&daily).enumerate() {
-                let x = origin.x + gutter + i as f32 * column;
-                painter.line_segment(
-                    [Pos2::new(x, origin.y), Pos2::new(x, bounds.bottom())],
-                    Stroke::new(1_f32, view::EDGE),
-                );
-                let header_rect =
-                    Rect::from_min_size(Pos2::new(x + 1., origin.y), Vec2::new(column - 1., 40.));
-                painter.rect_filled(
-                    header_rect,
-                    0.,
-                    if *day == anchor {
-                        view::WASH
-                    } else {
-                        Color32::WHITE
-                    },
-                );
-                painter.text(
-                    header_rect.center(),
-                    Align2::CENTER_CENTER,
-                    day.format("%a %-d"),
-                    FontId::proportional(16.),
-                    view::PINE,
-                );
-                let mut draw = |event: &Event, rect: Rect, label: String| {
-                    let id = ui.make_persistent_id((day, &event.calendar, &event.id));
-                    let hit = ui.interact(rect, id, Sense::click());
-                    let accessible = format!(
-                        "{}{} · {} · {}",
-                        if event.standalone_copy {
-                            "Synced block · "
-                        } else {
-                            ""
-                        },
-                        event.title,
-                        view::calendar_name(&event.calendar),
-                        range_label(&event.start, &event.end, event.all_day)
-                    );
-                    hit.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &accessible)
-                    });
-                    if hit.clicked() {
-                        selected = Some((event.calendar.clone(), event.id.clone()));
-                    }
-                    let colors = if event.standalone_copy {
-                        (
-                            Color32::from_rgb(242, 244, 244),
-                            Color32::from_rgb(79, 94, 92),
-                        )
-                    } else {
-                        event_colors(&event.calendar)
-                    };
-                    painter.rect_filled(rect, 4., colors.0);
-                    painter.rect_filled(
-                        Rect::from_min_size(rect.min, Vec2::new(3., rect.height())),
-                        1.,
-                        colors.1,
-                    );
-                    if hit.hovered() || hit.has_focus() {
-                        painter.rect_stroke(
-                            rect,
-                            4.,
-                            Stroke::new(2_f32, view::PINE),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let clipped = painter.with_clip_rect(rect.shrink(2.).intersect(ui.clip_rect()));
-                    let mut job = egui::text::LayoutJob::simple(
-                        label,
-                        FontId::proportional(12.),
-                        view::INK,
-                        (rect.width() - 10.).max(1.),
-                    );
-                    job.wrap.max_rows = ((rect.height() - 3.) / 14.5).floor().max(1.) as usize;
-                    let text = clipped.layout_job(job);
-                    clipped.galley(rect.min + Vec2::new(6., 2.), text, view::INK);
-                    hit.on_hover_text(accessible);
-                };
-                for (n, span) in spans.iter().filter(|s| s.event.all_day).enumerate() {
-                    let rect = Rect::from_min_size(
-                        Pos2::new(x + 2., origin.y + 41. + n as f32 * 27.),
-                        Vec2::new(column - 4., 24.),
-                    );
-                    draw(span.event, rect, span.event.title.clone());
-                }
-                let timed: Vec<_> = spans.iter().copied().filter(|s| !s.event.all_day).collect();
-                for (span, lane, total) in lanes(&timed) {
-                    let lane_width = column / total as f32;
-                    let top = grid_top + (span.start as f32 / 60. - first_hour as f32) * scale;
-                    let height = (span.end - span.start) as f32 / 60. * scale;
-                    let rect = Rect::from_min_size(
-                        Pos2::new(x + lane as f32 * lane_width + 1., top + 1.),
-                        Vec2::new((lane_width - 2.).max(1.), (height - 2.).max(4.)),
-                    );
-                    let label = if rect.height() < 32. || rect.width() < 75. {
-                        span.event.title.clone()
-                    } else {
-                        format!("{} {}", time(span.start), span.event.title)
-                    };
-                    draw(span.event, rect, label);
-                }
-            }
-        });
-    selected
-}
-
-fn event_colors(calendar: &str) -> (Color32, Color32) {
-    let palette = [
-        (
-            Color32::from_rgb(225, 240, 232),
-            Color32::from_rgb(51, 108, 80),
-        ),
-        (
-            Color32::from_rgb(226, 237, 249),
-            Color32::from_rgb(61, 94, 143),
-        ),
-        (
-            Color32::from_rgb(248, 236, 217),
-            Color32::from_rgb(145, 92, 35),
-        ),
-        (
-            Color32::from_rgb(239, 231, 247),
-            Color32::from_rgb(116, 82, 146),
-        ),
-    ];
-    palette[calendar.bytes().fold(0usize, |v, b| {
-        v.wrapping_mul(31).wrapping_add(usize::from(b))
-    }) % palette.len()]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn live_today_with_pair_but_no_individual_sign_ins() {
+        let mut agenda = Agenda::default();
+        let today = Local::now().date_naive();
+        assert!(!agenda.sample);
+        agenda.switch(true);
+        assert!(agenda.sample);
+        agenda.open_today(
+            &json!({"accounts":[],"local_workers":[{"kind":"paired","state":"settings_pending"}]}),
+        );
+        assert_eq!(agenda.range(), (today, 1));
+        assert!(agenda.paired && !agenda.sample);
+        agenda.requested = "pair".into();
+        agenda.accept(
+            "pair",
+            Ok(json!({"invented":true,"items":[],"from":today.to_string(),"days":1})),
+        );
+        assert!(agenda.error.is_some() && !agenda.sample);
+        agenda.accept(
+            "pair",
+            Ok(json!({"invented":false,"from":today.to_string(),"days":1,"items":[]})),
+        );
+        assert!(agenda.loaded && agenda.error.is_none());
+        agenda.accept("pair", Err("Lost connection".to_owned()));
+        assert!(!agenda.sample && agenda.error.is_some());
+        agenda.open_today(&json!({"accounts":[{"id":"real"}]}));
+        assert!(!agenda.paired && !agenda.sample);
+        assert_eq!(agenda.range(), (today, 1));
+    }
+
+    #[test]
+    fn up_next_keeps_ties_and_skips_declines_and_busy_copies() {
+        let mut entry = event();
+        entry.all_day = false;
+        entry.start = "2027-03-16T09:00:00-04:00".into();
+        entry.end = "2027-03-16T09:30:00-04:00".into();
+        let mut copy = entry.clone();
+        copy.standalone_copy = true;
+        let mut no = entry.clone();
+        no.response = Some("declined".into());
+        let mut other = entry.clone();
+        other.id = "other".into();
+        let now = DateTime::parse_from_rfc3339(&entry.start)
+            .unwrap()
+            .timestamp();
+        let list = [&no, &entry, &copy, &other];
+        assert_eq!(agenda_highlights(&list, now - 1).1.len(), 2);
+        assert_eq!(agenda_highlights(&list, now).0.len(), 2);
+        assert!(agenda_highlights(&list, now + 1800).0.is_empty());
+    }
 
     fn event() -> Event {
         serde_json::from_value(json!({"id":"invented","calendar":"Example","title":"Open house","start":"2027-03-16","end":"2027-03-17","all_day":true})).unwrap()
@@ -920,6 +835,7 @@ mod tests {
         let source: Event = serde_json::from_value(json!({
             "id":"original", "endpoint":"home/source", "calendar":"Home / Appointments",
             "title":"Family appointment", "start":"2027-03-16", "end":"2027-03-17",
+            "details":{"guests":[{"name":"Guest X","response":"tentative"}],"notes":"Owner note","files":[{"name":"Agenda.pdf","url":"https://example.org/file"}]},
             "all_day":true, "editable":true, "remote_id":"original", "revision":"r1",
             "open_url":"https://example.org/original",
             "copies":[
@@ -933,9 +849,11 @@ mod tests {
         assert_eq!(calendar_view(&items, None).len(), 1);
         assert_eq!(
             calendar_view(&items, Some("home/source"))[0].copies.len(),
-            2
+            0
         );
+        assert!(items[0].details.is_some());
         let only = calendar_view(&items, Some("work/1"));
+        assert!(only[0].details.is_none());
         assert_eq!(only.len(), 1);
         let block = &only[0];
         assert_eq!(block.title, "Busy");
@@ -950,10 +868,40 @@ mod tests {
     }
 
     #[test]
+    fn one_shared_block_on_a_destination_and_independent_invite_responses() {
+        let mut first = event();
+        first.endpoint = Some("personal".into());
+        first.response = Some("accepted".into());
+        let mut alternate = event();
+        alternate.endpoint = Some("other".into());
+        alternate.response = Some("tentative".into());
+        first.invitations.push(alternate);
+        let row=serde_json::from_value::<CopyBlock>(json!({"id":"shared","endpoint":"work","calendar":"Work","title":"Busy","start":"2027-03-16","end":"2027-03-17","all_day":true})).unwrap();
+        first.copies.push(row.clone());
+        let mut second = event();
+        second.copies.push(row);
+        let entries = [first, second];
+        assert_eq!(calendar_view(&entries, Some("work")).len(), 1);
+        let secondary = calendar_view(&entries, Some("other"));
+        assert_eq!(secondary[0].response.as_deref(), Some("tentative"));
+        assert!(secondary[0].invitations.is_empty());
+        assert_eq!(calendar_view(&entries, None).len(), 2);
+    }
+
+    #[test]
     fn all_day_uses_exclusive_end_date() {
         let event = event();
-        assert_eq!(on_date(example_date(), &[&event]).len(), 1);
-        assert!(on_date(example_date() + Days::new(1), &[&event]).is_empty());
+        assert_eq!(
+            on_date(Axis::new(example_date(), chrono_tz::UTC), &[&event]).len(),
+            1
+        );
+        assert!(
+            on_date(
+                Axis::new(example_date() + Days::new(1), chrono_tz::UTC),
+                &[&event]
+            )
+            .is_empty()
+        );
     }
 
     #[test]

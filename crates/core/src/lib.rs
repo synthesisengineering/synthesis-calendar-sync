@@ -1,6 +1,7 @@
 //! Shared availability projection. External mutations are performed only by the application.
 pub mod agenda;
 pub mod model;
+pub mod safety;
 pub mod sample;
 
 use anyhow::{Result, ensure};
@@ -139,6 +140,8 @@ pub struct Route {
     pub excluded: BTreeSet<String>,
     #[serde(default)]
     pub approved: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marker_seed: Option<safety::MarkerSeed>,
 }
 
 impl Route {
@@ -164,13 +167,11 @@ impl Route {
             overrides: BTreeMap::new(),
             excluded: BTreeSet::new(),
             approved: None,
+            marker_seed: Some(safety::MarkerSeed::new()?),
         })
     }
     pub fn source_ref(&self, event: &str) -> String {
         fingerprint(&["source-v1", &self.from.account, &self.from.calendar, event])[..32].to_owned()
-    }
-    fn prefix(&self) -> String {
-        format!("scs1-{}-", self.id)
     }
     pub fn approval(&self, audience: &Audience) -> Result<String> {
         let readers = match audience {
@@ -284,114 +285,15 @@ pub fn reconcile(
     destination: &[Event],
     tracked: &BTreeMap<String, Tracked>,
     window: &Window,
-    mut classify: impl FnMut(&Event) -> Decision,
+    classify: impl FnMut(&Event) -> Decision,
 ) -> Result<Vec<Change>> {
-    let prefix = route.prefix();
-    let mut remote = BTreeMap::new();
-    for event in destination {
-        let Some(key) = &event.mirror_key else {
-            continue;
-        };
-        if !key.starts_with(&prefix) {
-            continue;
-        }
-        let suffix = &key[prefix.len()..];
-        ensure!(
-            suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid ownership marker"
-        );
-        let etag = event
-            .etag
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("An owned block is missing its revision; refresh the calendar")
-            })?;
-        let stored = Tracked {
-            mirror: Mirror {
-                mobile_link: event.mobile_link.clone(),
-                key: key.clone(),
-                title: event.title.clone(),
-                span: event.span.clone(),
-            },
-            receipt: Receipt {
-                id: event.remote_id.clone(),
-                etag: etag.clone(),
-            },
-        };
-        ensure!(
-            remote.insert(key.clone(), stored).is_none(),
-            "Duplicate ownership markers; resolve the duplicate before syncing"
-        );
-    }
-    let mut changes = Vec::new();
-    let mut seen = BTreeSet::new();
-    for event in source {
-        if event.free || event.declined || event.mirror_key.is_some() {
-            continue;
-        }
-        let source_ref = route.source_ref(&event.id);
-        if route.excluded.contains(&source_ref) {
-            continue;
-        }
-        let key = format!("{prefix}{source_ref}");
-        ensure!(
-            seen.insert(key.clone()),
-            "Duplicate source occurrence; refresh the calendar"
-        );
-        let decision = classify(event);
-        let mut category = decision.category;
-        let mut status = decision.status;
-        if category != Category::Unknown
-            && let Some(value) = route.overrides.get(&source_ref)
-        {
-            category = *value;
-            status = "Owner override".into();
-        }
-        let mirror = Mirror {
-            mobile_link: event
-                .ical_uid
-                .as_deref()
-                .filter(|uid| !uid.is_empty())
-                .map(|uid| fingerprint(&["mobile-v1", &key, uid])),
-            key: key.clone(),
-            title: route.policy.title(category, audience).into(),
-            span: event.span.clone(),
-        };
-        let current = remote.remove(&key);
-        let previous = current
-            .as_ref()
-            .or_else(|| tracked.get(&key))
-            .map(|v| v.receipt.clone());
-        let action = match &current {
-            Some(v) if v.mirror == mirror => Action::Keep,
-            _ if previous.is_some() => Action::Update,
-            _ => Action::Create,
-        };
-        changes.push(Change {
-            action,
-            mirror,
-            previous,
-            source_ref: Some(source_ref),
-            status,
-        });
-    }
-    // Observed owned copies are authoritative. Remembered copies are considered
-    // only inside this complete coverage window. Never touch another route.
-    for (key, prior) in tracked {
-        if !seen.contains(key) && key.starts_with(&prefix) && intersects(&prior.mirror.span, window)
-        {
-            remote.entry(key.clone()).or_insert_with(|| prior.clone());
-        }
-    }
-    for prior in remote.into_values() {
-        changes.push(Change {
-            action: Action::Remove,
-            mirror: prior.mirror,
-            previous: Some(prior.receipt),
-            source_ref: None,
-            status: "Source no longer occupies this interval".into(),
-        });
-    }
-    Ok(changes)
+    safety::reconcile_inner(
+        route,
+        audience,
+        source,
+        destination,
+        tracked,
+        window,
+        classify,
+    )
 }

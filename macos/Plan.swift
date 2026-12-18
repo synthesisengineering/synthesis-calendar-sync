@@ -3,10 +3,33 @@ import CryptoKit
 
 enum Stop: String, Error {
     case access, configuration, identity, changed, incomplete, conflict, lock, interrupted, verification, limit, paused
+    case deviceUnavailable, deviceMismatch, timeZoneMismatch, routeMismatch, selectors, dateRange, arguments
 }
 
 func hash(_ text: String) -> String {
     SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+// Match the Mac's configured local name. DHCP and reverse DNS are not
+// authorities for the device that owns a write route.
+func checkedZone(device: String, zone: String, attempts: inout Int,
+                 sample: () -> (String?, String), wait: (UInt64) async throws -> Void) async throws -> TimeZone {
+    guard let pinned = TimeZone(identifier: zone) else { throw Stop.timeZoneMismatch }
+    let delays: [UInt64] = [2, 5, 15]
+    for attempt in 0...delays.count {
+        attempts = attempt + 1
+        let (local, current) = sample()
+        if let name = local, !name.isEmpty {
+            guard !name.contains("."), device == hash(name) || device == hash(name + ".local") else {
+                throw Stop.deviceMismatch
+            }
+            guard current == zone else { throw Stop.timeZoneMismatch }
+            return pinned
+        }
+        guard attempt < delays.count else { break }
+        try await wait(delays[attempt])
+    }
+    throw Stop.deviceUnavailable
 }
 
 struct Period: Codable, Hashable {
@@ -40,6 +63,12 @@ struct Receipt: Codable {
     func matches(_ target: Target) -> Bool {
         if !uid.isEmpty && !target.uid.isEmpty && uid == target.uid { return true }
         return !local.isEmpty && local == target.local
+    }
+
+    // Mac-local identifiers are never proof on a second computer.
+    func portable() throws -> Receipt {
+        guard uid.count == 64, uid.allSatisfy({ $0.isHexDigit }) else { throw Stop.identity }
+        return Receipt(local: "", uid: uid, period: period, missingSince: missingSince)
     }
 }
 
@@ -81,34 +110,47 @@ struct Plan {
             ($0.period.start, $0.period.end, $0.key) < ($1.period.start, $1.period.end, $1.key)
         }
         let counts = Dictionary(grouping: sorted, by: \.period)
-        var reserved = Set<Period>()
+        // Only verified receipts can be reused. Subtract every external
+        // busy interval before proposing a change, including partial coverage.
+        let occupied = targets.filter { $0.busy && !claimed.contains($0.local) }.map(\.period)
+        var reserved = [Period]()
         for source in sorted {
             let period = source.period
             guard period.start < period.end, !source.key.isEmpty else { throw Stop.incomplete }
-            result.presentKeys.insert(source.key)
-            let own = ownership[source.key]
-            if own?.period == period { result.kept += 1; continue }
-            if let receipt = receipts[source.key], own == nil, receipt.period.end <= now {
+            if counts[period]?.count != 1 || targets.contains(where: { !$0.uid.isEmpty && $0.uid == source.uid }) {
+                result.presentKeys.insert(source.key)
                 result.review += 1
                 continue
             }
-            // Never adopt or edit a matching third-party event. Colliding independent originals
-            // require review. Never use a time match as the identity of a moved event.
-            guard counts[period]?.count == 1 else { result.review += 1; continue }
-            let collisions = targets.filter {
-                $0.local != own?.local && ($0.period.overlaps(period) || (!$0.uid.isEmpty && $0.uid == source.uid))
+            var pieces = [period]
+            for taken in occupied + reserved where taken.overlaps(period) {
+                pieces = pieces.flatMap { piece -> [Period] in
+                    guard piece.overlaps(taken) else { return [piece] }
+                    var parts = [Period]()
+                    if piece.start < taken.start { parts.append(Period(start: piece.start, end: taken.start, day: false)) }
+                    if piece.end > taken.end { parts.append(Period(start: taken.end, end: piece.end, day: false)) }
+                    return parts
+                }
+                guard pieces.count <= 32 else { throw Stop.limit }
             }
-            if collisions.contains(where: { $0.busy && $0.period.start <= period.start && $0.period.end >= period.end }) {
-                result.covered += 1
-                continue
+            if pieces.isEmpty { result.covered += 1 }
+            for (number, part) in pieces.enumerated() {
+                let key = number == 0 ? source.key : hash(source.key + "/piece/" + String(number))
+                guard result.presentKeys.insert(key).inserted else { throw Stop.identity }
+                reserved.append(part)
+                let own = ownership[key]
+                if own?.period == part { result.kept += 1; continue }
+                if let receipt = receipts[key], own == nil, receipt.period.end <= now {
+                    result.review += 1
+                    continue
+                }
+                guard !ownership.contains(where: { $0.key != key && $0.value.period.overlaps(part) }) else {
+                    result.review += 1
+                    continue
+                }
+                result.changes.append(Change(kind: own == nil ? .create : .move, key: key,
+                                             period: part, target: own))
             }
-            if collisions.contains(where: { $0.period == period || (!$0.uid.isEmpty && $0.uid == source.uid) ||
-                ($0.busy && !claimed.contains($0.local)) }) || !reserved.insert(period).inserted {
-                result.review += 1
-                continue
-            }
-            result.changes.append(Change(kind: own == nil ? .create : .move, key: source.key,
-                                         period: period, target: own))
         }
         for (key, prior) in ownership.sorted(by: { $0.key < $1.key }) where !result.presentKeys.contains(key) {
             result.missingKeys.insert(key)

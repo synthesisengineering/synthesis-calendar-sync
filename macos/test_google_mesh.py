@@ -52,6 +52,42 @@ def block(eid, a, b):
     )
 
 
+class RemainingSlots(unittest.TestCase):
+    def test_history_does_not_change_when_split_numbers_shift(self):
+        rec = {"a.0": {"span": [0, 405]}, "a.1": {"span": [615, 765]}}
+        for current in (540, 570, 615, 640):
+            for plan in (
+                {"a.0": (0, 540), "a.1": (615, 765)},
+                {"a.0": (615, 765)},
+                {"a.0": (0, 765)} if current >= 615 else {"a.0": (615, 765)},
+            ):
+                self.assertEqual(
+                    mesh.remaining_slots(plan, rec, set(), current), {"a.1": (615, 765)}
+                )
+
+    def test_distinct_future_fragment_never_reuses_an_expired_receipt(self):
+        prior = {"a.0": {"span": [0, 405]}, "a.1": {"span": [615, 765]}}
+        first = mesh.remaining_slots(
+            {"a.0": (0, 585), "a.1": (615, 765)}, prior, set(), 555
+        )
+        self.assertEqual(first, {"a.2": (555, 585), "a.1": (615, 765)})
+        prior["a.2"] = {"span": [555, 585]}
+        again = mesh.remaining_slots(
+            {"a.0": (0, 585), "a.1": (615, 765)}, prior, set(), 562
+        )
+        self.assertEqual(first, again)
+        self.assertFalse(mesh.remaining_slots({"a.0": (0, 405)}, prior, set(), 405))
+
+    def test_early_end_and_later_piece_do_not_move_an_active_start(self):
+        prior = {"a.0": {"span": [200, 405]}, "a.1": {"span": [615, 765]}}
+        self.assertEqual(
+            mesh.remaining_slots(
+                {"a.0": (0, 375), "a.1": (615, 765)}, prior, set(), 305
+            ),
+            {"a.0": (200, 375), "a.1": (615, 765)},
+        )
+
+
 class Transfer(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -143,6 +179,24 @@ class Transfer(unittest.TestCase):
         self.assertEqual([len(c.writes) for c in self.services], [1, 1, 3])
         self.run_group("sync")
         self.assertEqual([len(c.writes) for c in self.services], [1, 1, 3])
+
+    def test_third_never_reexports_blocks_or_occupied_minutes(self):
+        self.config["thirdOutbound"] = True
+        self.third.items["new"] = event("new", 180, 240)
+        self.third.items["owned"] = event(
+            "owned", 280, 315, extendedProperties={"private": {g.TAG: "tag"}}
+        )
+        view = mesh.read_window(self.services, ZONE, NOW)
+        sources = mesh.originals(view, self.config, ZONE, NOW)
+        self.assertEqual(len(sources[2]), 1)
+        for i in (0, 1):
+            want = mesh.relevant(self.config, sources, i, NOW)
+            desired = g.plan(
+                want, [(START, START + 100 * 60), (START + 180 * 60, START + 210 * 60)]
+            )
+            self.assertEqual(
+                list(desired.values()), [(START + 210 * 60, START + 240 * 60)]
+            )
 
     def test_no_forwarding_and_batched_gap_repair(self):
         for i in range(12):

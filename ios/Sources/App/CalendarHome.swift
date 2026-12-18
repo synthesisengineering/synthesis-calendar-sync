@@ -35,11 +35,12 @@ struct CalendarHome: View {
       model.clock.date(byAdding: .day, value: $0, to: base)
     }
   }
-  private func rows(_ day: Date) -> [CalendarGroup] {
+  private func rows(_ day: Date, among groups: [CalendarGroup]) -> [CalendarGroup] {
     guard let next = model.clock.date(byAdding: .day, value: 1, to: day) else { return [] }
-    return model.groups.filter { $0.original.start < next && $0.original.end > day }
+    return groups.filter { $0.original.start < next && $0.original.end > day }
   }
   var body: some View {
+    let visible = model.groups
     NavigationStack {
       List {
         Section {
@@ -88,18 +89,45 @@ struct CalendarHome: View {
             }
           }
         }
+        if model.mode == .device {
+          if model.selected.isEmpty {
+            Button("Choose calendars to show") { filters = true }
+          }
+          if model.missing > 0 {
+            Label(
+              "Incomplete read · \(model.missing) missing or unverified",
+              systemImage: "exclamationmark.triangle")
+          }
+          if model.entries.contains(where: { $0.kind == .legacy }) {
+            Text(
+              "Possible older copies. Another calendar service may still be blocking time. Review on the desktop before turning on sync."
+            )
+            .font(.footnote)
+          }
+          if let checked = model.lastRefresh, !model.selected.isEmpty {
+            HStack {
+              Text("On this device")
+              Text(checked, style: .time)
+              Spacer()
+              Button("Refresh") { model.refresh() }
+            }.font(.footnote).foregroundStyle(.secondary)
+          }
+        }
         ForEach(days, id: \.self) { day in
-          let groups = rows(day)
+          let groups = rows(day, among: visible)
           if !groups.isEmpty || layout != .agenda {
             Section {
-              if groups.isEmpty { Text("No events").foregroundStyle(.secondary) }
+              if groups.isEmpty && !model.selected.isEmpty {
+                Text("No events shown").foregroundStyle(.secondary)
+              }
               ForEach(groups) { group in
                 Button {
                   selected = Selected(id: group.id)
                 } label: {
                   EventRow(
                     event: group.original, count: group.copies.count,
-                    secondary: group.original.isMirror)
+                    secondary: group.original.isMirror, review: group.needsReview,
+                    invitationCount: group.invitations.count)
                 }
                 .buttonStyle(.plain).accessibilityIdentifier("event-" + group.id)
                 if expanded {
@@ -113,11 +141,13 @@ struct CalendarHome: View {
             }
           }
         }
-        if layout == .agenda && days.allSatisfy({ rows($0).isEmpty }) {
-          Text("No events this week").foregroundStyle(.secondary)
+        if !model.selected.isEmpty && layout == .agenda
+          && days.allSatisfy({ rows($0, among: visible).isEmpty })
+        {
+          Text("No events shown for these dates").foregroundStyle(.secondary)
         }
       }
-      .navigationTitle("Calendar").toolbar {
+      .navigationTitle("Synthesis Calendar").navigationBarTitleDisplayMode(.inline).toolbar {
         ToolbarItem(placement: .topBarLeading) {
           Button("Today") {
             model.date = model.mode == .sample ? InventedCalendar.date(16, 12) : Date()
@@ -144,13 +174,24 @@ struct CalendarHome: View {
       .sheet(isPresented: $filters) {
         NavigationStack {
           List {
+            if model.mode == .sample {
+              Section {
+                NavigationLink("Try My Agenda") { TuesdayAgenda() }
+                  .accessibilityIdentifier("tuesday-agenda")
+              }
+            }
             Section("Display") { Toggle("Show availability copies", isOn: $expanded) }
             if model.mode == .device {
               Section {
-                Toggle("Read-only on this device", isOn: Binding(
-                  get: { model.observing }, set: { model.setObservation($0) }))
+                NavigationLink("My Agenda and Siri") { AgendaSettings(model: model) }
+                Toggle(
+                  "Read-only on this device",
+                  isOn: Binding(
+                    get: { model.observing }, set: { model.setObservation($0) }))
               } footer: {
-                Text("Keep this on while reviewing Notion blocks. You can inspect and group copies here. Your desktop manages synchronization.")
+                Text(
+                  "Keep this on while reviewing Notion blocks. You can inspect and group copies here. Your desktop manages synchronization."
+                )
               }
             }
             Section("Calendars") {
@@ -190,7 +231,9 @@ struct CalendarHome: View {
       } message: {
         Text(model.message ?? "")
       }
-    }.tint(accent).environment(\.timeZone, model.clock.timeZone)
+    }.privacySensitive(model.mode == .device)
+      .redacted(reason: model.mode == .device && phase != .active ? .privacy : [])
+      .tint(accent).environment(\.timeZone, model.clock.timeZone)
       .onChange(of: model.date) { _, _ in model.refresh() }
       .onChange(of: phase) { _, value in if value == .active { model.refresh() } }
       .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in
@@ -213,6 +256,8 @@ private struct EventRow: View {
   let event: CalendarEntry
   let count: Int
   let secondary: Bool
+  var review = false
+  var invitationCount = 0
   var body: some View {
     HStack(alignment: .top, spacing: 12) {
       RoundedRectangle(cornerRadius: 2).fill(secondary ? Color.secondary.opacity(0.55) : accent)
@@ -229,6 +274,14 @@ private struct EventRow: View {
         }
         Text(event.title).font(secondary ? .subheadline : .headline)
         Text(event.calendar).font(.caption).foregroundStyle(.secondary)
+        if review {
+          Label("Review this occurrence", systemImage: "questionmark.circle").font(.caption)
+        } else if event.kind != .appointment {
+          Text(event.kind.label).font(.caption)
+        }
+        if invitationCount > 0 {
+          Label("\(invitationCount + 1) invited accounts", systemImage: "person.2").font(.caption)
+        }
         if count > 0 {
           Label(
             "\(count) availability \(count == 1 ? "copy" : "copies")", systemImage: "square.stack"
@@ -246,26 +299,111 @@ private struct EventDetails: View {
   @State private var editor: EditRequest?
   @State private var choosingOriginal = false
   private var group: CalendarGroup? { model.groups.first { $0.id == id } }
+  @ViewBuilder private func metadata(_ entry: CalendarEntry) -> some View {
+    LabeledContent("Evidence", value: entry.kind.label)
+    LabeledContent("Availability", value: entry.busy.map { $0 ? "Busy" : "Free" } ?? "Unknown")
+    if let organizer = entry.organizer {
+      LabeledContent("Organizer", value: organizer)
+    }
+    if entry.attendance != .none {
+      LabeledContent("Response", value: entry.attendance.rawValue.capitalized)
+    }
+    if entry.isMirror || entry.kind.review {
+      Text(
+        "Device copy. Creator, privacy and audience are unverified. Check the destination to see who can read the title."
+      )
+      .font(.footnote).foregroundStyle(.secondary)
+    }
+    if let refreshed = model.lastRefresh {
+      LabeledContent("Device read") { Text(refreshed, style: .time) }
+    }
+  }
+  @ViewBuilder private func editButton(_ entry: CalendarEntry) -> some View {
+    if let event = model.edit(entry) {
+      if entry.recurring {
+        Text("Check the date in Apple’s editor and choose which occurrences to change.")
+          .font(.footnote)
+      }
+      Button("Edit original event") { editor = EditRequest(event: event) }
+    }
+  }
+  @ViewBuilder private func decisions(_ group: CalendarGroup) -> some View {
+    let entry = group.original
+    if entry.kind.review {
+      Section("Check busy time") {
+        Text(
+          "This may be someone’s reservation or an older copy. We left it alone. Other calendars may have gaps."
+        )
+        ForEach(model.selected.subtracting(model.outputs).sorted(), id: \.self) { key in
+          if key != entry.calendarID, let name = model.available[key] {
+            let gap = CalendarIndex.uncoveredMinutes(entry, on: key, in: model.entries)
+            LabeledContent(
+              name,
+              value: (model.missing == 0 ? gap : nil).map {
+                $0 == 0 ? "Covered here" : "\($0) min unprotected"
+              } ?? "Unknown")
+          }
+        }
+      }
+    }
+    if entry.kind != .agenda {
+      Section {
+        if model.reviewed(entry) {
+          Button("Undo local decision") { model.unlink(entry) }
+        } else if entry.marker == nil && (entry.kind == .uncertain || entry.kind == .appointment) {
+          if entry.kind == .uncertain {
+            Button("My reservation") { model.classify(entry, as: .reservation) }
+          }
+          Button("Keep only here") { model.classify(entry, as: .here) }
+        }
+        if entry.allowsLink && group.copies.isEmpty && !model.reviewed(entry) {
+          Button("Copy of another event…") { choosingOriginal = true }
+        }
+      } header: {
+        Text("On this device")
+      } footer: {
+        Text(
+          "Decisions affect this occurrence here and turn off the spoken agenda for review. The desktop manages sync. No calendar event changes."
+        )
+      }
+    }
+  }
   var body: some View {
     NavigationStack {
       List {
         if let group {
           Section("Calendar event") {
             EventRow(event: group.original, count: 0, secondary: group.original.isMirror)
+            if model.mode == .device { metadata(group.original) }
+            if group.conflict {
+              Text("Conflicting or missing evidence. We kept this item separate.")
+            }
+          }
+          if !group.invitations.isEmpty {
+            Section("Same invitation on other accounts") {
+              ForEach(group.invitations) { invitation in
+                EventRow(event: invitation, count: 0, secondary: false)
+                metadata(invitation)
+                editButton(invitation)
+              }
+            }
           }
           if !group.copies.isEmpty {
             Section("Availability copies") {
               ForEach(group.copies) { copy in
                 EventRow(event: copy, count: 0, secondary: true)
+                if model.mode == .device { metadata(copy) }
                 if model.links[copy.id] != nil { Button("Unlink this copy") { model.unlink(copy) } }
               }
             }
           }
-          if let event = model.edit(group.original) {
-            Section { Button("Edit original event") { editor = EditRequest(event: event) } }
-          }
           if model.mode == .device {
-            Section { Button("Link as an availability copy…") { choosingOriginal = true } }
+            decisions(group)
+            if !group.conflict {
+              Section {
+                editButton(group.original)
+              }
+            }
           }
         } else {
           Text("The event moved or is no longer visible.")
@@ -281,8 +419,9 @@ private struct EventDetails: View {
           List {
             if let original = group?.original {
               let candidates = model.entries.filter {
-                $0.id != original.id && !$0.isMirror && $0.calendarID != original.calendarID
-                  && model.links[$0.id] == nil && $0.sameSlot(original, clock: model.clock)
+                $0.id != original.id && $0.canOwn && $0.kind != .localOnly
+                  && $0.calendarID != original.calendarID && model.links[$0.id] == nil
+                  && $0.start <= original.start && $0.end >= original.end
               }
               if candidates.isEmpty { Text("No other original occupies this interval.") }
               ForEach(candidates) { candidate in
@@ -301,5 +440,62 @@ private struct EventDetails: View {
         }
       }
     }
+  }
+}
+
+private struct TuesdayAgenda: View {
+  @State private var confirmHold = true
+  @State private var includeAdvisory = true
+
+  var body: some View {
+    let example = TuesdayExample(confirmHold: confirmHold, includeAdvisory: includeAdvisory)
+    List {
+      Section {
+        Toggle("Treat Hold as my reservation", isOn: $confirmHold)
+        Toggle("Include Advisory in the action", isOn: $includeAdvisory)
+      } header: {
+        Text("Tuesday, March 16, 2027 · Eastern")
+      } footer: {
+        Text("Invented events. These switches affect this preview only.")
+      }
+      Section("Owner view") {
+        ForEach(example.groups) { group in
+          let event = group.original
+          if group.copies.isEmpty {
+            EventRow(event: event, count: 0, secondary: false, review: group.needsReview)
+            if group.needsReview {
+              Text("Hold stays busy on Work. It is omitted from the action until reviewed.")
+                .font(.footnote).foregroundStyle(.secondary)
+            }
+          } else {
+            DisclosureGroup {
+              ForEach(group.copies) { copy in
+                EventRow(event: copy, count: 0, secondary: true)
+                Text(
+                  "Simulated · Private · Created by \(copy.calendar) · No guests, notes or reminders"
+                )
+                .font(.caption).foregroundStyle(.secondary)
+              }
+              if group.copies.contains(where: { $0.end < event.end }) {
+                Text(
+                  "The project meeting covers the last half hour on Personal. On Work the same Busy block covers both commitments."
+                )
+                .font(.footnote)
+              }
+            } label: {
+              EventRow(event: event, count: group.copies.count, secondary: false)
+            }
+          }
+        }
+      }
+      Section("Read my Synthesis day") {
+        if let report = example.report {
+          Text(report.summary(clock: example.clock))
+            .accessibilityIdentifier("tuesday-answer")
+        }
+      }
+    }
+    .navigationTitle("My Agenda")
+    .environment(\.timeZone, example.clock.timeZone)
   }
 }

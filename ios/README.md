@@ -1,14 +1,34 @@
-# Calendar Sync for iPhone and iPad
+# Synthesis Calendar for iPhone and iPad
 
-See the original invitation once, then expand it to inspect the labels your other calendars actually received. The native SwiftUI app opens with an invented day. Switch among Day, Week and Agenda, choose a date or a calendar, or turn on **Show availability copies**.
+The app opens on an invented day. Open **Calendars and settings → Try My Agenda** to see how five commitments fit into Tuesday, March 16. At 1 p.m. a board call begins. A separate project meeting starts at 1:30. Expand the call to see why one of its Busy blocks lasts only half an hour. Toggle the reservation or exclude Advisory from the spoken agenda and compare the answer with the owner's view. The example needs no calendar access.
 
-**Use my calendars** requests access to the calendars already configured in iOS. You can include Google, iCloud and Microsoft accounts that the device has synchronized. The phone starts read-only, including when Apple grants full EventKit access. To edit an original, turn off **Read-only on this device** in Calendars and settings, then select **Edit original event**. The phone’s preference is local. Keep it on while comparing Notion blocks. Apple’s editor handles permissions, invitations and recurrence choices.
+## Your calendars
 
-## How grouping works
+**Use my calendars** requests access to calendars configured in iOS. Select the calendars to read. The app refreshes from the device when you open it, tap **Refresh** or receive a change from Apple’s calendar framework, EventKit. The last read time refers to the device. Provider updates may still be in transit.
 
-Calendar Sync writes an opaque, per-mirror matching code on its new busy blocks. The iOS app compares the code against local originals with the same interval. Only one matching original qualifies. A missing source, an ambiguous match or a provider that exposes different external IDs leaves the extra block visible. For an older block, select **Link as an availability copy** and choose the correct original. The manual link is local to the device and can be removed from the original's details. Independent meetings at the same time remain visible.
+Choose Day, Week or Agenda. Expand an event or turn on **Show availability copies**. A shared invitation can appear once when the organizer, invitation ID, occurrence, response, title and time agree across accounts. Check each account before editing. Different events can occupy the same interval.
 
-The mobile app refreshes from EventKit when you open it or iOS reports a change. The desktop worker owns cross-provider reconciliation and local-model classification. The phone can read or edit an original without a running desktop. How quickly its other calendars receive new busy blocks depends on the computer running the configured routes.
+### When a block needs review
+
+An older note or a title like Busy can suggest a copy. Anyone can paste a note, and the phone cannot verify the desktop’s private provider metadata through EventKit. Uncertain holds stay visible. Open one to check how many minutes other selected calendars leave unprotected on this device. The phone cannot confirm another viewer’s permissions.
+
+- **My reservation** includes a genuine hold in your agenda.
+- **Copy of another event** links a block to an original that covers its interval on another calendar.
+- **Keep only here** preserves a local entry and excludes it from the spoken agenda.
+
+These decisions apply to one occurrence on this device. They never create, remove or update a calendar block. A changed or missing original puts a linked copy back in view. After losing device settings, select your calendars again and review uncertain holds. The desktop handles cross-calendar synchronization.
+
+**Read-only on this device** starts on. To change an original yourself, turn it off, open the correct account and choose **Edit original event**. Apple’s editor handles invitations and recurrence scope. Copies, unknown holds and agenda outputs have no editor.
+
+## Read my Synthesis day
+
+Open **Calendars and settings → My Agenda and Siri**. Every calendar starts excluded. Mark any existing agenda output so it stays out of the action. Choose a generic label for each calendar you allow. You can change a label or exclude an occurrence on the displayed date. Preview the answer, then tap **Allow these labels in Shortcuts**. Approval includes future commitments on the selected calendars.
+
+Choose **Read my Synthesis day** in Shortcuts or try “Read my day in Synthesis Calendar.” The action requires local device authentication. It reads one day, defaulting to today, from yesterday through 29 days ahead. It returns times, approved labels and counts. Raw titles, organizer addresses, calendar names, notes, meeting links and guests stay out of the answer. A shortcut can save or forward the result. Ordinary Siri questions can use other calendars.
+
+The action checks the selection and access on each invocation. It requests no additional permissions, writes no events and keeps no cached answer. If a selected account is unavailable, the read takes over 30 seconds or the snapshot fails validation, it returns an unavailable message. Unknown items are counted separately. A quiet agenda never proves that time is free.
+
+**Turn off and clear selection** revokes the action on this device. Editing the selection or making a new local review decision also turns the action off pending another preview. Copies of earlier answers held by other apps may remain.
 
 ## Build and verify
 

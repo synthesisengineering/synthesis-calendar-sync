@@ -280,7 +280,7 @@ pub(super) fn analyze_in(
             });
             continue;
         }
-        let marker = format!("scs1-{}-{}", route.id, reference);
+        let marker = route.mirror_key(&s.id);
         while cursor < starts.len() && starts[cursor].0 < end {
             let i = starts[cursor].1;
             active.insert((dest[i].range.1, i));
@@ -310,7 +310,10 @@ pub(super) fn analyze_in(
         for i in choices {
             let d = &dest[i];
             let e = d.event;
-            let verified = e.mirror_key.as_deref() == Some(&marker);
+            let verified = route.protected()
+                && !e.evidence.altered
+                && !e.evidence.invitation
+                && e.mirror_key.as_deref() == Some(&marker);
             if e.mirror_key.is_some() && !verified {
                 continue;
             }
@@ -578,11 +581,7 @@ pub(super) fn example() -> Result<(Route, Vec<Event>, Vec<Event>)> {
     let mut legacy = make(&original[0], "legacy-band", "Busy");
     legacy.notes="Reference: https://calendar.notion.so/calendar/example and https://calendar.google.com/calendar/event?eid=example-fitting".into();
     let mut own = make(&original[1], "verified-focus", "Focus time");
-    own.mirror_key = Some(format!(
-        "scs1-{}-{}",
-        route.id,
-        route.source_ref(&original[1].id)
-    ));
+    own.mirror_key = Some(route.mirror_key(&original[1].id));
     let mut overlap = make(&original[2], "separate-review", "Independent studio review");
     if let Span::Timed { start, end } = &mut overlap.span {
         *start += Duration::minutes(5);

@@ -161,37 +161,71 @@ fn enrolled_standby_can_preview_without_claiming_or_advancing_time() -> Result<(
 fn automatic_takeover_discards_an_older_generations_return_prompt() -> Result<()> {
     let rig = Rig::new()?;
     let dir = rig.dir.path();
-    rig.home.send(
-        dir,
-        101,
-        Request::Handback {
-            name: "travel".into(),
-        },
-    )?;
-    let home = rig.travel.send(
-        dir,
-        102,
-        Request::Handback {
-            name: "home".into(),
-        },
-    )?;
+    rig.travel.send(dir, 111, claim(1))?;
+    let home = rig.home.send(dir, 122, claim(2))?;
     let generation = home["generation"].as_i64().unwrap();
-    let old = rig.travel.send(dir, 103, Request::Presence)?;
+    let old = rig.travel.send(dir, 123, Request::Presence)?;
     assert_eq!(old["conflict"]["requester"], "travel");
     assert_eq!(old["conflict"]["generation"], generation);
 
-    let takeover = rig.travel.send(dir, 113, claim(generation))?;
+    let takeover = rig.travel.send(dir, 133, claim(generation))?;
     assert_eq!(takeover["holder"], "travel");
     assert_eq!(takeover["generation"], generation + 1);
     assert!(takeover["conflict"].is_null());
-    let returned = rig.home.send(dir, 114, Request::Presence)?;
+    let returned = rig.home.send(dir, 134, Request::Presence)?;
     assert_eq!(returned["conflict"]["requester"], "home");
     assert_eq!(returned["conflict"]["holder"], "travel");
     assert_eq!(returned["conflict"]["generation"], generation + 1);
     assert_eq!(
         returned["conflict"],
-        rig.home.send(dir, 115, Request::Presence)?["conflict"]
+        rig.home.send(dir, 135, Request::Presence)?["conflict"]
     );
+    Ok(())
+}
+
+#[test]
+fn explicit_choice_survives_passive_polls_but_a_new_bid_stops_writes() -> Result<()> {
+    for keep_holder in [true, false] {
+        let r = Rig::new()?;
+        let dir = r.dir.path();
+        let bid = |generation| Request::Claim {
+            generation,
+            explicit: true,
+            policy: policy(),
+        };
+        assert!(r.travel.send(dir, 101, bid(0))?["conflict"].is_object());
+        let (writer, standby, name, generation) = if keep_holder {
+            (&r.home, &r.travel, "home", 1)
+        } else {
+            (&r.travel, &r.home, "travel", 2)
+        };
+        let choose = || Request::Handback { name: name.into() };
+        let chosen = r.home.send(dir, 102, choose())?;
+        assert_eq!(chosen["generation"], generation);
+        for request in [
+            Request::Presence,
+            claim(0),
+            claim(generation),
+            Request::Presence,
+        ] {
+            let read = standby.send(dir, 103, request)?;
+            assert_eq!(read["holder"], name);
+            assert!(read["conflict"].is_null());
+        }
+        let op = intent(Kind::Put, None);
+        let f = fence(generation);
+        let permit = token(writer, dir, 104, &f, &op)?;
+        let contested = standby.send(dir, 105, bid(generation))?;
+        assert!(contested["conflict"].is_object());
+        assert!(writer.send(dir, 106, dispatch(&f, &op, &permit)).is_err());
+        let expired = standby.send(dir, 120, claim(generation))?;
+        assert_eq!(expired["generation"], generation);
+        assert_eq!(expired["conflict"], contested["conflict"]);
+        let settled = writer.send(dir, 121, choose())?;
+        assert_eq!(settled["generation"], generation + 1);
+        assert!(settled["conflict"].is_null());
+        assert!(writer.send(dir, 122, dispatch(&f, &op, &permit)).is_err());
+    }
     Ok(())
 }
 

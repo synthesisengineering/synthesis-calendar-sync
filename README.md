@@ -1,18 +1,30 @@
-# Synthesis Calendar Sync
+# Synthesis Calendar
 
 See your availability from any of your calendars. Calendar Sync places busy blocks across Google Calendar, iCloud and Outlook. You choose which calendars receive them and whether their readers can see a booking instruction.
 
 A scheduling assistant might see **Ask first — family commitment** at 9:00, **May book over — focus time** at 10:00 and **Ask if needed — flexible** at 12:30. The instruction comes first so it fits in a narrow calendar column. Someone checking free/busy sees **Busy** for all three. The invitation, guests, location and meeting link stay on the source calendar. Google may show the creating account’s email address to people who can open event details.
 
+**Preview 3** combines the owner calendar, review controls, privacy filters and sync protection. Calendar Sync is the service name. Package IDs and the existing command stay the same. [Review and recovery guide](docs/calendar-safety.md) · [iPhone and iPad](ios/README.md).
+
 ## Try it
 
-Open **Synthesis Calendar Sync** to explore an invented day. Switch between the scheduling desk and the shared calendars. The sample runs without an account, network connection or model. The command-line equivalent is `synthesis-calendar-sync demo`.
+Choose **Five commitments** in the calendar to see an invented day. Expand the advisory call and compare it with the overlapping project meeting. On the command line the same view is `synthesis-calendar-sync --json agenda --story --from 2027-03-16 --days 1`. The sample makes no network calls.
+
+First launch opens account setup. **Try a sample** is optional. When you return, Calendar opens the current date in your chosen view. The sample runs without an account or network connection. The command-line equivalent is `synthesis-calendar-sync demo`.
 
 In a source build, open **Assistant view → Google Calendar demo**. The six events on March 16, 2027 use Eastern time. Start with **No approval** and compare **Owner only** with **Approve both readers**. The owner and scheduler can both see a shared title, so both must be approved before scheduling instructions appear. Switch between **Google events**, **Title reader** and **Free/busy only**. The last view always shows six Busy blocks. **Withdraw approval** returns the saved titles to Busy. No change leaves the simulation.
 
 For the isolated desktop view, launch `synthesis-calendar-sync-desktop --view google-demo`. In the CLI, `demo --google-view calendar --google-audience approved --json` shows the simulated Google summaries under `google_events`. Use `titles` or `free-busy` for the two viewer projections. Omitting the audience keeps the titles private. The other audience choices are `unapproved`, `incomplete` and `withdrawn`.
 
 You can [build from source](#build-from-source) today. Desktop packages contain the native app and CLI together. Builds support Apple silicon and Intel Macs, Windows x64, and Linux x64 and ARM64. Linux also has a portable archive with a per-user installer and uninstaller. Published installers and their checksums appear on [GitHub Releases](https://github.com/synthesisengineering/synthesis-calendar-sync/releases). The standalone product needs no coding agent.
+
+### Keep a day organized
+
+Choose **Day**, **Week**, **Month** or **Agenda**. Press **T** to return to today, **R** to review the selected event, or use the arrows to navigate. The display menu includes text zoom, higher contrast and local reminders. Provider reminders work independently.
+
+**Invitations** lists replies. **Review** shows unresolved decisions separately from service health. Inspect the affected minutes and current evidence. A matching time alone cannot authorize removing a block. Use the change preview to see who could be notified. An interrupted submission stays blocked until its outcome is known.
+
+Choose **Protect draft on this device** to keep a draft after quitting. The app uses the operating system credential store to protect a local key. An unsaved choice stays in memory. Reconnecting does not send anything. See the [review and recovery guide](docs/calendar-safety.md).
 
 ### Check what is running
 
@@ -28,8 +40,8 @@ The corresponding Mac command is `mac compare --include-agenda --match-local-blo
 
 ## Set up your calendars
 
-1. **Set up local inference.** Install and start [Ollama](https://ollama.com/download), then open the app’s model controls. Choose a supported model and download it. Calendar Sync uses an installed local model for your events. The smaller Qwen2.5 1.5B is an option for limited memory. Gemma 4 12B is preferred when installed. A download requires internet access and disk space. Classifying calendar text uses no paid tokens.
-2. **Connect accounts.** Choose a recognizable local name for each account. Google and Microsoft use your system browser. Apple uses your Apple Account email and an app-specific password. Accounts must permit the calendar access you request. For builds without a registered sign-in client, expand the connection settings and use your organization’s own registration. [Provider setup](docs/accounts.md)
+1. **Choose local suggestions.** The calendar opens without a separate model service. Calendar Lite runs with the app. In Manage, choose SmolLM2 for offline language suggestions. The offline edition includes the model. Other editions can download it from Hugging Face. You can pause the download or continue working. The app checks the data and tries an invented title before changing your selection. You can also use a supported model already on this Mac or an existing local Ollama installation.
+2. **Connect accounts.** Name each account. Google and Microsoft open the system browser in builds with publisher sign-in enabled. If the sign-in button is unavailable, choose a supported connection or a registered build. Remote iCloud uses an app-specific password. On macOS you can also select calendars already on this Mac for viewing. [Provider setup](docs/accounts.md)
 3. **Choose calendars.** Pick one source and one destination, or select several calendars to create paused Busy-only routes in both directions. A route controls one direction. Each direction can have its own audience and policy.
 4. **Preview the route.** Compare the proposed titles and the free/busy view. You can authorize the reason and the booking instruction separately, then explicitly allow book-over guidance for focus time. Check the people who can read titles on the destination. A group, unknown reader or unverified sharing arrangement gives everyone the generic Busy title. Booking advice does not grant editing rights.
 5. **Choose the sync computer and enable the reviewed direction.** New profiles start in read-only observation. In **Migration**, choose a single sync computer, or enroll your computers with an independent authority under **Devices**. After leaving observation, grant event write access and enable the reviewed route. A preview approval lasts 30 minutes. Install the optional background worker on each enrolled computer that should check for takeover.
@@ -85,7 +97,7 @@ Use `route policy` for destination visibility, `route override` for one event’
 
 ## Privacy and reliability
 
-- **What leaves your computer.** The source provider supplies the event. The local model sees its title and notes. The chosen destination receives date or time, a fixed approved label, and a technical ownership marker. The app creates a non-inviting busy event. There is no hosted classification service or usage analytics.
+- **What leaves your computer.** The source provider supplies the event. The built-in language model receives only a title. Optional local services can also receive evidence when you ask for a comparison. The chosen destination receives date or time, a fixed approved label, and a technical ownership marker. The app creates a non-inviting busy event. There is no hosted classification service or usage analytics.
 - **Local information.** Account credentials are stored in macOS Keychain, Windows Credential Manager, or the Linux Secret Service. A local SQLite database holds your account aliases, calendar IDs, policy, owned block receipts, timestamps, and classification fingerprints and categories. Cached decisions expire after 90 days. Original titles and descriptions are not stored in that database. The operating system and provider still govern who can read your calendars.
 - **What a scheduler sees.** An unavailable local model or an uncertain result produces Busy. iCloud destinations always use Busy. Google and Microsoft destinations can show richer labels only when their title readers can be individually verified and meet your policy. Calendar Sync rechecks sharing during sync. Changes made while the device is offline take effect when the next successful pass runs. Access a reader already had cannot be recalled.
 - **Catch-up.** On Windows, Task Scheduler runs a sync at sign-in and every five minutes while you are signed in. Each pass exits when it finishes. On macOS and Linux, a per-user service starts at sign-in and checks every five minutes by default. Calendar Sync covers the preceding 30 days and following 366 days. It follows provider pages before treating any event as absent, preserves date-only events, and tracks recurring occurrences separately. A moved occurrence updates its own block. Other meetings in the same interval retain their identity. Incomplete snapshots preserve the last verified blocks and the status view reports the error.

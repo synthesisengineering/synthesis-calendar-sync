@@ -25,7 +25,7 @@ BASE = (
 )
 STATE = BASE / "ownership.json"
 FIELDS = (
-    "id,etag,status,eventType,start,end,summary,visibility,transparency,description,"
+    "id,iCalUID,etag,status,eventType,start,end,summary,visibility,transparency,description,htmlLink,"
     "creator,organizer,attendees,attendeesOmitted,location,attachments,conferenceData,"
     "recurrence,recurringEventId,originalStartTime,created,updated,"
     "reminders,extendedProperties,source,locked"
@@ -46,6 +46,19 @@ def digest(key, *parts):
     return hmac.new(
         bytes.fromhex(key), "\0".join(parts).encode(), hashlib.sha256
     ).hexdigest()
+
+
+def default_zone():
+    """Use the operating system's IANA name when provisioning a new worker."""
+    try:
+        tail = str(Path("/etc/localtime").resolve(strict=True)).partition("/zoneinfo/")[
+            2
+        ]
+        if tail:
+            return ZoneInfo(tail).key
+    except (OSError, KeyError, ValueError):
+        pass
+    return None
 
 
 def stamp(t):
@@ -82,15 +95,141 @@ def notion(x):
     )
 
 
-def placeholder(x):
-    name = x.get("summary", "").casefold().strip()
-    return (
-        notion(x)
-        or TAG in x.get("extendedProperties", {}).get("private", {})
-        or name
-        in {"", "busy", "blocked", "private event", "private", "unavailable", "hold"}
-        or name.startswith(("busy ", "busy:", "blocked ", "[busy]", "🔒", "⛔"))
+def marker_kind(x):
+    """Negative evidence is enough to reject a source, never to adopt it."""
+    private = x.get("extendedProperties", {}).get("private", {})
+    note = str(x.get("description") or "").casefold()
+    if TAG in private:
+        return "paired"
+    if (
+        "scsMirrorKey" in private
+        or str(x.get("iCalUID", ""))
+        .lower()
+        .endswith(("@agenda.invalid", "@calendar-sync.synthesiswork.org"))
+        or any(k.casefold().startswith(("scs", "synthesis")) for k in private)
+        or "scsAgenda" in private
+        or re.fullmatch(r"5c5[0-9a-f]{64}", x.get("id", ""))
+    ):
+        return "copy"
+    if notion(x):
+        return "notion"
+    if any(
+        m in note
+        for m in (
+            "synthesis-calendar-sync",
+            "x-synthesis-",
+            "synthesis calendar sync",
+            "onecal.io/",
+            "calendarbridge.com/",
+            "reclaim.ai/",
+            "synced from ",
+            "event blocked with ",
+            "blocked by notion",
+            "scs1-",
+            "scs2-",
+            "urn:synthesiswork:calendar-sync:",
+        )
+    ):
+        return "foreign"
+    return None
+
+
+def provenance(x):
+    kind = marker_kind(x)
+    if kind:
+        return kind
+    if x.get("_decision") in ("original", "copy", "local"):
+        return x["_decision"]
+    if x.get("attendeesOmitted") or x.get("locked"):
+        return "review"
+    known_meeting = (
+        x.get("organizer", {}).get("email")
+        and any(
+            a.get("self") and a.get("responseStatus") in ("accepted", "tentative")
+            for a in x.get("attendees", [])
+        )
+        and any(
+            a.get("email") and not a.get("self") and not a.get("resource")
+            for a in x.get("attendees", [])
+        )
     )
+    if known_meeting or x.get("eventType") in ("focusTime", "outOfOffice"):
+        return "original"
+    name = (x.get("summary") or "").casefold().strip()
+    if name in {
+        "",
+        "busy",
+        "blocked",
+        "private event",
+        "private",
+        "unavailable",
+        "hold",
+        "reserved",
+        "reservation",
+        "no title",
+        "occupé",
+        "ocupado",
+        "belegt",
+        "不可用",
+        "予定あり",
+        "व्यस्त",
+    } or name.startswith(("busy ", "busy:", "blocked ", "[busy]", "🔒", "⛔")):
+        return "review"
+    return "original"
+
+
+def placeholder(x):
+    return provenance(x) != "original"
+
+
+def marker_mac(key, *parts):
+    message = b""
+    for part in parts:
+        encoded = part.encode()
+        message += len(encoded).to_bytes(4, "big") + encoded
+    return hmac.new(bytes.fromhex(key), message, hashlib.sha256).hexdigest()
+
+
+def reference(key, account, slot):
+    return marker_mac(key, "calendar-v2/occurrence", account, slot)
+
+
+def bound_tag(key, account, eid, slot, generation, span):
+    """Destination-specific reference plus a MAC binding the object and time."""
+    ref = reference(key, account, slot)
+    proof = marker_mac(
+        key,
+        "calendar-v2/busy",
+        account,
+        eid,
+        generation,
+        ref,
+        str(span[0]),
+        str(span[1]),
+        "private",
+        "opaque",
+    )
+    return f"v2.{generation}.{ref}.{proof}"
+
+
+def recover_tag(key, account, row, slot, zone):
+    tag = row.get("extendedProperties", {}).get("private", {}).get(TAG, "")
+    check(
+        isinstance(tag, str)
+        and re.fullmatch(r"v2\.[0-9]{1,12}\.[0-9a-f]{64}\.[0-9a-f]{64}", tag),
+        "unverifiable marker",
+    )
+    gen = tag.split(".")[1]
+    eid = "5c5" + digest(key, "id", slot, gen)
+    span = list(period(row, zone))
+    check(
+        row.get("id") == eid
+        and hmac.compare_digest(tag, bound_tag(key, account, eid, slot, gen, span)),
+        "unverified destination",
+    )
+    record = {"id": eid, "span": span, "tag": tag}
+    record["etag"] = verify(row, record, account, zone)
+    return record
 
 
 def opaque(x):
@@ -264,7 +403,8 @@ def verify(x, rec, account, zone):
         and x["visibility"] == "private"
         and opaque(x)
         and x.get("eventType", "default") == "default"
-        and x.get("extendedProperties", {}).get("private", {}).get(TAG) == rec["tag"]
+        and x.get("extendedProperties", {}).get("private", {}) == {TAG: rec["tag"]}
+        and not x.get("extendedProperties", {}).get("shared")
         and list(period(x, zone)) == rec["span"]
         and not x["reminders"]["useDefault"]
         and not x["reminders"].get("overrides")
@@ -317,7 +457,7 @@ def body(rec):
     }
 
 
-def finish_pending(state, dest, zone, ledger=None):
+def finish_pending(state, dest, zone, ledger=None, *, persist=True):
     op = state["pending"]
     slot, rec = op["slot"], op["record"]
     value = fetch(dest, rec["id"])
@@ -330,10 +470,11 @@ def finish_pending(state, dest, zone, ledger=None):
         rec["etag"] = verify(value, rec, state["destination"], zone)
         state["owned"][slot] = rec
     state["pending"] = None
-    save(state, ledger)
+    if persist:
+        save(state, ledger)
 
 
-def change(state, dest, zone, action, slot, span=None, *, ledger=None):
+def change(state, dest, zone, action, slot, span=None, *, ledger=None, issue=None):
     key = state["key"]
     old = state["owned"].get(slot)
     if action == "create":
@@ -341,7 +482,14 @@ def change(state, dest, zone, action, slot, span=None, *, ledger=None):
         gen = str(state["generation"].get(slot, 0))
         rec = {
             "id": "5c5" + digest(key, "id", slot, gen),
-            "tag": digest(key, "tag", slot, gen),
+            "tag": bound_tag(
+                key,
+                state["destination"],
+                "5c5" + digest(key, "id", slot, gen),
+                slot,
+                gen,
+                span,
+            ),
             "span": list(span),
         }
         request = dest.events().insert(
@@ -352,6 +500,8 @@ def change(state, dest, zone, action, slot, span=None, *, ledger=None):
         row = fetch(dest, old["id"])
         check(row is not None, "owned event missing")
         etag = verify(row, old, state["destination"], zone)
+        if old["tag"].startswith("v2."):
+            recover_tag(key, state["destination"], row, slot, zone)
         params = {"calendarId": "primary", "eventId": old["id"], "sendUpdates": "none"}
         rec = old.copy()
         if action == "retire":
@@ -360,6 +510,16 @@ def change(state, dest, zone, action, slot, span=None, *, ledger=None):
             rec.pop("etag")
             rec["span"] = list(span)
             patch = {k: v for k, v in body(rec).items() if k in ("start", "end")}
+            if old["tag"].startswith("v2."):
+                rec["tag"] = bound_tag(
+                    key,
+                    state["destination"],
+                    rec["id"],
+                    slot,
+                    old["tag"].split(".")[1],
+                    span,
+                )
+                patch["extendedProperties"] = body(rec)["extendedProperties"]
             request = dest.events().patch(**params, body=patch)
         request.headers["If-Match"] = etag
     if span:
@@ -372,9 +532,20 @@ def change(state, dest, zone, action, slot, span=None, *, ledger=None):
         if not old or max(old["span"][0], a) >= min(old["span"][1], b):
             check(not availability(dest, a, b), "new busy time during sync")
     state["pending"] = {"action": action, "slot": slot, "record": rec}
-    save(state, ledger)
+    if issue is None:
+        save(state, ledger)
+    else:
+        check(ledger is None, "cannot mix local and paired ownership")
+        issue(state["pending"])
     request.execute(num_retries=0)
-    finish_pending(state, dest, zone, ledger)
+    if span:
+        present = events(dest, *span)
+        check(
+            rec["id"] in present
+            and not any(opaque(x) and eid != rec["id"] for eid, x in present.items()),
+            "destination changed during write",
+        )
+    finish_pending(state, dest, zone, ledger, persist=issue is None)
 
 
 def snapshot(state, src, dest, zone, now):
@@ -616,7 +787,9 @@ def main():
     )
     parser.add_argument("--source")
     parser.add_argument("--destination")
-    parser.add_argument("--zone", default="America/New_York")
+    parser.add_argument(
+        "--zone", default=default_zone(), required=default_zone() is None
+    )
     parser.add_argument("--approve")
     args = parser.parse_args()
     os.umask(0o077)

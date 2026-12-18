@@ -1,5 +1,6 @@
 [package]
 name = "synthesis-calendar-sync"
+default-run = "synthesis-calendar-sync"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -28,7 +29,19 @@ rpassword = "7"
 ring = "0.17"
 base64 = "0.22"
 flate2 = "1"
+candle-core = "=0.9.2"
+candle-nn = "=0.9.2"
+candle-transformers = "=0.9.2"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+sha2.workspace = true
+reqwest.workspace = true
 webbrowser = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 tempfile = "3"

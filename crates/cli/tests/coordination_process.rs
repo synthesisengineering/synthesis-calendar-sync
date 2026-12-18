@@ -47,10 +47,12 @@ fn independent_profile_processes_restore_policy_and_obey_an_explicit_transfer() 
     assert_eq!(transferred["holder"], "travel");
     assert!(transferred["generation"].as_i64() > elected["generation"].as_i64());
     let returned = invoke(&first, &["sync"]);
-    assert_eq!(
-        returned["coordination"]["conflict"]["kind"],
-        "returning_device"
-    );
+    assert_eq!(returned["coordination"]["role"], "standby");
+    assert_eq!(returned["coordination"]["holder"], "travel");
+    assert!(returned["coordination"]["conflict"].is_null());
+    let contested = invoke(&first, &["coordination", "claim"]);
+    assert_eq!(contested["conflict"]["requester"], "home");
+    assert_eq!(contested["holder"], "travel");
     let kept = invoke(&second, &["coordination", "handback", "travel"]);
     assert!(kept["conflict"].is_null());
     assert_eq!(kept["generation"], transferred["generation"]);

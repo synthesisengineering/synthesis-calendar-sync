@@ -1,4 +1,7 @@
 #[cfg(test)]
+#[path = "review/worker_tests.rs"]
+mod review_verification;
+#[cfg(test)]
 #[path = "engine_tests.rs"]
 mod verification;
 
@@ -10,7 +13,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use calendar_sync_core::{
-    Action, Change, Decision, Policy, Route, Tracked, model::Model, reconcile, rows,
+    Action, Change, Decision, Policy, Route, Tracked, fingerprint,
+    model::Model,
+    reconcile, rows,
+    safety::{self, Origin, occupied, origin},
 };
 use calendar_sync_providers::{Audience, Event, Mirror, Provider, Receipt, Window};
 use chrono::{Days, Utc};
@@ -59,10 +65,10 @@ impl SourceSnapshots {
         }
         // Every destination of a source sees the same completed snapshot during this pass.
         // A failed page never becomes a cached empty calendar.
-        let events = Rc::new(
-            Provider::open(&store.provider_account(&route.from.account)?)?
-                .events(&route.from.calendar, &self.window)?,
-        );
+        let mut rows = Provider::open(&store.provider_account(&route.from.account)?)?
+            .events(&route.from.calendar, &self.window)?;
+        crate::review::annotate(store, &route.from, &mut rows)?;
+        let events = Rc::new(rows);
         self.read.insert(endpoint, Rc::clone(&events));
         Ok(events)
     }
@@ -77,7 +83,44 @@ fn projection(
     model: &mut Option<Model>,
 ) -> Result<Vec<Change>> {
     let tracked = store.tracked(&route.id)?;
+    let linked = migration::linked_outputs(store, route, source)?;
+    let sanitized;
+    let source = if linked.is_empty() {
+        source
+    } else {
+        sanitized = source
+            .iter()
+            .cloned()
+            .map(|mut e| {
+                if linked.contains(&e.id) {
+                    e.mirror_key = Some("reviewed-copy".into());
+                }
+                e
+            })
+            .collect::<Vec<_>>();
+        &sanitized
+    };
     if !route.policy.uses_classification(audience) {
+        if !tracked.is_empty() && route.enabled && crate::review::available(store)? {
+            let managed = crate::review::managed::inspect(
+                store,
+                route,
+                source,
+                dest,
+                w,
+                route.approved.as_deref() == Some(&route.approval(audience)?),
+                Utc::now(),
+                |t| crate::review::managed::absence(store, route, t),
+            )?;
+            let mut changes =
+                managed
+                    .holds
+                    .reconcile(route, audience, source, dest, &tracked, w, |_| {
+                        Decision::unknown("Busy-only visibility")
+                    })?;
+            changes.extend(managed.retire);
+            return Ok(changes);
+        }
         return reconcile(route, audience, source, dest, &tracked, w, |_| {
             Decision::unknown("Busy-only visibility")
         });
@@ -86,7 +129,7 @@ fn projection(
     for event in source.iter().filter(|e| {
         !e.free
             && !e.declined
-            && e.mirror_key.is_none()
+            && origin(e) == Origin::Original
             && !route.excluded.contains(&route.source_ref(&e.id))
     }) {
         // Preserve the key until migration_holds filters all actions, including
@@ -132,14 +175,25 @@ fn migration_holds(
     dest: &[Event],
     changes: &mut Vec<Change>,
 ) -> Result<usize> {
-    let ids = migration::coverage(store, route, source, dest)?.hold;
+    let mut ids = migration::coverage(store, route, source, dest)?.hold;
+    // The review view also calls attention to a coincidental overlap.
+    // A real appointment can still fill the uncovered pieces around that hold.
+    let linked = migration::linked_outputs(store, route, source)?;
+    for e in source.iter().filter(|e| {
+        origin(e) == Origin::Original && !linked.contains(&e.id) && !migration::is_notion_block(e)
+    }) {
+        if dest.iter().all(|d| {
+            !d.span.overlaps(&e.span) || d.span != e.span && !migration::is_notion_block(d)
+        }) {
+            ids.remove(&e.id);
+        }
+    }
     let keys: BTreeSet<_> = ids
         .iter()
-        .map(|id| format!("scs1-{}-{}", route.id, route.source_ref(id)))
+        .flat_map(|id| (0..safety::MAX_FRAGMENTS).map(move |index| route.fragment_key(id, index)))
         .collect();
-    let count = changes.len();
     changes.retain(|c| !keys.contains(&c.mirror.key));
-    Ok(count - changes.len())
+    Ok(ids.len())
 }
 fn read_preview(
     store: &Store,
@@ -152,8 +206,23 @@ fn read_preview(
     let (api, audience) = destination(store, route, false)?;
     let source = sources.source(store, route)?;
     let dest = api.events(&route.to.calendar, &w)?;
+    if !route.protected() {
+        return Ok(
+            json!({"route_id":route.id,"enabled":false,"rows":[],"state":"coexistence",
+            "coexistence":true,"legacy_key":true,"provider_writes":0,
+            "review":review_counts(store,route,&source,&dest,&w)?,"possible_existing_blocks":existing_blocks(route,&source,&dest)}),
+        );
+    }
     let mut changes = projection(store, route, &audience, &source, &dest, &w, model)?;
     let held = migration_holds(store, route, &source, &dest, &mut changes)?;
+    let issues = review_counts(store, route, &source, &dest, &w)?;
+    let coexistence = foreign_writer(
+        store,
+        route,
+        &source,
+        &dest,
+        !route.enabled && viewer.is_none(),
+    )?;
     if let Some(viewer) = viewer {
         let mut result = viewer_projection(&changes, viewer);
         result["held_for_migration"] = json!(held);
@@ -164,7 +233,8 @@ fn read_preview(
     Ok(
         json!({"route_id":route.id,"approval":token,"approval_valid_minutes":30,"window":w,
         "audience":audience,"rows":rows(route,&changes),"model":model.as_ref().filter(|_| route.policy.uses_classification(&audience)).and_then(|m| m.name.as_deref()),"enabled":route.enabled,
-        "held_for_migration":held,"possible_existing_blocks":existing_blocks(route,&source,&dest)}),
+        "held_for_migration":held,"possible_existing_blocks":existing_blocks(route,&source,&dest),
+        "review":issues,"coexistence":coexistence}),
     )
 }
 fn existing_blocks(route: &Route, source: &[Event], destination: &[Event]) -> Vec<Value> {
@@ -248,6 +318,15 @@ pub fn preview(store: &Store, id: Option<&str>, viewer: Option<Viewer>) -> Resul
     Ok(json!({"routes":reports}))
 }
 pub fn enable(store: &Store, route: &Route, token: &str) -> Result<Value> {
+    ensure!(
+        route.protected(),
+        "Restore or replace the legacy direction before enabling sync"
+    );
+    ensure!(
+        store.account_proof(&route.from.account)? != store.account_proof(&route.to.account)?
+            || route.from.calendar != route.to.calendar,
+        "Two aliases select the same calendar"
+    );
     let (_, audience) = destination(store, route, true)?;
     let mut r = route.clone();
     let digest = r.approval(&audience)?;
@@ -349,10 +428,40 @@ fn apply(
             }
             continue;
         }
-        let kind = if item.action == Action::Remove {
+        let kind = if item.action == Action::Remove && !route.enabled {
+            Kind::Retire
+        } else if item.action == Action::Remove {
             Kind::Delete
         } else {
             Kind::Put
+        };
+        let pair = if item.action == Action::Remove && route.enabled {
+            let tracked = store.tracked(&route.id)?;
+            let siblings: Vec<_> = tracked
+                .values()
+                .filter(|v| v.mirror.key != item.mirror.key && v.mirror.span == item.mirror.span)
+                .collect();
+            if siblings.is_empty() {
+                ensure!(
+                    item.status != "Confirmed redundant block",
+                    "Surviving block missing"
+                );
+                None
+            } else {
+                ensure!(
+                    siblings.len() == 1 && item.status == "Confirmed redundant block",
+                    "Review overlapping owned blocks"
+                );
+                crate::review::managed::retirement_authorized(store, route, &item.mirror.key)?;
+                let keep = siblings[0];
+                let read = dest
+                    .lookup(&route.to.calendar, &keep.mirror.key, Some(&keep.receipt))?
+                    .context("Survivor not found")?;
+                ensure!(safety::exact(keep, &read), "Survivor changed during review");
+                Some(keep.clone())
+            }
+        } else {
+            None
         };
         let op = lease.reserve(Intent {
             route: route.id.clone(),
@@ -367,6 +476,19 @@ fn apply(
                 &item.mirror.key,
                 previous.context("Missing ownership receipt")?,
             ))?;
+            if let Some(keep) = pair {
+                let read = dest
+                    .lookup(&route.to.calendar, &keep.mirror.key, Some(&keep.receipt))?
+                    .context("Confirm the surviving block")?;
+                ensure!(
+                    safety::exact(&keep, &read)
+                        && dest
+                            .lookup(&route.to.calendar, &item.mirror.key, previous)?
+                            .is_none(),
+                    "Verify retirement before another attempt"
+                );
+                crate::review::managed::record_survivor(store, route, &item.mirror.key, &keep)?;
+            }
             op.finish(None)?;
             store.forget(&route.id, &item.mirror.key)?;
         } else {
@@ -417,7 +539,7 @@ fn redact(
     held: &BTreeSet<String>,
 ) -> Result<()> {
     let mut outstanding = store.tracked(&route.id)?;
-    let prefix = format!("scs1-{}-", route.id);
+    let prefix = route.prefix();
     let mut disappeared = BTreeSet::new();
     for event in dest.iter_mut() {
         if let Some(key) = event
@@ -425,7 +547,13 @@ fn redact(
             .as_ref()
             .filter(|key| key.starts_with(&prefix))
         {
-            outstanding.remove(key);
+            let Some(prior) = outstanding.remove(key) else {
+                continue;
+            };
+            ensure!(
+                safety::exact(&prior, event),
+                "Review the changed block before redacting it"
+            );
             if event.title == "Busy" || held.contains(key) {
                 continue;
             }
@@ -488,6 +616,18 @@ fn sync_one(
         confirmed,
     } = recover(store, route, &dest_api, lease)?;
     let mut dest = dest_api.events(&route.to.calendar, &w)?;
+    let source = sources.source(store, route)?;
+    if !route.protected() || foreign_writer(store, route, &source, &dest, false)? {
+        let report = json!({"route_id":route.id,"state":"coexistence","provider_writes":0,
+            "review":review_counts(store,route,&source,&dest,&w)?,"legacy_key":!route.protected()});
+        store.report(&route.id, "coexistence", &report)?;
+        return Ok(report);
+    }
+    if !held.is_empty() {
+        let report = json!({"route_id":route.id,"state":"pending_readback","provider_writes":0,"pending_readback":held.len()});
+        store.report(&route.id, "pending_readback", &report)?;
+        return Ok(report);
+    }
     let mut effective = route.clone();
     let mut approval_changed = route.approved.as_deref() != Some(&route.approval(&audience)?);
     if approval_changed {
@@ -495,7 +635,6 @@ fn sync_one(
         lease.refresh_policy(store)?;
         redact(store, route, &mut dest_api, &mut dest, lease, &held)?;
     }
-    let source = sources.source(store, route)?;
     let mut changes = projection(store, &effective, &audience, &source, &dest, &w, model)?;
     // Inference can take minutes on a laptop. Re-read the title audience
     // after that work, before publishing a descriptive label.
@@ -515,6 +654,17 @@ fn sync_one(
     }
     let migration_held = migration_holds(store, route, &source, &dest, &mut changes)?;
     changes.retain(|item| !held.contains(&item.mirror.key));
+    let review = review_counts(store, route, &source, &dest, &w)?;
+    let shared_coverage = changes
+        .iter()
+        .filter(|c| c.action == Action::Keep && c.source_ref.is_none())
+        .count();
+    let withheld =
+        shared_coverage + verify_plan(store, route, &source, &dest, &mut changes, &w, sources)?;
+    if changes.iter().any(|c| c.action != Action::Keep) {
+        let attempt_status = coordination::status(store)?;
+        check_allowance(route, &changes, &attempt_status["write_attempts"])?;
+    }
     apply(store, route, &mut dest_api, &changes, lease, &confirmed)?;
     let mut counts = BTreeMap::from([("create", 0), ("update", 0), ("keep", 0), ("remove", 0)]);
     for c in &changes {
@@ -537,12 +687,18 @@ fn sync_one(
         "pending_readback"
     } else if approval_changed {
         "audience_changed"
+    } else if withheld > 0
+        || review["ambiguous"] != 0
+        || review["managed"] != 0
+        || migration_held > 0
+    {
+        "review_needed"
     } else if fallback > 0 {
         "generic_fallback"
     } else {
         "current"
     };
-    let report = json!({"route_id":route.id,"state":state,"counts":counts,"generic_fallback":fallback,"pending_readback":held.len(),"held_for_migration":migration_held});
+    let report = json!({"route_id":route.id,"state":state,"review":review,"withheld":withheld,"counts":counts,"generic_fallback":fallback,"pending_readback":held.len(),"held_for_migration":migration_held});
     store.report(&route.id, state, &report)?;
     Ok(report)
 }
@@ -646,7 +802,10 @@ pub fn sync(store: &Store, id: Option<&str>) -> Result<Value> {
         }
     }
     let all = id.is_none() || store.routes()?.iter().filter(|r| r.enabled).count() == 1;
-    let coverage = errors.is_empty() && complete.iter().all(|v| v["state"] != "pending_readback");
+    let coverage = errors.is_empty()
+        && complete
+            .iter()
+            .all(|v| matches!(v["state"].as_str(), Some("current" | "generic_fallback")));
     lease.progress(all && !complete.is_empty(), all.then_some(coverage))?;
     Ok(json!({"synced":complete,"errors":errors}))
 }
@@ -668,6 +827,12 @@ pub fn retire(store: &Store, route: &Route) -> Result<()> {
     let w = window();
     let destination = api.events(&route.to.calendar, &w)?;
     let changes = retirement_changes(route, &destination, store.tracked(&route.id)?, &w)?;
+    ensure!(!route.enabled, "Pause the direction before retiring it");
+    if !changes.is_empty() {
+        let digest = retirement_digest(route, &changes)?;
+        ensure!(store.db().execute("DELETE FROM retirement_previews WHERE route=?1 AND digest=?2 AND expires>unixepoch()",[&route.id,&digest])?==1,
+            "Preview the exact current retirement while paused, then confirm within 15 minutes");
+    }
     apply(
         store,
         route,
@@ -676,6 +841,15 @@ pub fn retire(store: &Store, route: &Route) -> Result<()> {
         &lease,
         &recovery.confirmed,
     )
+}
+
+fn retirement_digest(route: &Route, changes: &[Change]) -> Result<String> {
+    let rows: Vec<_> = changes.iter().map(|c| (&c.mirror, &c.previous)).collect();
+    Ok(fingerprint(&[
+        "retirement-v2",
+        &route.id,
+        &serde_json::to_string(&rows)?,
+    ]))
 }
 
 fn retirement_changes(
@@ -696,10 +870,10 @@ fn retirement_changes(
     for c in &changes {
         tracked.remove(&c.mirror.key);
     }
-    let prefix = format!("scs1-{}-", route.id);
+    let prefix = route.prefix();
     for (key, t) in tracked {
         ensure!(
-            key == t.mirror.key && key.starts_with(&prefix),
+            route.protected() && key == t.mirror.key && key.starts_with(&prefix),
             "Saved ownership evidence belongs to another direction"
         );
         changes.push(Change {
@@ -738,7 +912,15 @@ pub fn retirement_preview(store: &Store, route: &Route) -> Result<Value> {
         ),
     };
     let mut rows = Vec::new();
-    for c in retirement_changes(route, &events, tracked, &w)? {
+    let changes = retirement_changes(route, &events, tracked, &w)?;
+    if !route.enabled && pending == Some(0) {
+        let digest = retirement_digest(route, &changes)?;
+        store.db().execute(
+            "INSERT OR REPLACE INTO retirement_previews VALUES(?1,?2,unixepoch()+900)",
+            [&route.id, &digest],
+        )?;
+    }
+    for c in changes {
         let receipt = c.previous.context("Missing destination evidence")?;
         let (start, end, all_day) = calendar_sync_core::bounds(&c.mirror.span);
         let verification = if visible.contains(c.mirror.key.as_str()) {
@@ -758,4 +940,267 @@ pub fn retirement_preview(store: &Store, route: &Route) -> Result<Value> {
         json!({"route_id":route.id,"dry_run":true,"provider_writes":0,"count":rows.len(),
         "would_remove":rows,"window":w,"pending_work":pending,"coverage_complete":pending==Some(0),"warning":warning}),
     )
+}
+
+fn foreign_writer(
+    store: &Store,
+    route: &Route,
+    source: &[Event],
+    dest: &[Event],
+    preview: bool,
+) -> Result<bool> {
+    let mut changed = false;
+    for (side, events) in [("from", source), ("to", dest)] {
+        for e in events.iter().filter(|e| migration::is_notion_block(e)) {
+            let digest = fingerprint(&[
+                "coexistence-v1",
+                side,
+                &e.id,
+                &serde_json::to_string(&(e.etag.as_ref(), &e.span))?,
+            ]);
+            changed |= !store.observe_copy(&route.id, &digest, preview)?;
+        }
+    }
+    Ok(changed)
+}
+
+fn review_counts(
+    store: &Store,
+    route: &Route,
+    source: &[Event],
+    dest: &[Event],
+    w: &Window,
+) -> Result<Value> {
+    let local = route.enabled && crate::review::available(store)?;
+    let routes = if local { store.routes()? } else { vec![] };
+    let now = Utc::now();
+    let mut ambiguous = 0;
+    let mut omitted = 0;
+    let mut unresolved = Vec::new();
+    let mut busy: Vec<_> = dest
+        .iter()
+        .filter(|e| occupied(e))
+        .map(|e| e.span.clone())
+        .collect();
+    for event in source.iter().filter(|e| occupied(e)) {
+        match origin(event) {
+            Origin::Original => continue,
+            Origin::Output => {
+                omitted += 1;
+                continue;
+            }
+            Origin::Ambiguous
+                if event.span.window().end <= now
+                    || crate::review::intentionally_local(store, &routes, &route.from, event)? =>
+            {
+                continue;
+            }
+            Origin::Ambiguous => ambiguous += 1,
+        }
+        for span in safety::gaps(&event.span, &busy)? {
+            let w = span.window();
+            let minutes = (w.end - w.start).num_minutes();
+            unresolved.push(json!({"start":w.start,"end":w.end,"minutes":minutes}));
+            busy.push(span);
+        }
+    }
+    let mut managed = 0;
+    if local {
+        // The status report shares case derivation with the queue. It must not
+        // contact providers again or authorize a restoration from a listing.
+        let plan =
+            crate::review::managed::inspect(store, route, source, dest, w, true, now, |_| false)?;
+        for row in plan.items.iter().filter(|v| v["decision"].is_null()) {
+            managed += 1;
+            for pair in row["destinations"][0]["intervals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let [start, end] = serde_json::from_value(pair.clone())?;
+                let span = calendar_sync_providers::Span::Timed { start, end };
+                for part in safety::gaps(&span, &busy)? {
+                    let interval = part.window();
+                    let minutes = ((interval.end - interval.start).num_seconds() + 59) / 60;
+                    unresolved
+                        .push(json!({"start":interval.start,"end":interval.end,"minutes":minutes}));
+                    busy.push(part);
+                }
+            }
+        }
+    }
+    let minutes: i64 = unresolved
+        .iter()
+        .filter_map(|v| v["minutes"].as_i64())
+        .sum();
+    Ok(
+        json!({"ambiguous":ambiguous,"managed":managed,"excluded_outputs":omitted,"possible_uncovered_minutes":minutes,
+        "unresolved":unresolved,"complete_scan":Utc::now()}),
+    )
+}
+
+fn check_allowance(route: &Route, changes: &[Change], usage: &Value) -> Result<()> {
+    let additions = changes
+        .iter()
+        .filter(|c| matches!(c.action, Action::Create | Action::Update))
+        .count() as u64;
+    let retirements = changes
+        .iter()
+        .filter(|c| c.action == Action::Remove)
+        .count() as u64;
+    let key = fingerprint(&["destination-budget", &route.to.account, &route.to.calendar]);
+    let prior = usage["destinations"][key].as_u64().unwrap_or(0);
+    ensure!(
+        usage["destinations"].is_object()
+            && additions + prior <= 5
+            && additions + usage["total"].as_u64().unwrap_or(12) <= 12
+            && retirements + usage["retirements"].as_u64().unwrap_or(2) <= 2,
+        "This plan exceeds the ten-minute unattended allowance. Review the batch before syncing"
+    );
+    Ok(())
+}
+
+/// Re-check the source and the other directions' commitments independently
+/// of the projector. A stale calculation cannot authorize a missing original.
+fn verify_plan(
+    store: &Store,
+    route: &Route,
+    source: &[Event],
+    dest: &[Event],
+    changes: &mut Vec<Change>,
+    w: &Window,
+    sources: &mut SourceSnapshots,
+) -> Result<usize> {
+    let mut expected = BTreeMap::new();
+    let linked = migration::linked_outputs(store, route, source)?;
+    for e in source.iter().filter(|e| {
+        origin(e) == Origin::Original
+            && !linked.contains(&e.id)
+            && !route.excluded.contains(&route.source_ref(&e.id))
+    }) {
+        expected.insert(route.source_ref(&e.id), e);
+    }
+    let mut pending = Vec::new();
+    let prior = store.tracked(&route.id)?;
+    let mut sibling = Vec::new();
+    if changes
+        .iter()
+        .any(|c| matches!(c.action, Action::Update | Action::Remove))
+    {
+        for other in store
+            .routes()?
+            .into_iter()
+            .filter(|r| r.enabled && r.id != route.id && r.to == route.to)
+        {
+            let rows = sources.source(store, &other)?;
+            sibling.extend(
+                rows.iter()
+                    .filter(|e| {
+                        occupied(e)
+                            && origin(e) == Origin::Original
+                            && !other.excluded.contains(&other.source_ref(&e.id))
+                    })
+                    .map(|e| e.span.clone()),
+            );
+        }
+    }
+    let mutations = changes.iter().any(|c| c.action != Action::Keep);
+    let api = if mutations {
+        let api = Provider::open(&store.provider_account(&route.from.account)?)?;
+        let mut reread = api.events(&route.from.calendar, w)?;
+        crate::review::annotate(store, &route.from, &mut reread)?;
+        // Other directions in the same pass may have added private outputs.
+        // Compare every eligible or unresolved occurrence, never feed outputs back.
+        let index: BTreeMap<_, _> = reread
+            .iter()
+            .filter(|e| origin(e) != Origin::Output)
+            .map(|e| (&e.id, e))
+            .collect();
+        let mut inputs = source.iter().filter(|e| origin(e) != Origin::Output);
+        ensure!(
+            inputs.clone().count() == index.len() && inputs.all(|e| index.get(&e.id) == Some(&e)),
+            "Source changed during planning. Re-read before syncing"
+        );
+        Some(api)
+    } else {
+        None
+    };
+    let now = Utc::now().timestamp();
+    for c in changes.iter() {
+        let key = &c.mirror.key;
+        ensure!(
+            c.source_ref.is_some() || matches!(c.action, Action::Keep | Action::Remove),
+            "A proposed block is missing its original"
+        );
+        if let Some(reference) = &c.source_ref {
+            let e = expected
+                .get(reference)
+                .context("An output or uncertain entry cannot be a source")?;
+            ensure!(
+                occupied(e)
+                    && (0..safety::MAX_FRAGMENTS).any(|i| route.fragment_key(&e.id, i) == *key)
+                    && safety::gaps(&c.mirror.span, std::slice::from_ref(&e.span))?.is_empty(),
+                "A proposed block falls outside its verified original"
+            );
+            store.note_origin(&route.id, key, &e.remote_id)?;
+        }
+        if c.action == Action::Keep {
+            continue;
+        }
+        if c.action != Action::Remove {
+            ensure!(
+                !dest.iter().any(|e| occupied(e)
+                    && e.mirror_key.as_ref() != Some(key)
+                    && e.span.overlaps(&c.mirror.span)),
+                "Review the existing destination coverage before creating a block"
+            );
+        }
+        if c.action == Action::Create {
+            continue;
+        }
+        let t = prior.get(key).context("Missing independent receipt")?;
+        ensure!(
+            dest.iter().filter(|e| safety::exact(t, e)).count() == 1
+                && Some(&t.receipt) == c.previous.as_ref(),
+            "An existing block changed. Review before updating"
+        );
+        let remaining = if c.action == Action::Update {
+            safety::gaps(&t.mirror.span, std::slice::from_ref(&c.mirror.span))?
+        } else {
+            vec![t.mirror.span.clone()]
+        };
+        if remaining
+            .iter()
+            .any(|p| sibling.iter().any(|span| span.overlaps(p)))
+        {
+            pending.push(key.clone());
+            continue;
+        }
+        if c.action == Action::Remove {
+            // A disappearance can also be a moved occurrence or a rolling window.
+            let still_seen = expected
+                .values()
+                .find(|e| (0..safety::MAX_FRAGMENTS).any(|i| route.fragment_key(&e.id, i) == *key));
+            let confirmed = if let Some(event) = still_seen {
+                store.note_origin(&route.id, key, &event.remote_id)?;
+                true
+            } else if source.is_empty()
+                || t.mirror.span.window().start < w.start
+                || t.mirror.span.window().end > w.end
+            {
+                false
+            } else if let Some(remote) = store.missing_origin(&route.id, key, now)? {
+                api.as_ref()
+                    .context("Source unavailable")?
+                    .absent(&route.from.calendar, &remote)?
+            } else {
+                false
+            };
+            if !confirmed {
+                pending.push(key.clone());
+            }
+        }
+    }
+    changes.retain(|c| !pending.contains(&c.mirror.key));
+    Ok(pending.len())
 }

@@ -185,7 +185,7 @@ impl Migration {
                 muted(
                     ui,
                     if observing {
-                        "Calendar Sync can read events and save local review decisions."
+                        "Synthesis Calendar can read events and save local review decisions."
                     } else {
                         "Approved routes can write from the elected sync computer."
                     },

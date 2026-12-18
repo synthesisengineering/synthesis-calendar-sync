@@ -1,4 +1,4 @@
-"""One local writer per Google destination, shared by four directed routes."""
+"""One local writer per Google destination. Expand only for a verified paired opt-in."""
 
 import argparse
 import fcntl
@@ -32,12 +32,19 @@ def load(path):
     return json.loads(path.read_text())
 
 
-def read_window(services, zone, now):
+def read_window(services, zone, now, *, selected=None):
     today = datetime.fromtimestamp(now, zone)
     start = int(today.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
     stop = int((today + timedelta(days=30)).timestamp())
-    all_rows = [g.read_calendar(s, start, stop, zone) for s in services]
-    g.check(all(rows for rows, _ in all_rows[:2]), "empty primary")
+    all_rows = [
+        g.read_calendar(s, start, stop, zone)
+        if selected is None or i in selected
+        else ({}, [])
+        for i, s in enumerate(services)
+    ]
+    if selected is None:
+        # The original handover has an inventoried, nonempty pair.
+        g.check(all(rows for rows, _ in all_rows[:2]), "empty primary")
     return all_rows
 
 
@@ -47,7 +54,13 @@ def token(config, index, eid):
 
 def originals(view, config, zone, now):
     out = []
-    for i, (rows, _) in enumerate(view[:2]):
+    count = (
+        len(config["emails"])
+        if "routing" in config
+        else (3 if config.get("thirdOutbound") is True else 2)
+    )
+    g.check(len(view) >= count, "missing source calendar")
+    for i, (rows, _) in enumerate(view[:count]):
         out.append(
             [
                 (a, b, token(config, i, eid))
@@ -62,11 +75,42 @@ def originals(view, config, zone, now):
 
 def relevant(config, sources, i, now):
     # Owned blocks and legacy placeholders are excluded on all source calendars.
-    req = [row for j in SOURCES[i] for row in sources[j]]
-    if i == 2:
+    if "routing" in config:
+        routing = config["routing"]
+        indexes = [j for j, d in routing["directions"] if d == i]
+        protected = i in routing["protected"]
+    else:
+        expanded = config.get("thirdOutbound") is True
+        indexes = (j for j in range(3) if j != i) if expanded else SOURCES[i]
+        protected = i == 2 or expanded
+    req = [row for j in indexes for row in sources[j]]
+    # The exceptions are explicit owner reservations, independent of any
+    # provider copies. Use the original key for existing third-calendar holds.
+    if protected:
         for a, b, _ in config["protected"]:
             if b > now:
                 req.append((a, b, token(config, i, "protected" + str(a))))
+    # A deliberate deletion changes demand for only that occurrence on
+    # that destination. It cannot free an independent overlapping commitment.
+    for dst, slot, span in config.get("exceptions", []):
+        if i == dst:
+            identity = slot.split(".")[0]
+            pieces = []
+            for a, b, k in req:
+                if k != identity or not (a <= span[0] < span[1] <= b):
+                    pieces.append((a, b, k))
+                    continue
+                for number, (s, t) in enumerate(g.missing((a, b), [span])):
+                    pieces.append(
+                        (
+                            s,
+                            t,
+                            k
+                            if not number
+                            else token(config, i, k + "/remaining/" + str(t)),
+                        )
+                    )
+            req = pieces
     return req
 
 
@@ -165,14 +209,29 @@ def return_copies(rows, config, zone, now, original, states, index, series=None)
     }
 
 
-def audit(view, config, zone, now, before, states):
+def audit(view, config, zone, now, before, states, *, saved=None):
     sources = originals(view, config, zone, now)
     current = baseline(view, config, zone, now)
     stop = int((datetime.fromtimestamp(now, zone) + timedelta(days=30)).timestamp())
     out = {}
-    schedule = ROOT / "prior-series.json"
-    saved = load(schedule) if schedule.exists() else [{}, {}, {}]
+    if saved is None:
+        schedule = ROOT / "prior-series.json"
+        saved = load(schedule) if schedule.exists() else [{}, {}, {}]
+    names = config.get("names", LABELS)
+    enabled = config.get("used", range(len(view)))
     for i, (rows, busy) in enumerate(view):
+        if i not in enabled:
+            out[names[i]] = dict.fromkeys(
+                (
+                    "owned",
+                    "missing",
+                    "new_duplicate_count",
+                    "return_copies",
+                    "owned_overlap_seconds",
+                ),
+                0,
+            )
+            continue
         state = states[i]
         g.check(
             state["destination"] == config["emails"][i]
@@ -201,16 +260,21 @@ def audit(view, config, zone, now, before, states):
         for span, count in repeats.items():
             old[span] = max(old.get(span, 0), count)
         extra = sum(max(n - old.get(p, 0), 0) for p, n in new.items())
-        ids = {rec["id"] for rec in state["owned"].values() if rec["span"][1] > now}
+        frozen = config.get("frozen", {}).get(i, set())
+        ids = {
+            rec["id"]
+            for k, rec in state["owned"].items()
+            if k not in frozen and rec["span"][1] > now
+        }
         nonowned = g.union(
             g.period(x, zone)
             for eid, x in rows.items()
             if eid not in ids and g.opaque(x)
         )
         owned = []
-        for rec in state["owned"].values():
+        for slot, rec in state["owned"].items():
             a, b = rec["span"]
-            if b <= now:
+            if slot in frozen or b <= now:
                 continue
             x = rows.get(rec["id"])
             g.check(x is not None, "missing owned event")
@@ -220,8 +284,8 @@ def audit(view, config, zone, now, before, states):
         collisions = sum(b - a for a, b in owned) - sum(
             y - x for s in merged for x, y in g.missing(s, nonowned)
         )
-        out[LABELS[i]] = {
-            "originals": len(sources[i]) if i < 2 else 0,
+        out[names[i]] = {
+            "originals": len(sources[i]) if i < len(sources) else 0,
             "missing": len(gaps),
             "minutes": sum(b - a for a, b in gaps.values()) // 60,
             "legacy": sum(v[2] for v in existing.values()),
@@ -253,6 +317,35 @@ def audit(view, config, zone, now, before, states):
             ),
         }
     held = [(a, b, key) for a, b, key in config["protected"] if b > now]
+    if "routing" in config:
+        targets = config["routing"]["protected"]
+
+        def hits(i, a, b):
+            intervals = [
+                (x, y) for x, y, _, op in current[i].values() if op and x < b and a < y
+            ]
+            return (
+                not list(g.missing((a, b), g.union(intervals)))
+                and sum(min(b, y) - max(x, a) for x, y in intervals) == b - a
+            )
+
+        out["protected"] = {
+            "count": len(held) if targets else 0,
+            "covered_once": sum(all(hits(i, a, b) for i in targets) for a, b, _ in held)
+            if targets
+            else 0,
+            "ambiguous": any(
+                sum(
+                    min(b, y) - max(x, a)
+                    for x, y, _, op in current[i].values()
+                    if op and x < b and a < y
+                )
+                > b - a
+                for i in targets
+                for a, b, _ in held
+            ),
+        }
+        return out
     out["protected"] = {
         "count": len(held),
         "same_ids": sum(
@@ -326,16 +419,75 @@ def fit_window(desired, owned, dest, stop):
     return fitted
 
 
+def remaining_slots(desired, owned, retained, now):
+    """Match the unelapsed portions before assigning any split number.
+
+    The same long event can be split seven ways in the morning and six
+    ways at noon. A piece number is never authority to move a past event.
+    """
+    active = {
+        key: tuple(rec["span"])
+        for key, rec in owned.items()
+        if key not in retained and rec["span"][1] > now
+    }
+    by_time = {}
+    for key, (start, end) in active.items():
+        span = max(start, now), end
+        g.check(span not in by_time, "ambiguous owned intervals")
+        by_time[span] = key
+    result = {}
+    unmatched = {}
+    for key, (start, end) in desired.items():
+        if end <= now:
+            continue
+        span = max(now, start), end
+        match = by_time.get(span)
+        if match is not None:
+            result[match] = active[match]
+        else:
+            unmatched[key] = span
+    # Keep future identities stable even if an earlier piece disappeared
+    # outside the scan. Preserve the recorded beginning of a running hold.
+    reserved = set(owned) | set(desired)
+    for key, (start, end) in unmatched.items():
+        base = key.split(".")[0]
+        if start == now:
+            running = [
+                k
+                for k, (a, b) in active.items()
+                if a <= now < b and k not in result and k.split(".")[0] == base
+            ]
+            g.check(len(running) <= 1, "ambiguous in-progress hold")
+            if running:
+                key = running[0]
+                start = active[key][0]
+        if key in result or (
+            key in owned and (key not in active or active[key][0] < now < start)
+        ):
+            number = 0
+            while f"{base}.{number}" in reserved:
+                number += 1
+            key = f"{base}.{number}"
+            reserved.add(key)
+        result[key] = (start, end)
+    return result
+
+
 def changes(i, view, sources, state, config, zone, now, dest):
     rows, _ = view[i]
     owned = state["owned"]
+    frozen = config.get("frozen", {}).get(i, set())
+    duplicate = config.get("duplicates", {}).get(i, {})
+    # Leave both copies in place unless the owner approved the exact pair.
+    reserved = set(duplicate) | {keep for keep, _ in duplicate.values()}
     verified = set()
-    for rec in owned.values():
+    for slot, rec in owned.items():
         if rec["span"][1] <= now:
             continue
         item = rows.get(rec["id"])
         g.check(item is not None, "missing saved item")
-        g.verify(item, rec, state["destination"], zone)
+        if slot not in frozen:
+            g.verify(item, rec, state["destination"], zone)
         verified.add(rec["id"])
     others = []
     for eid, item in rows.items():
@@ -350,17 +502,78 @@ def changes(i, view, sources, state, config, zone, now, dest):
         )
         others.append(span)
     desired = g.plan(relevant(config, sources, i, now), others)
+    # A removed connection freezes its surviving blocks. Count them as
+    # occupied time unless their exact source slot has become active again.
+    retained = set(frozen) | reserved
+    if "routing" in config:
+        kept = set(config["routing"]["kept"][i])
+        retained |= {
+            k
+            for k, r in owned.items()
+            if k not in desired
+            and r["span"][1] > now
+            and hashlib.sha256(k.encode()).hexdigest() in kept
+        }
+        retained.update(
+            k for k in owned if k.split(".")[0] in config.get("uncertain_sources", ())
+        )
+        if retained:
+            others.extend(tuple(owned[k]["span"]) for k in retained - frozen)
+            others.extend(
+                g.period(rows[owned[k]["id"]], zone)
+                for k in frozen
+                if g.opaque(rows[owned[k]["id"]])
+            )
+            desired = g.plan(relevant(config, sources, i, now), others)
+    desired = remaining_slots(desired, owned, retained, now)
+    if "routing" in config:
+        # Two sources may be responsible for the same interval at different
+        # times. Keep the verified existing block instead of overlapping it
+        # for the entire retirement grace period.
+        existing = {
+            tuple(r["span"]): k
+            for k, r in owned.items()
+            if k not in desired and k not in retained and r["span"][1] > now
+        }
+        for slot, span in list(desired.items()):
+            alias = existing.get(tuple(span))
+            if alias is None and slot not in owned:
+                # If a covering original was cancelled, shrink its verified
+                # hold to the remaining commitment without a delete/create gap.
+                matches = [
+                    k
+                    for (a, b), k in existing.items()
+                    if a <= span[0] and span[1] <= b and k not in desired
+                ]
+                if len(matches) == 1:
+                    alias = matches[0]
+            if alias is not None and slot not in owned:
+                desired[alias] = desired.pop(slot)
     stop = int((datetime.fromtimestamp(now, zone) + timedelta(days=30)).timestamp())
     desired = fit_window(desired, owned, dest, stop)
-    creates, moves, removals = [], [], []
+    creates, moves = [], []
+    removals = [k for k, (_, approved) in duplicate.items() if approved]
     for slot, pair in sorted(desired.items(), key=lambda kv: kv[1]):
         if slot not in owned:
             creates.append((slot, pair))
         elif list(pair) != owned[slot]["span"]:
             moves.append((slot, pair))
     for slot, rec in owned.items():
-        if slot not in desired and rec["span"][0] > now:
+        if slot not in desired and slot not in retained and rec["span"][0] > now:
             removals.append(slot)
+    if "routing" in config:
+        # Never send mutations that overlap another still-existing receipt,
+        # including one awaiting a second observation before retirement.
+        def safe(item):
+            slot, (a, b) = item
+            return all(
+                k == slot or k in frozen or r["span"][1] <= a or r["span"][0] >= b
+                for k, r in owned.items()
+            )
+
+        if any(not safe(item) for item in moves):
+            raise g.Halt("overlapping move requires review")
+        creates = [item for item in creates if safe(item)]
     return creates, moves, removals
 
 
@@ -501,7 +714,14 @@ def fill(dest, state, zone, path, creates):
             gen = str(state["generation"].get(slot, 0))
             rec = {
                 "id": "5c5" + g.digest(state["key"], "id", slot, gen),
-                "tag": g.digest(state["key"], "tag", slot, gen),
+                "tag": g.bound_tag(
+                    state["key"],
+                    state["destination"],
+                    "5c5" + g.digest(state["key"], "id", slot, gen),
+                    slot,
+                    gen,
+                    span,
+                ),
                 "span": list(span),
             }
             pending[slot] = rec
@@ -687,7 +907,9 @@ def main():
     )
     for arg in LABELS:
         p.add_argument("--" + arg)
-    p.add_argument("--zone", default="America/New_York")
+    p.add_argument(
+        "--zone", default=g.default_zone(), required=g.default_zone() is None
+    )
     p.add_argument("--protect", nargs="+")
     p.add_argument("--duration", type=int, default=30)
     p.add_argument("--approve")

@@ -247,3 +247,58 @@ fn migration_preview_names_unowned_intervals_without_exposing_subjects() -> Resu
     assert!(!rows[0].to_string().contains("private title"));
     Ok(())
 }
+
+#[test]
+fn fresh_foreign_copy_triggers_coexistence_and_absence_requires_two_scans() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = Store::open(temp.path())?;
+    let r = route()?;
+    db.save_route(&r)?;
+    let mut e = calendar_sync_core::sample::source_events("normal")
+        .remove(0)
+        .1;
+    e.notes = "Event blocked with Notion Calendar.".into();
+    let events = std::slice::from_ref(&e);
+    assert!(foreign_writer(&db, &r, events, &[], false)?);
+    assert!(!foreign_writer(&db, &r, events, &[], true)?);
+    e.etag = Some("new".into());
+    assert!(foreign_writer(&db, &r, &[e], &[], false)?);
+    db.note_origin(&r.id, "mirror", "previous")?;
+    assert!(db.missing_origin(&r.id, "mirror", 100)?.is_none());
+    assert!(db.missing_origin(&r.id, "mirror", 159)?.is_none());
+    assert_eq!(
+        db.missing_origin(&r.id, "mirror", 160)?.as_deref(),
+        Some("previous")
+    );
+    db.note_origin(&r.id, "mirror", "returned")?;
+    assert!(db.missing_origin(&r.id, "mirror", 300)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn batch_guard_checks_the_entire_unattended_plan_before_writes() -> Result<()> {
+    let r = route()?;
+    let e = calendar_sync_core::sample::source_events("normal")
+        .remove(0)
+        .1;
+    let c = reconcile(
+        &r,
+        &Audience::Unknown,
+        &[e],
+        &[],
+        &BTreeMap::new(),
+        &window(),
+        |_| Decision::unknown("busy"),
+    )?
+    .remove(0);
+    let usage = json!({"total":0,"retirements":0,"destinations":{}});
+    check_allowance(&r, &vec![c.clone(); 5], &usage)?;
+    assert!(check_allowance(&r, &vec![c.clone(); 6], &usage).is_err());
+    let mut pair = usage.clone();
+    pair["total"] = json!(12);
+    assert!(check_allowance(&r, std::slice::from_ref(&c), &pair).is_err());
+    let mut retirement = c;
+    retirement.action = Action::Remove;
+    assert!(check_allowance(&r, &vec![retirement; 3], &usage).is_err());
+    Ok(())
+}

@@ -117,9 +117,9 @@ class Calendars(ThreadingHTTPServer):
         with self.lock:
             self.records[provider][key] = cloud_event(provider, key, title, start, end)
             if key == "focus":
-                self.records[provider][key][
-                    "description"
-                ] = "Reserved individual focus time for uninterrupted writing. May book over."
+                self.records[provider][key]["description"] = (
+                    "Reserved individual focus time for uninterrupted writing. May book over."
+                )
 
     def dav_original(self, key, title, start, end):
         with self.lock:
@@ -257,7 +257,9 @@ class Handler(BaseHTTPRequestHandler):
                 "action": (
                     "remove"
                     if self.command == "DELETE"
-                    else "update" if before else "create"
+                    else "update"
+                    if before
+                    else "create"
                 ),
             }
         )
@@ -323,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
                 ]
                 search = query.get("privateExtendedProperty") or query.get("$filter")
                 if search:
-                    keys = re.findall(r"scs1-[a-f0-9]+-[a-f0-9]+", search[0])
+                    keys = re.findall(r"scs[12]-[a-f0-9]{24}-[a-f0-9]{32}", search[0])
                     result = [v for v in result if marker(v) in keys]
                 return reply({items: result})
         if path[:-1] == collection:

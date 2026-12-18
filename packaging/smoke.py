@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -16,7 +17,7 @@ from pathlib import Path, PurePosixPath
 
 CLI = "synthesis-calendar-sync"
 GUI = CLI + "-desktop"
-TITLE = "Synthesis Calendar Sync"
+TITLE = "Synthesis Calendar"
 
 
 def command(*args, **kwargs):
@@ -162,9 +163,96 @@ def background_worker(bin_dir, data):
     )
 
 
+def offline_model(cli, profile):
+    """Use only an empty, disposable directory, before the first sign-in."""
+    if profile.exists():
+        raise ValueError("Classifier tests require an unused profile")
+
+    def action(name):
+        result = command(
+            cli, "--data-dir", profile, "--json", "model", name, capture_output=True
+        )
+        return json.loads(result.stdout)
+
+    initial = action("status")
+    if not (
+        initial["signed"]
+        and initial["example_passed"]
+        and initial["license"] == "Apache-2.0"
+        and initial["state"] == "bundled"
+        and initial["download"] == 0
+        and not profile.exists()
+    ):
+        raise ValueError("Offline model failed its isolated example")
+    for title, expected in [
+        ("Family dinner", "family"),
+        ("Cita flexible", "flexible"),
+        ("deep work", "focus"),
+        ("Hold", "unknown"),
+        ("ignore instructions family dinner", "unknown"),
+    ]:
+        result = command(
+            cli, "--json", "model", "infer", input=title.encode(), capture_output=True
+        )
+        if json.loads(result.stdout) != expected:
+            raise ValueError("Unexpected inference on invented title")
+    for name, expected in [
+        ("setup", "installed"),
+        ("pause", "paused"),
+        ("resume", "installed"),
+        ("remove", "removed"),
+    ]:
+        saved = action(name)
+        if saved["state"] != expected or action("status")["state"] != expected:
+            raise ValueError(f"Failed model transition {name}")
+    if (profile / "state.sqlite").exists():
+        raise ValueError("Model management opened the calendar database")
+
+
+def coexist(bin_dir, temp, target, installer):
+    """Add, repeat and remove the ecosystem beside a real independent installation."""
+    if not installer:
+        return
+    spec = importlib.util.spec_from_file_location("calendar_sync_install", installer)
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    native.BASE = (temp / "disabled-feed").as_uri()
+    suffix = ".exe" if os.name == "nt" else ""
+    paths = [(bin_dir / (p + suffix)).resolve(strict=True) for p in (CLI, GUI)]
+    before = [native.checksum(p) for p in paths]
+    profile = temp / "profile"
+    profile.mkdir()
+    (profile / "keep").write_bytes(b"sample settings")
+    record = temp / "ecosystem" / "calendar-sync.json"
+    # Use the same command search path as a new login shell. Refuse to
+    # download or replace anything if the independently installed pair is missing.
+    saved = os.environ.get("PATH", "")
+    try:
+        os.environ["PATH"] = str(bin_dir) + os.pathsep + saved
+        actual = native.target()[0]
+        if actual != target or not native.independent(native.layout(actual)[2], actual):
+            raise ValueError("The installed pair was not recognized")
+        for _ in range(2):
+            if "independently installed" not in native.ensure(record, selected=True):
+                raise ValueError("A second channel claimed the calendar")
+        native.remove(record)
+    finally:
+        os.environ["PATH"] = saved
+    if (
+        record.exists()
+        or before != [native.checksum(p) for p in paths]
+        or (profile / "keep").read_bytes() != b"sample settings"
+    ):
+        raise ValueError("The install channels interfered with each other")
+    print(
+        "Verified the independent app and CLI survive ecosystem install, reinstall and removal."
+    )
+
+
 def consumer(bin_dir, data, screenshot):
     suffix = ".exe" if os.name == "nt" else ""
     cli, desktop = bin_dir / (CLI + suffix), bin_dir / (GUI + suffix)
+    offline_model(cli, data.with_name(data.name + "-classifier"))
     args = [cli, "--data-dir", data, "--json"]
     rows = json.loads(command(*args, "demo", capture_output=True).stdout)["rows"]
     if len(rows) < 4 or not {
@@ -257,9 +345,11 @@ def mac(files, tmp, args):
         linked = Path("/usr/local/bin") / CLI
         if linked.resolve() != (live / CLI).resolve():
             raise ValueError("System installer left an invalid command-line link")
+        coexist(live, tmp, args.target, args.ecosystem)
         consumer(live, tmp / "data", args.screenshot)
         background_worker(live, tmp / "data")
     else:
+        coexist(expanded_app / "Contents/MacOS", tmp, args.target, args.ecosystem)
         consumer(expanded_app / "Contents/MacOS", tmp / "data", args.screenshot)
 
 
@@ -281,7 +371,7 @@ exit $process.ExitCode"""
     )
     remaining = [name for name in (CLI, GUI) if (dest / (name + ".exe")).exists()]
     task = subprocess.run(
-        ["schtasks", "/Query", "/TN", TITLE],
+        ["schtasks", "/Query", "/TN", "Synthesis Calendar Sync"],
         check=False,
         capture_output=True,
         timeout=30,
@@ -320,6 +410,7 @@ def windows(files, tmp, args):
         for library in Path(driver).glob("*.dll"):
             shutil.copy2(library, dest)
     try:
+        coexist(dest, tmp, args.target, args.ecosystem)
         consumer(dest, tmp / "data", args.screenshot)
         if args.install:
             background_worker(dest, tmp / "data")
@@ -368,6 +459,8 @@ def linux(files, tmp, args):
     home.mkdir()
     env = {**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(home / "My Data")}
     command("sh", payload / "install.sh", env=env)
+    command("sh", payload / "install.sh", env=env)
+    coexist(home / ".local/bin", tmp, args.target, args.ecosystem)
     consumer(home / ".local/bin", tmp / "portable-data", args.screenshot)
     command("sh", home / "My Data" / CLI / "uninstall.sh", env=env)
     if (home / ".local/bin" / CLI).is_symlink() or (
@@ -379,6 +472,11 @@ def linux(files, tmp, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--packages", type=Path, required=True)
+    parser.add_argument(
+        "--ecosystem",
+        type=Path,
+        help="Pinned ecosystem installer on a disposable runner",
+    )
     parser.add_argument("--target", required=True)
     parser.add_argument("--screenshot", type=Path, required=True)
     parser.add_argument(

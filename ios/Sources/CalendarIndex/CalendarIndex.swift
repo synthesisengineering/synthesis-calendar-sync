@@ -38,8 +38,33 @@ struct MobileMarker: Equatable {
   }
 }
 
+// Evidence and owner decisions are local. They never authorize a provider write.
+enum EntryKind: String {
+  case appointment, reservation, uncertain, legacy, damaged, agenda, confirmedCopy, localOnly,
+    sampleCopy
+  var canOwn: Bool { self == .appointment || self == .reservation || self == .localOnly }
+  var review: Bool { self == .uncertain || self == .damaged || self == .legacy }
+  var label: String {
+    switch self {
+    case .appointment: return "Original event"
+    case .reservation: return "My reservation"
+    case .uncertain: return "Needs review"
+    case .legacy: return "Possible availability copy"
+    case .damaged: return "Unverified link"
+    case .agenda: return "Agenda output"
+    case .confirmedCopy: return "Linked on this device"
+    case .localOnly: return "Keep only here"
+    case .sampleCopy: return "Invented availability copy"
+    }
+  }
+}
+enum Attendance: String {
+  case none, accepted, tentative, declined, pending, organizer
+  var attending: Bool { self == .accepted || self == .tentative || self == .organizer }
+}
+
 struct CalendarEntry: Identifiable, Equatable {
-  let id: String
+  var id: String
   let calendarID: String
   let calendar: String
   let externalID: String
@@ -49,9 +74,34 @@ struct CalendarEntry: Identifiable, Equatable {
   let allDay: Bool
   let marker: MobileMarker?
   let editable: Bool
-  // This marks an invented or verified device-side copy. A source may share a time or subject.
-  var isMirror: Bool { marker != nil }
-
+  var kind: EntryKind = .appointment
+  var attendance: Attendance = .none
+  var organizer: String?
+  var occurrence: String = ""
+  var revision: String = ""
+  var busy: Bool? = true
+  var recurring = false
+  var hasGuests = false
+  var allowsLink = true
+  var isMirror: Bool {
+    marker != nil || kind == .confirmedCopy || kind == .sampleCopy || kind == .agenda
+  }
+  var canOwn: Bool { !isMirror && kind.canOwn }
+  var canEdit: Bool { canOwn && kind != .localOnly && editable && attendance != .declined }
+  var version: String {
+    MobileMarker.fingerprint([
+      id, calendarID, externalID, title, occurrence,
+      String(start.timeIntervalSince1970), String(end.timeIntervalSince1970), String(allDay),
+      organizer ?? "", attendance.rawValue, revision, String(recurring), String(hasGuests),
+      busy.map(String.init) ?? "?", marker?.key ?? "", marker?.digest ?? "",
+    ])
+  }
+  var invitationKey: String? {
+    guard canOwn, kind == .appointment, attendance.attending, hasGuests, !externalID.isEmpty,
+      let organizer, !organizer.isEmpty, !recurring || !occurrence.isEmpty
+    else { return nil }
+    return MobileMarker.fingerprint([externalID, organizer, occurrence, String(recurring)])
+  }
   func sameSlot(_ other: Self, clock: Calendar) -> Bool {
     guard allDay == other.allDay else { return false }
     if allDay {
@@ -61,50 +111,203 @@ struct CalendarEntry: Identifiable, Equatable {
     return start == other.start && end == other.end
   }
 }
+
+enum CalendarEvidence {
+  static func classify(
+    title: String, note: String?, uid: String, invitation: Bool, guests: Bool,
+    altered: Bool = false, url: String? = nil
+  ) -> EntryKind {
+    let raw = ((note ?? "") + "\n" + (url ?? "")).lowercased()
+    if uid.lowercased().hasSuffix("@agenda.invalid") || raw.contains("x-synthesis-agenda:1") {
+      return .agenda
+    }
+    // A legacy marker in visible notes can be copied or edited. Never let it hide a real event.
+    if raw.contains("urn:synthesiswork:calendar-sync:") {
+      return MobileMarker(note: note) == nil || guests || altered ? .damaged : .legacy
+    }
+    let foreign =
+      raw.contains("event blocked with notion calendar")
+      || raw.contains("source=blockedevent")
+        && (raw.contains("notion.") || raw.contains("cron.com"))
+      || raw.contains("event blocked with") && raw.contains("notion calendar")
+      || raw.contains("blockedevent")
+        && (raw.contains("calendar.notion.") || raw.contains("cron.com"))
+    if foreign { return guests || altered ? .damaged : .legacy }
+    if invitation { return .appointment }
+    let name = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if [
+      "", "busy", "blocked", "hold", "reserved", "private", "private event", "unavailable",
+      "family commitment", "focus time", "flexible", "ask if this time is needed", "may book over",
+      "ask if needed — flexible", "family commitment — please ask before booking",
+      "focus time — may book over", "flexible — ask if this time is needed",
+      "no title", "occupé", "ocupado", "reservado", "belegt", "besetzt", "忙碌",
+    ].contains(name)
+      || [
+        "busy ", "busy:", "blocked ", "[busy]", "🔒", "⛔", "hold ", "reserved ", "ask first — ",
+        "may book over — ",
+        "please ask before booking",
+      ].contains(where: name.hasPrefix)
+    {
+      return .uncertain
+    }
+    return .appointment
+  }
+}
+
+struct OwnerReview: Codable, Equatable {
+  enum Action: String, Codable { case reservation, here, link }
+  let action: Action
+  let version: String
+  let parent: String?
+  let parentVersion: String?
+  init(_ action: Action, entry: CalendarEntry, source: CalendarEntry? = nil) {
+    self.action = action
+    version = entry.version
+    parent = source?.id
+    parentVersion = source?.version
+  }
+  static func apply(_ reviews: [String: Self], entries: [CalendarEntry]) -> (
+    [CalendarEntry], [String: String]
+  ) {
+    var links = [String: String]()
+    let byID = Dictionary(grouping: entries, by: \.id)
+    let items = entries.map { entry in
+      var row = entry
+      guard let choice = reviews[entry.id] else { return row }
+      guard choice.version == entry.version, byID[entry.id]?.count == 1, row.kind != .agenda else {
+        if row.kind != .agenda { row.kind = .damaged }
+        return row
+      }
+      switch choice.action {
+      case .reservation, .here:
+        guard entry.marker == nil, entry.kind == .uncertain || entry.kind == .appointment else {
+          return row
+        }
+        row.kind = choice.action == .reservation ? .reservation : .localOnly
+      case .link:
+        guard entry.allowsLink, let id = choice.parent, let candidates = byID[id],
+          candidates.count == 1, let source = candidates.first,
+          source.version == choice.parentVersion, source.calendarID != row.calendarID,
+          reviews[id]?.action != .link, reviews[id]?.action != .here,
+          source.start <= row.start, source.end >= row.end,
+          source.canOwn
+            || (reviews[id]?.action == .reservation && reviews[id]?.version == source.version
+              && source.kind == .uncertain && source.marker == nil)
+        else {
+          row.kind = .damaged
+          return row
+        }
+        row.kind = .confirmedCopy
+        links[row.id] = source.id
+      }
+      return row
+    }
+    return (items, links)
+  }
+}
+
 struct CalendarGroup: Identifiable {
   let original: CalendarEntry
   var copies: [CalendarEntry]
+  var invitations: [CalendarEntry] = []
+  var conflict = false
   var id: String { original.id }
+  var needsReview: Bool {
+    conflict || original.kind.review || original.kind == .confirmedCopy
+      || original.marker != nil && original.kind != .sampleCopy
+  }
 }
+
 enum CalendarIndex {
+  // A local comparison of visible time, never an authorization to write.
+  static func uncoveredMinutes(
+    _ entry: CalendarEntry, on destination: String, in entries: [CalendarEntry]
+  ) -> Int? {
+    var cursor = entry.start
+    var gap: TimeInterval = 0
+    let overlaps = entries.filter {
+      $0.calendarID == destination && $0.kind != .agenda && $0.attendance != .declined
+        && $0.start < entry.end && $0.end > entry.start && $0.busy != false
+    }.sorted { $0.start < $1.start }
+    for other in overlaps {
+      guard other.busy != nil else { return nil }
+      gap += max(0, other.start.timeIntervalSince(cursor))
+      cursor = max(cursor, other.end)
+    }
+    gap += max(0, entry.end.timeIntervalSince(cursor))
+    return Int(ceil(gap / 60))
+  }
+
   static func group(
     _ entries: [CalendarEntry], linked: [String: String] = [:], clock: Calendar = .current
   ) -> [CalendarGroup] {
     let byID = Dictionary(grouping: entries, by: \.id)
     let markerCounts = Dictionary(grouping: entries.compactMap { $0.marker?.key }, by: { $0 })
     let confirmed = linked.filter { pair in
-      guard let copies = byID[pair.key], copies.count == 1,
+      guard let copies = byID[pair.key], copies.count == 1, copies[0].allowsLink,
         let parents = byID[pair.value], parents.count == 1,
-        linked[pair.value] == nil, !parents[0].isMirror,
+        linked[pair.value] == nil, parents[0].canOwn,
         parents[0].calendarID != copies[0].calendarID
       else { return false }
-      let parent = parents[0], copy = copies[0]
-      // A moved event can leave behind a stale manual association. Keep
-      // both rows in view until a matching occurrence is visible again.
+      let parent = parents[0]
+      let copy = copies[0]
       return parent.start <= copy.start && copy.end <= parent.end && copy.start < copy.end
     }
     let sources = entries.filter { !$0.isMirror && confirmed[$0.id] == nil }
-    var groups = sources.map { CalendarGroup(original: $0, copies: []) }
-    let indices = Dictionary(
-      sources.enumerated().map { ($0.element.id, $0.offset) },
-      uniquingKeysWith: { first, _ in first })
+    let invitations = Dictionary(grouping: sources.filter { $0.invitationKey != nil }) {
+      $0.invitationKey!
+    }
+    var groups = [CalendarGroup]()
+    var indices = [String: Int]()
+    for source in sources.sorted(by: { ($0.calendarID, $0.id) < ($1.calendarID, $1.id) }) {
+      var conflict = byID[source.id]?.count != 1
+      if let key = source.invitationKey, let same = invitations[key], same.count > 1 {
+        let coherent =
+          Set(same.map(\.calendarID)).count == same.count
+          && same.allSatisfy {
+            $0.title == source.title && $0.sameSlot(source, clock: clock) && byID[$0.id]?.count == 1
+              && $0.busy == source.busy && $0.attendance == source.attendance
+          }
+        if coherent, let i = same.compactMap({ indices[$0.id] }).first {
+          groups[i].invitations.append(source)
+          indices[source.id] = i
+          continue
+        }
+        if !coherent { conflict = true }
+      }
+      indices[source.id] = groups.count
+      groups.append(CalendarGroup(original: source, copies: [], conflict: conflict))
+    }
     for item in entries where item.isMirror || confirmed[item.id] != nil {
       if let id = confirmed[item.id], let i = indices[id] {
         groups[i].copies.append(item)
-      } else if let marker = item.marker, markerCounts[marker.key]?.count == 1,
-        byID[item.id]?.count == 1 {
-        let matches = sources.indices.filter { i in
-          let source = sources[i]
-          return source.calendarID != item.calendarID && item.sameSlot(source, clock: clock)
+      } else if item.kind == .sampleCopy, let marker = item.marker,
+        markerCounts[marker.key]?.count == 1, byID[item.id]?.count == 1
+      {
+        // The fixture is built in this process. EventKit never gets this authority.
+        let matches = sources.filter { source in
+          source.canOwn && source.calendarID != item.calendarID
+            && item.sameSlot(source, clock: clock)
             && marker.identifies(source.externalID)
         }
-        if matches.count == 1 {
-          groups[matches[0]].copies.append(item)
+        if matches.count == 1, let i = indices[matches[0].id] {
+          groups[i].copies.append(item)
         } else {
-          groups.append(CalendarGroup(original: item, copies: []))
+          groups.append(CalendarGroup(original: item, copies: [], conflict: true))
         }
       } else {
-        groups.append(CalendarGroup(original: item, copies: []))
+        groups.append(CalendarGroup(original: item, copies: [], conflict: item.kind != .agenda))
+      }
+    }
+    for index in groups.indices where groups[index].copies.count > 1 {
+      let copies = groups[index].copies.sorted { $0.start < $1.start }
+      var occupiedUntil = [String: Date]()
+      for copy in copies {
+        if let end = occupiedUntil[copy.calendarID], end > copy.start {
+          groups[index].conflict = true
+          break
+        }
+        occupiedUntil[copy.calendarID] = copy.end
       }
     }
     return groups.sorted {
@@ -141,7 +344,7 @@ enum InventedCalendar {
       let marker = MobileMarker(note: "urn:synthesiswork:calendar-sync:v1:" + key + ":" + digest)!
       return CalendarEntry(
         id: key, calendarID: cal, calendar: cal, externalID: key, title: label, start: item.start,
-        end: item.end, allDay: item.allDay, marker: marker, editable: false)
+        end: item.end, allDay: item.allDay, marker: marker, editable: false, kind: .sampleCopy)
     }
     var result = [
       family, focus,
