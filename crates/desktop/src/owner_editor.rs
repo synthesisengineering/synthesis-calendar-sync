@@ -1671,21 +1671,27 @@ mod tests {
     }
 
     fn live_surface(role: &str) -> Agenda {
-        let today = Local::now().date_naive();
         let mut a = Agenda::default();
         a.open_today(&json!({"local_workers":[{"kind":"paired"}]}));
-        let q = format!("false-true-false-{today}-1");
+        // Model a paired read after zone discovery. One display day can
+        // require two dates on the source calendar.
+        a.source_zone = Some(chrono_tz::America::New_York);
+        let today = a.anchor;
+        let (first, days) = a.read_range();
+        let q = format!("false-true-false-{first}-{days}");
         a.requested = q.clone();
         a.accept(
             &q,
-            Ok(json!({"from":today.to_string(),"days":1,"invented":false,
+            Ok(
+                json!({"from":first.to_string(),"days":days,"invented":false,
             "owner_accounts":[ACCOUNT,"other@example.invalid"],"owner_zone":"America/New_York",
             "items":[{"id":"row","title":"Concert","calendar":ACCOUNT,"endpoint":ACCOUNT,
             "all_day":true,"start":today.to_string(),"end":(today+Days::new(1)).to_string(),
             "evidence":"original","details":{"notes":"Piano","repeating":true,
             "control":{"kind":role,"event":"the-chosen-instance","proof":"opaque-proof",
             "start":format!("{today} 00:00"),"end":format!("{} 00:00",today+Days::new(1)),
-            "shared":true,"rich":false}}}]})),
+            "shared":true,"rich":false}}}]}),
+            ),
         );
         a
     }

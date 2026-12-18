@@ -323,9 +323,7 @@ pub fn report(base: &Path, now: i64) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::local_workers::reports;
     use super::*;
-    use std::fs;
 
     fn observation(home: bool, primary: bool, gen_id: u64) -> Check {
         let data = json!({"missing":0,"owned":3,"new_duplicate_count":0,"return_copies":0,"owned_overlap_seconds":0});
@@ -561,6 +559,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ignores_retired_local_jobs_and_another_pairs_cache() {
+        use super::super::local_workers::reports;
+        use std::fs;
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
