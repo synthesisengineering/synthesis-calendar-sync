@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      windows_only:
+        description: Run only the native Windows package checks
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,3 +17,5 @@ permissions:
 jobs:
   desktop:
     uses: ./.github/workflows/native.yml
+    with:
+      windows_only: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_only }}

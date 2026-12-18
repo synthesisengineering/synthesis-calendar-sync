@@ -1,0 +1,6 @@
+# These inputs are signed or compared byte for byte with packaged files.
+# Preserve the same bytes even on hosts using automatic CRLF conversion.
+/crates/core/src/model/examples.tsv text eol=lf
+/crates/core/src/model/manifest.txt text eol=lf
+/crates/cli/src/service/calendar-model.txt text eol=lf
+/macos/owner_events.py text eol=lf

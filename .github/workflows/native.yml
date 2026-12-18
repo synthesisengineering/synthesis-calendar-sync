@@ -3,6 +3,9 @@ name: Build and verify native packages
 on:
   workflow_call:
     inputs:
+      windows_only:
+        type: boolean
+        default: false
       signing:
         type: boolean
         default: false
@@ -16,17 +19,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: windows-2025
-            target: x86_64-pc-windows-msvc
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
+        # A manual, unsigned Windows check never narrows pull requests or releases.
+        include: >-
+          ${{ fromJSON(
+            inputs.windows_only && !inputs.signing && !inputs.stable
+            && '[{"os":"windows-2025","target":"x86_64-pc-windows-msvc"}]'
+            || '[
+              {"os":"macos-15","target":"aarch64-apple-darwin"},
+              {"os":"macos-15-intel","target":"x86_64-apple-darwin"},
+              {"os":"windows-2025","target":"x86_64-pc-windows-msvc"},
+              {"os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
+              {"os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"}
+            ]'
+          ) }}
     runs-on: ${{ matrix.os }}
     # Finish the current installer check on each platform before testing its newest revision.
     concurrency:
