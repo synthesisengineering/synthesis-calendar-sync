@@ -1,5 +1,19 @@
 # Synthesis Calendar privacy
 
+Version 1.0 • [iPhone and iPad](#iphone-and-ipad) • [Mac](#mac)
+
+## iPhone and iPad
+
+Synthesis Calendar does not collect your data. There are no ads, tracking tools or developer analytics. You can explore invented calendars without granting access.
+
+If you choose **Use my calendars**, Apple asks for full calendar access. This lets the app read events, times, notes, locations, links, organizers and guest responses from the calendars you select. The app compares entries on your device and starts in read-only mode. If you enable editing, changes you save in Apple’s editor go to the calendar account you choose. Your provider may sync the changes and notify guests. Following a link opens the linked service.
+
+The app keeps calendar selections, editing preferences, optional spoken labels and identifiers for your review decisions on your device. A decision changes the display on this device. It does not edit an event. You can undo a decision in event details, turn off editing in **Calendars and settings** or revoke access under **Settings → Privacy & Security → Calendars**. Deleting the app removes its local settings. It leaves events in your calendar accounts.
+
+**Read my Synthesis day** is optional. It requires device authentication and uses only the calendars and labels you approve. It provides times and labels to Siri or Shortcuts. Anyone nearby may hear a spoken answer. A shortcut can save or share its result. You can turn off the action in **My Agenda and Siri**. Apple and your calendar providers handle information under their own policies.
+
+## Mac
+
 Mac App Store edition, version 1.0
 
 ## Calendar access
