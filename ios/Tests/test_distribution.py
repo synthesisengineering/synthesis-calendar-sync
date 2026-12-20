@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from simulators import main as create_simulators
 from simulators import templates
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +31,43 @@ def device(name):
 
 
 class DeviceTests(unittest.TestCase):
+    def test_create_preserves_simctl_destination_identifiers(self):
+        # Xcode matches the destination string, even when the UUIDs are equal.
+        inventory = {
+            "devices": {
+                RUNTIME + "27-3": [
+                    device("iPhone 18 Pro"),
+                    device("iPhone Duo"),
+                    device("iPad Pro"),
+                ]
+            }
+        }
+        identifiers = [
+            "ABCDEF12-3456-4789-8123-456789ABCDEF",
+            "edcba012-3456-4789-8123-456789abcdef",
+            "ABCDeF12-3456-4789-8123-000000000000",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "devices.env"
+            env = {
+                "GITHUB_ENV": str(output),
+                "GITHUB_RUN_ID": "42",
+                "GITHUB_RUN_ATTEMPT": "1",
+            }
+            responses = ["27.3", json.dumps(inventory)] + [
+                s + "\n" for s in identifiers
+            ]
+            with (
+                patch.dict(os.environ, env),
+                patch("simulators.subprocess.check_output", side_effect=responses),
+            ):
+                create_simulators()
+            expected = dict(zip(("DEVICE", "DUO", "PAD"), identifiers))
+            self.assertEqual(
+                dict(line.split("=") for line in output.read_text().splitlines()),
+                expected,
+            )
+
     def test_different_runtimes_share_a_build(self):
         devices = {
             RUNTIME + "27-0": [device("iPhone 18 Pro"), device("iPad Air")],

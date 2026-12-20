@@ -17,7 +17,7 @@ concurrency:
 jobs:
   calendar:
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,43 +29,38 @@ jobs:
         run: swift test --package-path ios
       - name: Create disposable iPhone, iPhone Duo and iPad simulators
         run: python3 ios/Tests/simulators.py
-      - name: Start the isolated phone
+      # Compile before booting. The hosted machine only needs one running simulator.
+      - name: Compile the simulator tests
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -jobs 2 \
+            -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO build-for-testing 2>&1 | tee build-tests.log
+      - name: Start the isolated phone and install the test app
+        timeout-minutes: 7
         run: |
           xcrun simctl boot "$DEVICE"
           xcrun simctl bootstatus "$DEVICE" -b
-      - name: Test the denied and authorized EventKit reader
+          xcrun simctl install "$DEVICE" "$RUNNER_TEMP/calendar-build/Build/Products/Debug-iphonesimulator/CalendarSync.app"
+      - name: Check denied calendar access on iPhone
+        timeout-minutes: 7
         run: |
-          bundle=org.synthesiswork.calendar-sync.mobile
-          build="$RUNNER_TEMP/calendar-build"
-          options=(-project ios/CalendarSync.xcodeproj -scheme CalendarSync -destination "platform=iOS Simulator,id=$DEVICE"
-                   -derivedDataPath "$build" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO)
-          xcodebuild "${options[@]}" build-for-testing
-          xcrun simctl install "$DEVICE" "$build/Build/Products/Debug-iphonesimulator/CalendarSync.app"
-          denied=CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable
-          xcrun simctl privacy "$DEVICE" revoke calendar "$bundle"
-          xcodebuild "${options[@]}" -only-testing:"$denied" -resultBundlePath iPhonePermission.xcresult test-without-building
-          xcrun simctl privacy "$DEVICE" grant calendar "$bundle"
-          xcodebuild "${options[@]}" -skip-testing:"$denied" -resultBundlePath iPhone.xcresult test-without-building
-      - name: Reuse the same test build for iPhone Duo and iPad
+          set -o pipefail
+          xcrun simctl privacy "$DEVICE" revoke calendar org.synthesiswork.calendar-sync.mobile
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
+            -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable \
+            -resultBundlePath iPhonePermission.xcresult test-without-building 2>&1 | tee iPhonePermission.log
+      - name: Check authorized EventKit edits and iPhone layouts
+        timeout-minutes: 12
         run: |
-          for layout in DUO PAD; do
-            target="${!layout}"
-            xcrun simctl boot "$target"
-            xcrun simctl bootstatus "$target" -b
-            xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
-              -destination "platform=iOS Simulator,id=$target" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
-              -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
-              -resultBundlePath "$layout.xcresult" test-without-building
-            xcrun simctl shutdown "$target"
-          done
-          python3 - <<'PY'
-          import json, subprocess
-          for path, minimum in [("iPhonePermission.xcresult", 1), ("iPhone.xcresult", 5),
-                                ("DUO.xcresult", 4), ("PAD.xcresult", 4)]:
-              result = json.loads(subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", path]))
-              if result["skippedTests"] or result["passedTests"] < minimum:
-                  raise SystemExit(f"{path}: expected at least {minimum} passing tests with no skips, got {result}")
-          PY
+          set -o pipefail
+          xcrun simctl privacy "$DEVICE" grant calendar org.synthesiswork.calendar-sync.mobile
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
+            -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -skip-testing:CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable \
+            -resultBundlePath iPhone.xcresult test-without-building 2>&1 | tee iPhone.log
       - name: Export the overview verified by the UI test
         run: |
           xcrun xcresulttool export attachments --path iPhone.xcresult --output-path "$RUNNER_TEMP/calendar-attachments"
@@ -80,9 +75,10 @@ jobs:
           shutil.copyfile(images[0], "iPhone.png")
           PY
       - name: Build and verify the standalone simulator download
+        timeout-minutes: 12
         run: |
           release="$RUNNER_TEMP/calendar-release"
-          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -configuration Release \
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -jobs 2 -configuration Release \
             -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$release" CODE_SIGNING_ALLOWED=NO build
           built="$release/Build/Products/Release-iphonesimulator/CalendarSync.app"
           ditto -c -k --sequesterRsrc --keepParent "$built" CalendarSync-iOS-Simulator.zip
@@ -103,6 +99,39 @@ jobs:
           test -s iPhone.png
           shasum -a 256 CalendarSync-iOS-Simulator.zip iPhone.png > Simulator-SHA256SUMS
           shasum -a 256 -c Simulator-SHA256SUMS
+          xcrun simctl shutdown "$DEVICE"
+      - name: Verify the iPhone Duo layout
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          xcrun simctl boot "$DUO"
+          xcrun simctl bootstatus "$DUO" -b
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
+            -destination "platform=iOS Simulator,id=$DUO" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
+            -resultBundlePath DUO.xcresult test-without-building 2>&1 | tee DUO.log
+          xcrun simctl shutdown "$DUO"
+      - name: Verify the iPad layout
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          xcrun simctl boot "$PAD"
+          xcrun simctl bootstatus "$PAD" -b
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
+            -destination "platform=iOS Simulator,id=$PAD" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
+            -resultBundlePath PAD.xcresult test-without-building 2>&1 | tee PAD.log
+          xcrun simctl shutdown "$PAD"
+      - name: Require all expected cases on each device
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          for path, minimum in [("iPhonePermission.xcresult", 1), ("iPhone.xcresult", 8),
+                                ("DUO.xcresult", 7), ("PAD.xcresult", 7)]:
+              result = json.loads(subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", path]))
+              if result["result"] != "Passed" or result["failedTests"] or result["skippedTests"] or result["passedTests"] < minimum:
+                  raise SystemExit(f"{path}: expected at least {minimum} passing tests with no skips, got {result}")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: CalendarSync-iOS-Simulator
@@ -121,8 +150,14 @@ jobs:
             DUO.xcresult
             PAD.xcresult
             iPhone.png
+            build-tests.log
+            iPhonePermission.log
+            iPhone.log
+            DUO.log
+            PAD.log
       - name: Remove only this run's disposable devices
         if: always()
+        timeout-minutes: 3
         run: |
           failed=0
           for target in "${DEVICE:-}" "${DUO:-}" "${PAD:-}"; do

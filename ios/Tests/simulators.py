@@ -71,11 +71,13 @@ def main():
     run = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
     for key, (device, runtime) in choices.items():
         name = "Calendar Sync CI " + run + " " + key
-        identifier = uuid.UUID(
-            subprocess.check_output(
-                simctl + ["create", name, device, runtime], text=True
-            ).strip()
-        )
+        identifier = subprocess.check_output(
+            simctl + ["create", name, device, runtime], text=True
+        ).strip()
+        # Validate the UUID but keep the spelling returned by simctl. Xcode's
+        # destination selector does not match a case-normalized identifier.
+        if str(uuid.UUID(identifier)) != identifier.lower():
+            raise ValueError("Unexpected simulator identifier format")
         # Record each new ID immediately for the cleanup step, even on a partial setup.
         with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
             print(f"{key}={identifier}", file=env)
