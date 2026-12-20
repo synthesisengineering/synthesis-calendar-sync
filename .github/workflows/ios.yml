@@ -43,8 +43,8 @@ jobs:
       - name: Test calendar identity and duplicate handling
         if: matrix.family == 'iPhone'
         run: swift test --package-path ios
-      - name: Create disposable iPhone, iPhone Duo and iPad simulators
-        run: python3 ios/Tests/simulators.py
+      - name: Create the assigned disposable simulator
+        run: python3 ios/Tests/simulators.py --only "$FAMILY"
       - name: Select the assigned disposable simulator
         run: |
           case "$FAMILY" in
@@ -112,9 +112,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIMULATOR" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
             -resultBundlePath "$FAMILY.xcresult" test-without-building 2>&1 | tee "$FAMILY.log"
-          if [[ "$FAMILY" != iPhone ]]; then
-            xcrun simctl shutdown "$SIMULATOR"
-          fi
+          xcrun simctl shutdown "$SIMULATOR"
       - name: Export the overview verified by the UI test
         if: matrix.family == 'iPhone'
         run: |
@@ -129,33 +127,6 @@ jobs:
               raise SystemExit("Expected one PNG overview from the verified calendar screen")
           shutil.copyfile(images[0], "iPhone.png")
           PY
-      - name: Build and verify the standalone simulator download
-        if: matrix.family == 'iPhone'
-        timeout-minutes: 12
-        run: |
-          release="$RUNNER_TEMP/calendar-release"
-          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -jobs 2 -configuration Release \
-            -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$release" CODE_SIGNING_ALLOWED=NO build
-          built="$release/Build/Products/Release-iphonesimulator/CalendarSync.app"
-          ditto -c -k --sequesterRsrc --keepParent "$built" CalendarSync-iOS-Simulator.zip
-          extracted="$RUNNER_TEMP/calendar-download"
-          ditto -x -k CalendarSync-iOS-Simulator.zip "$extracted"
-          app="$extracted/CalendarSync.app"
-          test -x "$app/CalendarSync"
-          if [ -n "$(find "$app" \( -name '*.xctest' -o -name 'XCTest*.framework' -o -name '*.debug.dylib' \) -print -quit)" ]; then
-            echo "Unexpected test or debug payload inside the Release simulator application" >&2
-            exit 1
-          fi
-          bundle=org.synthesiswork.calendar-sync.mobile
-          xcrun simctl uninstall "$DEVICE" "$bundle"
-          xcrun simctl install "$DEVICE" "$app"
-          installed=$(xcrun simctl get_app_container "$DEVICE" "$bundle" app)
-          cmp "$app/CalendarSync" "$installed/CalendarSync"
-          xcrun simctl launch "$DEVICE" "$bundle" -use-device-calendars NO
-          test -s iPhone.png
-          shasum -a 256 CalendarSync-iOS-Simulator.zip iPhone.png > Simulator-SHA256SUMS
-          shasum -a 256 -c Simulator-SHA256SUMS
-          xcrun simctl shutdown "$DEVICE"
       - name: Require all expected cases for this device
         run: |
           python3 - <<'PY'
@@ -171,18 +142,11 @@ jobs:
                   raise SystemExit(f"{path}: expected at least {minimum} passing tests with no skips, got {result}")
           PY
       - uses: actions/upload-artifact@v4
-        if: matrix.family == 'iPhone'
-        with:
-          name: CalendarSync-iOS-Simulator
-          if-no-files-found: error
-          path: |
-            CalendarSync-iOS-Simulator.zip
-            iPhone.png
-            Simulator-SHA256SUMS
-      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ${{ matrix.family }}-calendar-verification
+          overwrite: true
+          if-no-files-found: error
           path: |
             iPhone.xcresult
             DUO.xcresult
@@ -204,3 +168,76 @@ jobs:
             fi
           done
           exit "$failed"
+
+  # Packaging runs on a fresh machine. A retry can reuse the completed UI
+  # results and the exact overview from the same workflow run.
+  simulator-package:
+    name: Standalone iPhone simulator package
+    needs: calendar
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: iPhone-calendar-verification
+          path: ${{ runner.temp }}/phone-report
+      - name: Verify the captured overview
+        run: |
+          test -s "$RUNNER_TEMP/phone-report/iPhone.png"
+          cp "$RUNNER_TEMP/phone-report/iPhone.png" iPhone.png
+      - name: Create one disposable iPhone for the Release app
+        run: python3 ios/Tests/simulators.py --only iPhone
+      - name: Build and unpack the standalone simulator download
+        timeout-minutes: 12
+        run: |
+          release="$RUNNER_TEMP/calendar-release"
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync -jobs 2 -configuration Release \
+            -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$release" CODE_SIGNING_ALLOWED=NO build
+          built="$release/Build/Products/Release-iphonesimulator/CalendarSync.app"
+          ditto -c -k --sequesterRsrc --keepParent "$built" CalendarSync-iOS-Simulator.zip
+          extracted="$RUNNER_TEMP/calendar-download"
+          ditto -x -k CalendarSync-iOS-Simulator.zip "$extracted"
+          app="$extracted/CalendarSync.app"
+          test -x "$app/CalendarSync"
+          if [ -n "$(find "$app" \( -name '*.xctest' -o -name 'XCTest*.framework' -o -name '*.debug.dylib' \) -print -quit)" ]; then
+            echo "Unexpected test or debug payload inside the Release simulator application" >&2
+            exit 1
+          fi
+      - name: Boot the clean iPhone
+        timeout-minutes: 15
+        run: |
+          xcrun simctl boot "$DEVICE"
+          xcrun simctl bootstatus "$DEVICE" -b
+      - name: Verify the installed executable and checksums
+        timeout-minutes: 7
+        run: |
+          app="$RUNNER_TEMP/calendar-download/CalendarSync.app"
+          bundle=org.synthesiswork.calendar-sync.mobile
+          xcrun simctl install "$DEVICE" "$app"
+          installed=$(xcrun simctl get_app_container "$DEVICE" "$bundle" app)
+          cmp "$app/CalendarSync" "$installed/CalendarSync"
+          xcrun simctl launch "$DEVICE" "$bundle" -use-device-calendars NO
+          test -s iPhone.png
+          shasum -a 256 CalendarSync-iOS-Simulator.zip iPhone.png > Simulator-SHA256SUMS
+          shasum -a 256 -c Simulator-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CalendarSync-iOS-Simulator
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            CalendarSync-iOS-Simulator.zip
+            iPhone.png
+            Simulator-SHA256SUMS
+      - name: Remove the disposable package simulator
+        if: always()
+        timeout-minutes: 3
+        run: |
+          if [[ -n "${DEVICE:-}" ]]; then
+            xcrun simctl shutdown "$DEVICE" || true
+            xcrun simctl delete "$DEVICE"
+          fi

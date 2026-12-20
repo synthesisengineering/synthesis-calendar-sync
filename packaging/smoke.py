@@ -209,13 +209,18 @@ def offline_model(cli, profile):
         raise ValueError("Model management opened the calendar database")
 
 
+def load_installer(installer):
+    spec = importlib.util.spec_from_file_location("calendar_sync_install", installer)
+    native = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native)
+    return native
+
+
 def coexist(bin_dir, temp, target, installer):
     """Add, repeat and remove the ecosystem beside a real independent installation."""
     if not installer:
         return
-    spec = importlib.util.spec_from_file_location("calendar_sync_install", installer)
-    native = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(native)
+    native = load_installer(installer)
     native.BASE = (temp / "disabled-feed").as_uri()
     suffix = ".exe" if os.name == "nt" else ""
     paths = [(bin_dir / (p + suffix)).resolve(strict=True) for p in (CLI, GUI)]
@@ -324,6 +329,29 @@ def consumer(bin_dir, data, screenshot):
         print(f"Packaged CLI and {width}x{height} native {view} verified.")
 
 
+def check_mac_archive(archive, portable, expanded_app, target, installer):
+    """Check the actual ZIP consumer before an existing CLI on PATH can mask it."""
+    app = portable / (TITLE + ".app")
+    if installer:
+        native = load_installer(installer)
+        portable.mkdir()
+        extracted = native.extract(archive, portable, archive.stem, ".zip")
+        if extracted != app or not native.independent([app], target):
+            raise ValueError("The ecosystem installer did not recognize the Mac ZIP")
+    else:
+        command("ditto", "-x", "-k", archive, portable)
+    command("codesign", "--verify", "--deep", "--strict", app)
+    for name in (CLI, GUI):
+        relative = Path("Contents/MacOS") / name
+        pair = [app / relative, expanded_app / relative]
+        if any(
+            p.is_symlink() or not p.is_file() or not os.access(p, os.X_OK) for p in pair
+        ):
+            raise ValueError(f"Missing Mac executable: {name}")
+        if pair[0].read_bytes() != pair[1].read_bytes():
+            raise ValueError(f"Mac ZIP and installer disagree on {name}")
+
+
 def mac(files, tmp, args):
     target = args.target
     pkg, archive = one(files, f"*-{target}.pkg"), one(files, f"*-{target}.zip")
@@ -336,9 +364,7 @@ def mac(files, tmp, args):
         f"{TITLE}.app/Contents/MacOS/{CLI}"
     ):
         raise ValueError("Package CLI link does not point to its bundled command")
-    portable = tmp / "portable"
-    command("ditto", "-x", "-k", archive, portable)
-    command("codesign", "--verify", "--deep", "--strict", portable / (TITLE + ".app"))
+    check_mac_archive(archive, tmp / "portable", expanded_app, target, args.ecosystem)
     if args.install:
         command("sudo", "installer", "-pkg", pkg, "-target", "/")
         live = Path("/Applications") / (TITLE + ".app") / "Contents/MacOS"

@@ -1,11 +1,14 @@
 """Choose a supported device type for each layout, then create fresh CI devices."""
 
+import argparse
 import json
 import os
 import re
 import subprocess
 import uuid
 from pathlib import Path
+
+FAMILIES = {"iPhone": "DEVICE", "DUO": "DUO", "PAD": "PAD"}
 
 
 def display_priority(name):
@@ -20,9 +23,10 @@ def display_priority(name):
     return 0
 
 
-def templates(installed, sdk):
+def templates(installed, sdk, only=None):
     # Xcode can list runtimes newer than its SDK. Some releases supply the
     # foldable runtime separately from the one for conventional phones/tablets.
+    required = set(FAMILIES.values()) if only is None else {FAMILIES[only]}
     targets = {}
     for runtime, devices in installed.items():
         match = re.fullmatch(
@@ -47,16 +51,18 @@ def templates(installed, sdk):
                 key = "PAD"
             else:
                 continue
+            if key not in required:
+                continue
             priority = (version, display_priority(kind))
             if key not in targets or targets[key][0] < priority:
                 targets[key] = priority, kind, runtime
-    missing = {"DEVICE", "DUO", "PAD"} - targets.keys()
+    missing = required - targets.keys()
     if missing:
         raise ValueError("Missing simulator families: " + ", ".join(sorted(missing)))
     return {key: record[1:] for key, record in targets.items()}
 
 
-def main():
+def main(only=None):
     simctl = ["xcrun", "simctl"]
     output = subprocess.check_output(
         ["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], text=True
@@ -67,7 +73,7 @@ def main():
     installed = json.loads(
         subprocess.check_output(simctl + ["list", "devices", "available", "-j"])
     )
-    choices = templates(installed["devices"], sdk)
+    choices = templates(installed["devices"], sdk, only)
     run = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
     for key, (device, runtime) in choices.items():
         name = "Calendar Sync CI " + run + " " + key
@@ -85,4 +91,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--only", choices=FAMILIES, help="Create only this job's device")
+    main(cli.parse_args().only)

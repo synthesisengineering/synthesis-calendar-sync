@@ -86,6 +86,7 @@ jobs:
         shell: bash
         run: |
           python -E -s -B -m unittest discover -s macos -p 'test_*.py'
+          python -E -s -B -m unittest discover -s packaging -p 'test_*.py'
           xcrun swiftc -parse-as-library -warnings-as-errors macos/Plan.swift packaging/LocalBlockLinks.swift macos/PlanTests.swift -o "$RUNNER_TEMP/check-calendar-plan"
           "$RUNNER_TEMP/check-calendar-plan"
       - name: Format, lint and test the shared workspace
@@ -230,7 +231,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: synthesisengineering/synthesis-skills
-          ref: b3d9688a93d960acd8ba4dd38461a693bf530ae4
+          ref: 60c9a2e7a61ac5e7620353847e49cf41ebaceba2
           path: ecosystem-fixture
           sparse-checkout-cone-mode: false
           sparse-checkout: /skills/synthesis-onboarding/scripts/calendar_sync_install.py

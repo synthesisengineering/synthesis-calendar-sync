@@ -31,6 +31,28 @@ def device(name):
 
 
 class DeviceTests(unittest.TestCase):
+    def test_each_job_selects_just_its_own_family(self):
+        runtime = RUNTIME + "27-3"
+        all_devices = [
+            device("iPhone 18 Pro"),
+            device("iPhone Duo"),
+            device("iPad Pro"),
+        ]
+        for family, key in [("iPhone", "DEVICE"), ("DUO", "DUO"), ("PAD", "PAD")]:
+            with self.subTest(family=family):
+                selected = templates({runtime: all_devices}, (27, 3), family)
+                self.assertEqual(list(selected), [key])
+
+    def test_package_runner_needs_only_a_conventional_phone(self):
+        runtime = RUNTIME + "27-3"
+        phone = device("iPhone 18 Pro")
+        self.assertEqual(
+            templates({runtime: [phone]}, (27, 3), "iPhone"),
+            {"DEVICE": (phone["deviceTypeIdentifier"], runtime)},
+        )
+        with self.assertRaisesRegex(ValueError, "Missing simulator families: DEVICE"):
+            templates({runtime: [device("iPhone Duo")]}, (27, 3), "iPhone")
+
     def test_create_preserves_simctl_destination_identifiers(self):
         # Xcode matches the destination string, even when the UUIDs are equal.
         inventory = {
