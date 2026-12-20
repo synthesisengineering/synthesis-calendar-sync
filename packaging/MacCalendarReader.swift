@@ -144,6 +144,22 @@ private func check() -> Never {
 
 @main
 private struct Reader {
+    private static func hasCalendarAccess(_ store: EKEventStore, listing: Bool) async -> Bool {
+        #if CALENDAR_STORE
+        // Only an explicit list request may prompt in the Store edition.
+        if !listing {
+            if #available(macOS 14.0, *) {
+                return EKEventStore.authorizationStatus(for: .event) == .fullAccess
+            }
+            return EKEventStore.authorizationStatus(for: .event) == .authorized
+        }
+        #endif
+        if #available(macOS 14.0, *) {
+            return (try? await store.requestFullAccessToEvents()) == true
+        }
+        return (try? await store.requestAccess(to: .event)) == true
+    }
+
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         #if CALENDAR_STORE
@@ -172,18 +188,9 @@ private struct Reader {
             refuse("Choose a date range and distinct calendar keys.")
         }
         let store = EKEventStore()
-        let granted: Bool
-        #if CALENDAR_STORE
-        let prompt = listing
-        #else
-        let prompt = true
-        #endif
-        if #available(macOS 14.0, *) {
-            granted = prompt ? ((try? await store.requestFullAccessToEvents()) == true) : EKEventStore.authorizationStatus(for:.event) == .fullAccess
-        } else {
-            granted = prompt ? ((try? await store.requestAccess(to: .event)) == true) : EKEventStore.authorizationStatus(for:.event) == .authorized
+        guard await hasCalendarAccess(store, listing: listing) else {
+            refuse("To compare calendars, allow Calendar access in System Settings → Privacy & Security → Calendars.")
         }
-        guard granted else { refuse("To compare calendars, allow Calendar access in System Settings → Privacy & Security → Calendars.") }
         var calendars = [String: EKCalendar]()
         for cal in store.calendars(for: .event) {
             let id = key(cal.source.sourceIdentifier + "\u{0}" + cal.calendarIdentifier)
