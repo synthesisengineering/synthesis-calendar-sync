@@ -15,6 +15,7 @@ import sys
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -541,6 +542,83 @@ def active_receipts(prior, now):
     return {k: (r["uid"], r["period"]) for k, r in live.items()}
 
 
+def shared_icloud_coverage(rows, held, receipts, now):
+    """Leave a verified hold in place when adjacent originals fill it.
+
+    A receipt belongs to the worker, not to an external calendar entry.
+    The signed reader still verifies every receipt, including reserved ones.
+    Split only the requested time left outside those holds so the reader can
+    recognize independent coverage of a fragment without moving anything.
+    """
+    live = {k: r for k, r in receipts.items() if r["period"]["end"] > now}
+    if not live:
+        return rows
+    spans = sorted(
+        (r["period"]["start"], r["period"]["end"])
+        for r in rows
+        if not r["period"]["day"]
+    )
+    parts = []
+    reserved = set()
+    for k, receipt in live.items():
+        old = receipt["period"]
+        if old["day"] or k in held:
+            continue
+        a, b = old["start"], old["end"]
+        sources = [(s, t) for s, t in spans if s < b and t > a]
+        if len(sources) < 2 or list(g.missing((a, b), g.union(sources))):
+            continue
+        g.check(
+            not receipt.get("missingSince")
+            and all(s < t for s, t in sources)
+            and all(x[1] <= y[0] for x, y in pairwise(sources))
+            and all(
+                j == k or r["period"]["end"] <= a or r["period"]["start"] >= b
+                for j, r in live.items()
+            ),
+            "check shared iCloud time",
+        )
+        reserved.add(k)
+        parts.append((a, b))
+    covered = g.union(parts)
+    held.update(reserved)
+    output = []
+    for row in rows:
+        k, period = row["key"], row["period"]
+        wanted = period["start"], period["end"]
+        gaps = list(g.missing(wanted, covered))
+        for index, (a, b) in enumerate(gaps):
+            # The original key can still be holding the old time. A separate
+            # occurrence key keeps its new time stable even when that ends.
+            alternate = pin(["shared-icloud-v1", k, index])
+            slot = k
+            if (
+                index
+                or k in reserved
+                or (
+                    alternate in live and (k not in live or live[k]["period"] != period)
+                )
+            ):
+                slot = alternate
+            output.append(
+                dict(
+                    row,
+                    key=slot,
+                    period={
+                        "start": a,
+                        "end": b,
+                        "day": period["day"] and (a, b) == wanted,
+                    },
+                )
+            )
+    keys = {r["key"] for r in output}
+    g.check(
+        len(keys) == len(output) and not keys.intersection(held),
+        "ambiguous iCloud coverage",
+    )
+    return output
+
+
 def cloud_input(local, journal, view, zone, now):
     policy = journal["policy"]
     plan = policy.get("routing")
@@ -594,6 +672,7 @@ def cloud_input(local, journal, view, zone, now):
                     )
                 )
     held.update(set(plan["kept"][n]).intersection(prior) - {r["key"] for r in packed})
+    packed = shared_icloud_coverage(packed, held, prior, now)
     return {
         "rows": packed,
         "held": sorted(held),

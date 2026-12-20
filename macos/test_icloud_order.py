@@ -21,6 +21,80 @@ def overlaps(a, b):
     return a["start"] < b["end"] and b["start"] < a["end"]
 
 
+class SharedCoverage(unittest.TestCase):
+    """Adjacent commitments can still need every minute of a previous hold."""
+
+    def setUp(self):
+        self.prior = {"x": receipt("x", 20), "y": receipt("y", 30)}
+        self.local = {"accounts": ["sample"]}
+        self.journal = {
+            "personal": {"receipts": self.prior},
+            "policy": {"routing": {"directions": [[0, 1]], "kept": [[], []]}},
+        }
+        self.events = {"x": (0, 10), "d": (15, 25), "y": (25, 40), "e": (40, 50)}
+
+    def plan(self):
+        rows = []
+        for key, (start, end) in self.events.items():
+            period = dict(span(start), end=span(end)["start"])
+            rows.append({"key": key, "uid": p.pin(key), "period": period})
+        with patch.object(
+            p,
+            "source_rows",
+            return_value={"rows": rows, "held": [], "count": len(rows)},
+        ):
+            output = p.cloud_input(self.local, self.journal, [({}, [])], None, 10)
+        self.assertGreaterEqual(
+            output["count"], len(output["rows"]) + len(output["held"])
+        )
+        return output["held"], {r["key"]: r["period"] for r in output["rows"]}
+
+    def test_no_hole_or_overlap_when_other_sources_take_the_whole_slot(self):
+        held, rows = self.plan()
+        self.assertEqual(held, ["x"])
+        self.assertEqual(rows["y"], span(30))
+        self.assertEqual(rows["d"], dict(span(15), end=span(20)["start"]))
+        self.assertEqual(rows["e"], span(40))
+        (extra,) = set(rows) - {"y", "d", "e"}
+        self.assertEqual(rows[extra], span(0))
+        self.assertEqual(len(extra), 64)
+        for key, period in rows.items():
+            if key != "y":
+                self.prior[key] = dict(receipt(key, 0), period=period)
+        self.events = dict(reversed(list(self.events.items())))
+        self.assertEqual(self.plan(), (held, rows))
+        # When shared demand ends, do not duplicate the replacement.
+        del self.events["d"]
+        held, rows = self.plan()
+        self.assertNotIn("x", held)
+        self.assertEqual(rows[extra], span(0))
+        self.assertNotIn("x", rows)
+
+    def test_do_not_claim_a_gap_or_hide_a_corrupt_receipt(self):
+        self.events["d"] = (15, 24)
+        self.assertFalse(self.plan()[0])
+        self.events["d"] = (15, 25)
+        self.prior["x"]["missingSince"] = 1
+        with self.assertRaises(g.Halt):
+            self.plan()
+
+    def test_split_keeps_both_uncovered_ends_and_a_break(self):
+        self.events["d"] = (13, 25)
+        self.events["y"] = (25, 40)
+        self.events["e"] = (45, 55)
+        held, rows = self.plan()
+        self.assertEqual(held, ["x"])
+        self.assertEqual(rows["d"]["start"], span(13)["start"])
+        self.assertEqual(rows["d"]["end"], span(20)["start"])
+        self.assertEqual(rows["y"]["start"], span(30)["start"])
+        self.assertFalse(
+            any(
+                overlaps(v, dict(span(40), end=span(45)["start"]))
+                for v in rows.values()
+            )
+        )
+
+
 class Ordering(unittest.TestCase):
     def setUp(self):
         self.before = {"a": 25, "b": 45, "hold": 140}
