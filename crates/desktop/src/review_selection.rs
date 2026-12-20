@@ -107,6 +107,10 @@ pub(super) fn risk<'a>(rows: impl Iterator<Item = &'a Value>) -> Risk {
 
 impl Inbox {
     pub(super) fn submit(&mut self, ui: &Ui, worker: &mut Worker, preview: Value) {
+        if self.incomplete() {
+            self.notice = "Refresh the calendars and review this choice again.".into();
+            return;
+        }
         if self.sample || self.paired == (preview["standalone"] == true) || self.submitted {
             self.notice = "The calendar profile changed. Reopen this case.".into();
             return;
@@ -129,7 +133,7 @@ impl Inbox {
 
     pub(super) fn select_panel(&mut self, ui: &mut Ui, worker: &mut Worker, locked: bool) -> bool {
         let summary = risk(self.rows.iter().filter(|r| !self.answered(r)));
-        if summary.decisions > 0 {
+        if summary.decisions > 0 && !self.incomplete() {
             ui.strong(format!(
                 "{} decisions · {} calendars with gaps",
                 summary.decisions, summary.calendars

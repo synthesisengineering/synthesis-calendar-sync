@@ -21,6 +21,27 @@ fn independent_profile_processes_restore_policy_and_obey_an_explicit_transfer() 
     let authority = root.path().join("independent authority");
     let first = root.path().join("first device");
     let second = root.path().join("second device");
+    // Workspace feature unification can also select the Store provider through the desktop.
+    if calendar_sync_providers::STORE_EDITION {
+        for name in ["home", "travel"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_synthesis-calendar-sync"))
+                .args(["--json", "--data-dir"])
+                .arg(root.path().join(name))
+                .args(["coordination", "attach", "--device", name, "--local"])
+                .arg(&authority)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let message: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(
+                message["error"],
+                "Paired workers are unavailable in the App Store app."
+            );
+            assert!(!authority.exists());
+            assert!(!root.path().join(name).exists());
+        }
+        return;
+    }
     for (name, dir) in [("home", &first), ("travel", &second)] {
         let state = invoke(
             dir,

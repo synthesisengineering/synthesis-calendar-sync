@@ -616,6 +616,10 @@ dependencies = [
 name = "calendar-sync-desktop"
 version = "0.1.0-preview.3"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "calendar-sync-providers",
+ "cc",
  "chrono",
  "chrono-tz",
  "directories",
@@ -623,9 +627,12 @@ dependencies = [
  "iana-time-zone",
  "image",
  "keyring",
+ "objc2-foundation 0.3.2",
  "ring",
  "serde",
  "serde_json",
+ "tempfile",
+ "webbrowser",
  "zeroize",
 ]
 
@@ -637,6 +644,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
+ "directories",
  "ical",
  "keyring",
  "rand 0.8.8",
@@ -645,6 +653,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "url",
  "uuid",
  "windows-zones",

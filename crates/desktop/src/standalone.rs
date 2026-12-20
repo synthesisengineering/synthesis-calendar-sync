@@ -16,7 +16,7 @@ pub struct Setup {
     password: Zeroizing<String>,
     device: bool,
     service_confirmation: Option<bool>,
-    report: Option<String>,
+    report_open: bool,
     confirm_remove: bool,
     downloading: bool,
     clear_model: bool,
@@ -27,6 +27,9 @@ const MICROSOFT: usize = 1;
 const ICLOUD: usize = 2;
 
 fn registered(provider: usize) -> bool {
+    if calendar_sync_providers::STORE_EDITION {
+        return provider == ICLOUD;
+    }
     let present = |opt: Option<&str>| opt.is_some_and(|s| !s.trim().is_empty());
     match provider {
         GOOGLE => {
@@ -107,7 +110,7 @@ impl Setup {
             if status["disposable_calendars"]!=true {
                 ui.separator();
                 ui.strong("Calendars on this Mac");
-                muted(ui,"macOS asks for full calendar access even to read events. Choose which calendars to view. This reader cannot edit events.");
+                muted(ui,if calendar_sync_providers::STORE_EDITION {"Select calendars configured in System Settings, including work accounts. View invitations and edit individual personal appointments on writable calendars. macOS asks for full access."}else{"macOS asks for full calendar access even to read events. Choose which calendars to view. This reader cannot edit events."});
                 if primary(ui,"Choose calendars on this Mac",!waiting && !worker.pending.contains_key(&Job::DeviceCalendars)){
                     self.password.zeroize();
                     self.device=true;
@@ -117,9 +120,17 @@ impl Setup {
                 muted(ui,"If access was denied, open System Settings → Privacy & Security → Calendars, allow access and try again.");
             }
             ui.separator();
+            if calendar_sync_providers::STORE_EDITION {
+                ui.strong("Optional iCloud sync");
+                muted(ui,"Only connect here to manage automatic busy blocks. To see or edit appointments, choose calendars on this Mac above.");
+            }
             ui.add_enabled_ui(!waiting,|ui|{
+                if calendar_sync_providers::STORE_EDITION && !registered(self.provider) {
+                    self.provider=(0..=ICLOUD).find(|&i|registered(i)).unwrap_or(ICLOUD);
+                }
                 ui.horizontal_wrapped(|ui|{
                     for (index,label) in ["Google","Microsoft","iCloud"].into_iter().enumerate(){
+                        if calendar_sync_providers::STORE_EDITION && !registered(index) { continue; }
                         if ui.selectable_value(&mut self.provider,index,label).changed(){
                             self.password.zeroize();
                             self.apple.clear();
@@ -178,7 +189,7 @@ impl Setup {
             ui.strong("Check this installation");
             muted(ui,"Read saved reports and verify startup and the offline classifier. This does not run a calendar update.");
             if primary(ui,"Check again",![Job::Status,Job::Model,Job::Service,Job::SetupModel,Job::SetService(true),Job::SetService(false)].iter().any(|job|worker.pending.contains_key(job))){
-                self.report=None;
+                self.report_open=false;
                 worker.start(ui.ctx(),Job::Status,"Reading reports",words(&["status"]),None);
                 worker.start(ui.ctx(),Job::Service,"Reading startup status",words(&["service","status"]),None);
                 worker.start(ui.ctx(),Job::Model,"Testing the bundled classifier",words(&["model","status"]),None);
@@ -208,12 +219,13 @@ impl Setup {
             ui.strong("Private support report");
             muted(ui,"Only versions, counts, elapsed time and problem categories. Nothing is sent. Copying puts this text on your system clipboard.");
             if ui.button("Preview report").clicked(){
-                self.report=Some(support(status,model,service));
+                self.report_open=true;
             }
-            if let Some(report)=&self.report{
-                ui.monospace(report);
-                if ui.button("Copy this report").clicked(){ui.ctx().copy_text(report.clone());}
-                if ui.button("Close preview").clicked(){self.report=None;}
+            if self.report_open {
+                let report=support(status,model,service);
+                ui.monospace(&report);
+                if ui.button("Copy this report").clicked(){ui.ctx().copy_text(report);}
+                if ui.button("Close preview").clicked(){self.report_open=false;}
             }
         });
     }
@@ -221,7 +233,12 @@ impl Setup {
     fn background(&mut self, ui: &mut Ui, worker: &mut Worker, service: &Value) {
         card().show(ui,|ui|{
             ui.strong("Background updates for account routes");
-            muted(ui,"Closing the app leaves startup enabled. Signing out, sleep or losing the network can delay new protection. Other scheduled workers have separate controls.");
+            if calendar_sync_providers::STORE_EDITION {
+                muted(ui,"Open Calendar at login and check enabled directions every five minutes while the app is running. Quitting Calendar stops these checks.");
+                if service["requires_approval"]==true {ui.label("Allow Calendar in System Settings → General → Login Items.");}
+            } else {
+                muted(ui,"Closing the app leaves startup enabled. Signing out, sleep or losing the network can delay new protection. Other scheduled workers have separate controls.");
+            }
             if service["matches_installation"]==false{
                 ui.label("Another installation or profile owns startup. Use that installation to manage it. No second job will start.");
                 return;
@@ -234,11 +251,11 @@ impl Setup {
             ui.label(if active{"Registered. Check the last successful report for each direction before relying on protection."}else if installed{"Startup needs repair. Check background permissions for this app."}else{"Startup is off."});
             let pending=worker.pending.contains_key(&Job::SetService(true)) || worker.pending.contains_key(&Job::SetService(false));
             ui.horizontal_wrapped(|ui|{
-                if !active && primary(ui,if installed{"Repair startup"}else{"Start at sign-in"},!pending){self.service_confirmation=Some(true);}
+                if !active && service["requires_approval"]!=true && primary(ui,if installed{"Repair startup"}else{"Start at sign-in"},!pending){self.service_confirmation=Some(true);}
                 if installed && ui.add_enabled(!pending,egui::Button::new("Remove background startup")).clicked(){self.service_confirmation=Some(false);}
             });
             if let Some(install)=self.service_confirmation{
-                ui.label(if install{"This starts a background check now and at sign-in. Enabled directions may write to calendars."}else{"This stops the account background job and removes its registration. Existing blocks, credentials, decisions and routes remain."});
+                ui.label(if install && calendar_sync_providers::STORE_EDITION {"Calendar will open at login. While open, it can update busy blocks for directions you already enabled."} else if install{"This starts a background check now and at sign-in. Enabled directions may write to calendars."}else{"This stops the account background job and removes its registration. Existing blocks, credentials, decisions and routes remain."});
                 ui.horizontal_wrapped(|ui|{
                     if primary(ui,if install{"Confirm startup"}else{"Confirm removal"},!pending && if install{!active}else{installed}){
                         worker.start(ui.ctx(),Job::SetService(install),"Updating background startup",words(&["service",if install{"install"}else{"uninstall"}]),None);
@@ -430,6 +447,14 @@ impl Setup {
         card().show(ui, |ui| {
             ui.strong("Offline suggestions");
             muted(ui, "Only titles are classified. Uncertain titles stay Busy. No suggestion grants calendar access or changes who may see a title.");
+            if model.is_null() {
+                muted(ui, if worker.pending.contains_key(&Job::Model) {
+                    "Checking the local model…"
+                } else {
+                    "Model status unavailable. Check again before changing suggestions."
+                });
+                return;
+            }
             let state = field(model, "state");
             let language = model["selected"] == true;
             let available = model["available"] == true;
@@ -588,6 +613,29 @@ mod tests {
         assert!(report.contains("blocked  1") && report.contains("44 ms"));
         assert!(support(&Value::Null, &Value::Null, &Value::Null).contains("unknown"));
     }
+    #[test]
+    fn open_support_preview_does_not_repeat_old_diagnostic_success() {
+        let mut screen = crate::test_ui::Screen::new();
+        let mut setup = Setup::default();
+        let status = json!({"routes":[], "accounts":[], "local_workers":[]});
+        let model = json!({"available":true, "state":"bundled"});
+        let service = json!({"registered":true, "installed":true});
+        for click in [None, Some("Preview report")] {
+            screen.frame(click, |ui, w| {
+                setup.health(ui, w, &status, &model, &service)
+            });
+        }
+        assert!(screen.has("startup registered  yes") && screen.has("model available  yes"));
+        screen.frame(None, |ui, w| {
+            setup.health(ui, w, &status, &Value::Null, &Value::Null)
+        });
+        assert!(
+            screen.has("startup registered  unknown") && screen.has("model available  unknown")
+        );
+        assert!(!screen.has("Repair model") && !screen.has("Pause suggestions"));
+        assert!(screen.worker.last_args.is_none());
+    }
+
     #[test]
     fn sign_in_only_accepts_a_local_alias_and_icloud_password_is_piped() {
         let mut form = Setup {

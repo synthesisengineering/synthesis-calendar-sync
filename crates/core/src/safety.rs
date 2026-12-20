@@ -380,11 +380,16 @@ impl ReviewHolds {
             }
             let reference = route.source_ref(&e.id);
             let mut decision = classify(e);
-            if decision.category != Category::Unknown
-                && let Some(value) = route.overrides.get(&reference)
-            {
-                decision.category = *value;
-                decision.status = "Owner override".into();
+            if let Some(value) = route.overrides.get(&reference) {
+                let version = route.correction_versions.get(&reference);
+                if version.is_some() && version != route.correction_version(e).as_ref() {
+                    decision = Decision::unknown("Event changed. Review your correction.");
+                } else if decision.category != Category::Unknown
+                    || (version.is_some() && decision.status == "Uncertain classification")
+                {
+                    decision.category = *value;
+                    decision.status = "Owner override".into();
+                }
             }
             let mut keys = (0..MAX_FRAGMENTS)
                 .map(|index| route.fragment_key(&e.id, index))

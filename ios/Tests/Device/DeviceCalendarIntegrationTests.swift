@@ -22,9 +22,18 @@
       defer { defaults.removePersistentDomain(forName: suite) }
       defaults.set(true, forKey: "use-device-calendars")
       let model = DeviceCalendar(defaults: defaults)
+      XCTAssertEqual(model.mode, .setup)
+      XCTAssertTrue(model.reconnecting)
+      XCTAssertTrue(model.entries.isEmpty)
+      XCTAssertTrue(Calendar.current.isDateInToday(model.date))
+      model.sample()
       XCTAssertEqual(model.mode, .sample)
       let sample = try XCTUnwrap(model.groups.first?.original)
       XCTAssertNil(model.edit(sample))
+
+      XCTAssertTrue(model.destinations.isEmpty)
+      XCTAssertNil(model.draft(in: sample.calendarID))
+      XCTAssertNil(model.details(sample))
 
       // A foreground refresh must also clear a previously connected reader after revocation.
       model.mode = .device
@@ -32,7 +41,9 @@
       XCTAssertTrue(model.entries.isEmpty)
       XCTAssertTrue(model.available.isEmpty)
       XCTAssertTrue(model.groups.isEmpty)
-      XCTAssertNotNil(model.message)
+      XCTAssertEqual(model.mode, .setup)
+      XCTAssertTrue(model.reconnecting)
+      XCTAssertTrue(DeviceCalendar(defaults: defaults).entries.isEmpty)
       XCTAssertNil(AgendaReader.read(day: Date(), defaults: defaults))
       XCTAssertNil(model.edit(sample))
     }
@@ -48,6 +59,13 @@
       let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
       defer { defaults.removePersistentDomain(forName: suite) }
       let model = DeviceCalendar(defaults: defaults)
+      XCTAssertEqual(model.mode, .setup)
+      XCTAssertTrue(model.entries.isEmpty)
+      await model.connect()
+      model.sample()
+      let reopened = DeviceCalendar(defaults: defaults)
+      XCTAssertEqual(reopened.mode, .device)
+      XCTAssertTrue(Calendar.current.isDateInToday(reopened.date))
       await model.connect()
       XCTAssertEqual(model.mode, .device)
       let store = model.store
@@ -91,7 +109,63 @@
       XCTAssertTrue(model.observing)
       XCTAssertNil(model.edit(source))
       XCTAssertNil(model.edit(copy))
+      XCTAssertTrue(model.destinations.isEmpty)
+      XCTAssertNil(model.draft(in: home.calendarIdentifier))
+      XCTAssertEqual(model.details(source)?.eventIdentifier, originalID)
+      XCTAssertNil(model.details(copy))
       model.setObservation(false)
+      let targetID = try XCTUnwrap(home.calendarIdentifier)
+      XCTAssertEqual(Set(model.destinations), [targetID, desk.calendarIdentifier])
+      XCTAssertNil(model.draft(in: "missing-calendar"))
+      model.setOutput(targetID, enabled: true)
+      XCTAssertNil(model.draft(in: targetID))
+      XCTAssertNil(model.edit(source))
+      model.setOutput(targetID, enabled: false)
+      model.setCalendar(targetID, included: false)
+      XCTAssertNil(model.draft(in: targetID))
+      model.setCalendar(targetID, included: true)
+      let draft = try XCTUnwrap(model.draft(in: targetID, now: start))
+      XCTAssertEqual(draft.calendar.calendarIdentifier, targetID)
+      XCTAssertEqual(draft.startDate, start.addingTimeInterval(900))
+      XCTAssertEqual(draft.endDate, start.addingTimeInterval(2700))
+      XCTAssertNil(draft.eventIdentifier)
+      let newEditor = OriginalEditor(event: draft, store: store, closed: {})
+      let cancel = newEditor.makeCoordinator()
+      let composer = newEditor.makeController(delegate: cancel)
+      XCTAssertTrue(composer.event === draft)
+      cancel.eventEditViewController(composer, didCompleteWith: .canceled)
+      model.refresh()
+      XCTAssertEqual(model.entries.count, 2, "Cancel must leave the original and its hold alone")
+
+      // Save through the editor's event object on the disposable local store.
+      // A foreground read must see it without changing the existing reservation.
+      let created = try XCTUnwrap(model.draft(in: targetID, now: start))
+      let creation = OriginalEditor(event: created, store: store, closed: {})
+      let save = creation.makeCoordinator()
+      let window = creation.makeController(delegate: save)
+      let newEvent = try XCTUnwrap(window.event)
+      newEvent.title = "Pick up exhibition prints"
+      XCTAssertFalse(newEvent.hasAttendees)
+      try store.save(newEvent, span: .thisEvent, commit: true)
+      save.eventEditViewController(window, didCompleteWith: .saved)
+      let newID = try XCTUnwrap(newEvent.eventIdentifier)
+      let check = EKEventStore()
+      let persisted = try XCTUnwrap(check.event(withIdentifier: newID))
+      XCTAssertEqual(persisted.calendar.calendarIdentifier, targetID)
+      XCTAssertEqual(persisted.title, newEvent.title)
+      XCTAssertEqual(check.event(withIdentifier: copyID)?.title, "Busy")
+      let elapsed = ContinuousClock().measure { model.resume() }
+      XCTAssertEqual(model.entries.count, 3)
+      XCTAssertEqual(model.entries.filter { $0.title == newEvent.title }.count, 1)
+      let timing = XCTAttachment(
+        string: "Foreground EventKit reload for 3 fixture rows: \(elapsed)")
+      timing.lifetime = .keepAlways
+      add(timing)
+      try store.remove(newEvent, span: .thisEvent, commit: true)
+      model.resume()
+      XCTAssertEqual(model.entries.count, 2)
+      XCTAssertNil(EKEventStore().event(withIdentifier: newID))
+
       XCTAssertNil(model.edit(copy))  // The origin of a generic hold is still unresolved.
       model.link(copy, to: source)
 

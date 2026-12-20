@@ -6,6 +6,40 @@
 compile_error!(
     "Choose either disposable-providers (all local) or google-coordination-pilot (Google coordination and local calendars), never both."
 );
+#[cfg(all(
+    feature = "mac-app-store",
+    any(
+        feature = "disposable-providers",
+        feature = "google-coordination-pilot"
+    )
+))]
+compile_error!("The Mac App Store package must use the standalone provider runtime.");
+
+/// Keep the Store build independent even when the login Keychain and home
+/// directory also contain the direct edition.
+pub const STORE_EDITION: bool = cfg!(feature = "mac-app-store");
+pub const APP_ID: &str = if STORE_EDITION {
+    "org.synthesiswork.SynthesisCalendar.mac"
+} else {
+    "org.synthesiswork.CalendarSync"
+};
+pub const GUEST_SERVICE: &str = if STORE_EDITION {
+    "org.synthesiswork.SynthesisCalendar.mac.guest-search"
+} else {
+    "org.synthesiswork.calendar.guest-search"
+};
+pub fn profile_dirs() -> Option<directories::ProjectDirs> {
+    directories::ProjectDirs::from(
+        "org",
+        "Synthesis Work",
+        if STORE_EDITION {
+            "Calendar Store"
+        } else {
+            "Calendar Sync"
+        },
+    )
+}
+
 mod auth;
 mod caldav;
 mod cloud;
@@ -19,6 +53,7 @@ mod tests;
 mod vault;
 
 use anyhow::{Result, ensure};
+pub use auth::guest_directory;
 pub use auth::{
     authorize_readers, authorize_writes, connect_icloud, connect_oauth, connect_viewer, disconnect,
     reconnect_calendar,

@@ -1,6 +1,21 @@
 import CryptoKit
 import Foundation
 
+enum CalendarMode {
+  case setup, device, sample
+
+  static func launch(optedIn: Bool, allowed: Bool) -> CalendarMode {
+    optedIn && allowed ? .device : .setup
+  }
+
+  func resuming(_ selected: Date, since previous: Date, now: Date, clock: Calendar) -> Date {
+    guard self != .sample, clock.isDate(selected, inSameDayAs: previous),
+      !clock.isDate(previous, inSameDayAs: now)
+    else { return selected }
+    return now
+  }
+}
+
 struct MobileMarker: Equatable {
   let key: String
   let digest: String

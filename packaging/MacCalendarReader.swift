@@ -1,4 +1,4 @@
-// EventKit reader. No provider credentials, network client or mutation API.
+// EventKit reader. The separate Store edition can also open its confirmed editor.
 import CryptoKit
 import EventKit
 import Foundation
@@ -146,7 +146,17 @@ private func check() -> Never {
 private struct Reader {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
+        #if CALENDAR_STORE
+        if args == ["self-check"] {
+            do { try StoreEvents.check() } catch { refuse("Editor self-check failed.") }
+            check()
+        }
+        let editing = args == ["device-action"] || args == ["device-action", "--confirm"]
+        if args.first == "linked-agenda" { refuse("Local pairing is unavailable here.") }
+        #else
         if args == ["self-check"] { check() }
+        let editing = false
+        #endif
         let listing = args == ["list"]
         let matchLocal = args.first == "linked-agenda"
         let showAgenda = args.first == "agenda" || matchLocal
@@ -156,17 +166,22 @@ private struct Reader {
         day.timeZone = TimeZone.current
         day.dateFormat = "yyyy-MM-dd"
         let keys = Array(args.dropFirst(3))
-        guard listing || ((showAgenda || args.first == "compare") && !keys.isEmpty &&
+        guard editing || listing || ((showAgenda || args.first == "compare") && !keys.isEmpty &&
             keys.count == Set(keys).count && (1...93).contains(Int(args[2]) ?? 0) &&
             day.date(from: args[1]).map({ day.string(from: $0) == args[1] }) == true) else {
             refuse("Choose a date range and distinct calendar keys.")
         }
         let store = EKEventStore()
         let granted: Bool
+        #if CALENDAR_STORE
+        let prompt = listing
+        #else
+        let prompt = true
+        #endif
         if #available(macOS 14.0, *) {
-            granted = (try? await store.requestFullAccessToEvents()) == true
+            granted = prompt ? ((try? await store.requestFullAccessToEvents()) == true) : EKEventStore.authorizationStatus(for:.event) == .fullAccess
         } else {
-            granted = (try? await store.requestAccess(to: .event)) == true
+            granted = prompt ? ((try? await store.requestAccess(to: .event)) == true) : EKEventStore.authorizationStatus(for:.event) == .authorized
         }
         guard granted else { refuse("To compare calendars, allow Calendar access in System Settings → Privacy & Security → Calendars.") }
         var calendars = [String: EKCalendar]()
@@ -174,6 +189,9 @@ private struct Reader {
             let id = key(cal.source.sourceIdentifier + "\u{0}" + cal.calendarIdentifier)
             guard calendars.updateValue(cal, forKey: id) == nil else { refuse("Calendar identity is ambiguous.") }
         }
+        #if CALENDAR_STORE
+        if editing { reply(StoreEvents.run(store,calendars,saving:args.count == 2)) }
+        #endif
         if listing {
             let rows: [Record] = calendars.map { id, cal in
                 ["key": id, "account": cal.source.title, "name": cal.title]
@@ -210,6 +228,9 @@ private struct Reader {
                           "title": event.title ?? "Busy", "all_day": allDay, "editable": false]
             }
             let busy = event.availability != .free
+            #if CALENDAR_STORE
+            if showAgenda { StoreEvents.addDetails(&fields,event,id) }
+            #endif
             let marker = showAgenda && busy ? MobileMarker(note:event.notes) : nil
             let recurring = event.hasRecurrenceRules || event.isDetached
             let attendance: Attendance
@@ -243,6 +264,9 @@ private struct Reader {
         if showAgenda {
             let receipts = matchLocal ? LocalBlockLinks(entries.compactMap(\.local)) : LocalBlockLinks()
             let items = agenda(entries, linked:receipts.links)
+            #if CALENDAR_STORE
+            report.merge(StoreEvents.sources(calendars,keys)) { current, _ in current }
+            #endif
             report["items"] = items
             report["linked_blocks"] = entries.count - items.count
             report["missing_receipts"] = receipts.unavailable

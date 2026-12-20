@@ -80,9 +80,22 @@ struct Change {
     let target: Target?
 }
 
+/// Opaque evidence for a single occurrence. No local EventKit record names,
+/// account names, titles, or event identifiers leave the planner.
+struct ReviewItem: Encodable {
+    enum Reason: String, Encodable { case simultaneous, sameEvent, endedReceipt, overlap }
+    let occurrence: String
+    let source: String
+    let revision: String
+    let reason: Reason
+    let period: Period
+}
+
 struct Plan {
     var changes = [Change]()
-    var kept = 0, covered = 0, review = 0, missing = 0
+    var kept = 0, covered = 0, missing = 0
+    var reviewItems = [ReviewItem]()
+    var review: Int { reviewItems.count }
     var missingKeys = Set<String>()
     var presentKeys = Set<String>()
 
@@ -114,12 +127,29 @@ struct Plan {
         // busy interval before proposing a change, including partial coverage.
         let occupied = targets.filter { $0.busy && !claimed.contains($0.local) }.map(\.period)
         var reserved = [Period]()
+        func flag(_ source: Original, _ key: String, _ period: Period, _ reason: ReviewItem.Reason) {
+            // Any change in the relevant target set or source grouping must
+            // reopen a previous display acknowledgment on both computers.
+            let targetsHere = targets.filter { $0.period.overlaps(period) || (!$0.uid.isEmpty && $0.uid == source.uid) }
+            let evidence = targetsHere.map { t in
+                hash("\(t.uid.isEmpty ? t.local : t.uid)/\(t.busy)/\(t.untouched)/\(t.period.start)/\(t.period.end)/\(t.period.day)")
+            }.sorted()
+            let sources = (counts[source.period] ?? []).map { hash($0.key + "/" + $0.uid) }.sorted()
+            let occurrence = hash("apple-review/1/" + key)
+            let revision = hash(([occurrence, reason.rawValue] + sources + evidence).joined(separator: "/"))
+            result.reviewItems.append(ReviewItem(occurrence: occurrence, source: hash("apple-source/1/" + source.uid),
+                                                revision: revision, reason: reason, period: period))
+        }
+        var heldPieces = held
+        var disputedReceipts = Set<String>()
         for source in sorted {
             let period = source.period
             guard period.start < period.end, !source.key.isEmpty else { throw Stop.incomplete }
-            if counts[period]?.count != 1 || targets.contains(where: { !$0.uid.isEmpty && $0.uid == source.uid }) {
+            let sameTime = counts[period]?.count != 1
+            if sameTime || targets.contains(where: { !$0.uid.isEmpty && $0.uid == source.uid }) {
                 result.presentKeys.insert(source.key)
-                result.review += 1
+                flag(source, source.key, period, sameTime ? .simultaneous : .sameEvent)
+                heldPieces.insert(source.key)
                 continue
             }
             var pieces = [period]
@@ -141,15 +171,28 @@ struct Plan {
                 let own = ownership[key]
                 if own?.period == part { result.kept += 1; continue }
                 if let receipt = receipts[key], own == nil, receipt.period.end <= now {
-                    result.review += 1
+                    flag(source, key, part, .endedReceipt)
+                    heldPieces.insert(source.key)
                     continue
                 }
                 guard !ownership.contains(where: { $0.key != key && $0.value.period.overlaps(part) }) else {
-                    result.review += 1
+                    flag(source, key, part, .overlap)
+                    for (other, owned) in ownership where owned.period.overlaps(part) {
+                        disputedReceipts.insert(other)
+                    }
+                    heldPieces.insert(source.key)
                     continue
                 }
                 result.changes.append(Change(kind: own == nil ? .create : .move, key: key,
                                              period: part, target: own))
+            }
+        }
+        result.presentKeys.formUnion(disputedReceipts)
+        // Never age out a split receipt while its parent is under review.
+        for parent in heldPieces {
+            for index in 1..<32 {
+                let split = hash(parent + "/piece/" + String(index))
+                if ownership[split] != nil { result.presentKeys.insert(split) }
             }
         }
         for (key, prior) in ownership.sorted(by: { $0.key < $1.key }) where !result.presentKeys.contains(key) {

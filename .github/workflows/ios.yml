@@ -1,4 +1,4 @@
-name: iPhone calendar
+name: iPhone and iPad calendar
 on:
   pull_request:
   push:
@@ -16,31 +16,21 @@ concurrency:
 
 jobs:
   calendar:
-    runs-on: macos-15
-    timeout-minutes: 35
+    runs-on: xcode-27
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check device selection and release metadata with fixtures
+        run: python3 -I -B -m unittest discover -s ios/Tests
       - name: Test calendar identity and duplicate handling
         run: swift test --package-path ios
-      - name: Create a disposable iPhone
+      - name: Create disposable iPhone, iPhone Duo and iPad simulators
+        run: python3 ios/Tests/simulators.py
+      - name: Start the isolated phone
         run: |
-          DEVICE=$(python3 - <<'PY'
-          import json, os, subprocess
-          simctl = ["xcrun", "simctl"]
-          runtimes = json.loads(subprocess.check_output(simctl + ["list", "devices", "available", "-j"]))["devices"]
-          for runtime, devices in runtimes.items():
-              if ".iOS-" not in runtime:
-                  continue
-              template = next((d for d in devices if d["name"].startswith("iPhone")), None)
-              if template:
-                  name = "Calendar Sync CI " + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
-                  print(subprocess.check_output(simctl + ["create", name, template["deviceTypeIdentifier"], runtime], text=True).strip())
-                  break
-          else:
-              raise SystemExit("No installed iPhone simulator runtime is available")
-          PY
-          )
-          echo "DEVICE=$DEVICE" >> "$GITHUB_ENV"
           xcrun simctl boot "$DEVICE"
           xcrun simctl bootstatus "$DEVICE" -b
       - name: Test the denied and authorized EventKit reader
@@ -56,9 +46,22 @@ jobs:
           xcodebuild "${options[@]}" -only-testing:"$denied" -resultBundlePath iPhonePermission.xcresult test-without-building
           xcrun simctl privacy "$DEVICE" grant calendar "$bundle"
           xcodebuild "${options[@]}" -skip-testing:"$denied" -resultBundlePath iPhone.xcresult test-without-building
+      - name: Reuse the same test build for iPhone Duo and iPad
+        run: |
+          for layout in DUO PAD; do
+            target="${!layout}"
+            xcrun simctl boot "$target"
+            xcrun simctl bootstatus "$target" -b
+            xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
+              -destination "platform=iOS Simulator,id=$target" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
+              -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
+              -resultBundlePath "$layout.xcresult" test-without-building
+            xcrun simctl shutdown "$target"
+          done
           python3 - <<'PY'
           import json, subprocess
-          for path, minimum in [("iPhonePermission.xcresult", 1), ("iPhone.xcresult", 2)]:
+          for path, minimum in [("iPhonePermission.xcresult", 1), ("iPhone.xcresult", 5),
+                                ("DUO.xcresult", 4), ("PAD.xcresult", 4)]:
               result = json.loads(subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", path]))
               if result["skippedTests"] or result["passedTests"] < minimum:
                   raise SystemExit(f"{path}: expected at least {minimum} passing tests with no skips, got {result}")
@@ -115,9 +118,17 @@ jobs:
           path: |
             iPhone.xcresult
             iPhonePermission.xcresult
+            DUO.xcresult
+            PAD.xcresult
             iPhone.png
-      - name: Remove the disposable iPhone
-        if: always() && env.DEVICE != ''
+      - name: Remove only this run's disposable devices
+        if: always()
         run: |
-          xcrun simctl shutdown "$DEVICE" || true
-          xcrun simctl delete "$DEVICE"
+          failed=0
+          for target in "${DEVICE:-}" "${DUO:-}" "${PAD:-}"; do
+            if [[ -n "$target" ]]; then
+              xcrun simctl shutdown "$target" || true
+              xcrun simctl delete "$target" || failed=1
+            fi
+          done
+          exit "$failed"

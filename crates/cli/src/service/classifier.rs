@@ -57,7 +57,7 @@ pub(crate) fn model(dir: Option<&Path>, command: ModelCommand) -> Result<Value> 
     }
     let dir = match dir {
         Some(value) => value.to_path_buf(),
-        None => directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
+        None => calendar_sync_providers::profile_dirs()
             .context("Could not find the calendar profile")?
             .data_local_dir()
             .to_path_buf(),

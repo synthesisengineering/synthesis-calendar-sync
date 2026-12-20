@@ -81,6 +81,25 @@ def rehearse_transport(stack, service):
             "fixture_audit": request(actual, "/audit"),
             "coordination_document": request(actual, "/drive/v3/files"),
             "unrelated_run": request(actual, "/physical-pair/" + "0" * 32),
+            "superseded_source": request(
+                actual, "/google/calendars/studio/events/studio-a"
+            ),
+            "unrelated_source": request(
+                actual, "/google/calendars/studio/events/studio-b"
+            ),
+            "source_lookup_arguments": request(
+                actual,
+                "/google/calendars/studio/events/moved-source-object?fields=summary",
+            ),
+            "source_change": request(
+                actual,
+                "/google/calendars/studio/events/moved-source-object",
+                "PATCH",
+                b"{}",
+            ),
+            "source_delete": request(
+                actual, "/google/calendars/studio/events/moved-source-object", "DELETE"
+            ),
             "google_calendar_write": request(
                 actual, "/google/calendars/studio/events", "POST", b"{}"
             ),

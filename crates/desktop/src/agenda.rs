@@ -24,9 +24,17 @@ mod daily;
 mod owner_editor;
 #[path = "review.rs"]
 mod review;
+pub(crate) use review::valid_review_snapshot;
+#[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+#[path = "store_selection.rs"]
+mod store_selection;
+#[cfg(target_os = "macos")]
+pub(crate) fn check_review_sync() -> Result<String, String> {
+    review::check_sync()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
-enum Mode {
+pub(crate) enum Mode {
     Day,
     Week,
     Month,
@@ -65,6 +73,12 @@ struct CopyBlock {
 struct Event {
     #[serde(default)]
     review: Value,
+    #[serde(default, skip_serializing)]
+    occurrence: Option<String>,
+    #[serde(default)]
+    declined: bool,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     invitations: Vec<Event>,
     #[serde(default)]
@@ -129,7 +143,6 @@ struct Page {
     #[cfg(target_os = "macos")]
     #[serde(default)]
     linked_blocks: usize,
-    #[cfg(target_os = "macos")]
     #[serde(default)]
     missing_receipts: bool,
     #[serde(default)]
@@ -177,6 +190,9 @@ fn calendar_view<'a>(items: &'a [Event], selected: Option<&str>) -> Vec<Cow<'a, 
                 continue;
             }
             rows.push(Cow::Owned(Event {
+                occurrence: None,
+                declined: false,
+                status: None,
                 invitations: vec![],
                 review: Value::Null,
                 evidence: copy.evidence.clone(),
@@ -208,6 +224,8 @@ fn calendar_view<'a>(items: &'a [Event], selected: Option<&str>) -> Vec<Cow<'a, 
 
 pub struct Agenda {
     review: review::Inbox,
+    #[cfg(target_os = "macos")]
+    guest_health: crate::guest_picker::GuestHealth,
     daily: daily::Daily,
     pub sample: bool,
     story: bool,
@@ -244,17 +262,30 @@ fn example_date() -> NaiveDate {
 
 impl Default for Agenda {
     fn default() -> Self {
-        let zones = Zones::read();
+        Self::initial(None)
+    }
+}
+
+impl Agenda {
+    pub fn initial(sample_mode: Option<Mode>) -> Self {
+        let sample = sample_mode.is_some();
+        let zones = if sample {
+            Zones::default()
+        } else {
+            Zones::read()
+        };
         let system = Zones::system();
         let today = Utc::now()
             .with_timezone(&zones.display(system))
             .date_naive();
         let mut daily = daily::Daily::default();
-        let mode = daily.restore();
+        let mode = sample_mode.unwrap_or_else(|| daily.restore());
         Self {
             review: Default::default(),
+            #[cfg(target_os = "macos")]
+            guest_health: Default::default(),
             daily,
-            sample: false,
+            sample,
             story: false,
             paired: false,
             show_all: false,
@@ -262,7 +293,7 @@ impl Default for Agenda {
             #[cfg(target_os = "macos")]
             device: DeviceSelection::default(),
             device_keys: vec![],
-            anchor: today,
+            anchor: if sample { example_date() } else { today },
             zones,
             system,
             zone_check: Instant::now(),
@@ -286,6 +317,14 @@ impl Default for Agenda {
 }
 
 impl Agenda {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn guest_health(&mut self, ui: &mut Ui) {
+        if self.loaded && !self.sample && !self.story && self.error.is_none() {
+            self.guest_health
+                .show(ui, &self.page.owner_accounts, &self.page.owner_providers);
+        }
+    }
+
     pub fn display_options(&self, ctx: &egui::Context) {
         self.daily.display(ctx);
     }
@@ -298,7 +337,25 @@ impl Agenda {
         self.paired = crate::health::paired(status).is_some();
     }
 
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    pub fn restore_store_selection(&mut self) {
+        self.device_keys = store_selection::restore();
+        self.device.chosen = self.device_keys.iter().cloned().collect();
+    }
+    #[cfg(target_os = "macos")]
+    fn remember_device(&mut self, keys: &[String]) -> bool {
+        #[cfg(feature = "mac-app-store")]
+        if !cfg!(test) && store_selection::remember(keys).is_err() {
+            self.device.error =
+                Some("Could not save this selection. Check available space and try again.".into());
+            return false;
+        }
+        let _ = keys;
+        true
+    }
+
     pub fn refresh(&mut self) {
+        self.daily.invalidate_reminders();
         self.requested.clear();
         self.selection = None;
         self.new_title = None;
@@ -306,6 +363,10 @@ impl Agenda {
     pub fn switch(&mut self, sample: bool) {
         self.actions = Default::default();
         self.review = Default::default();
+        #[cfg(target_os = "macos")]
+        {
+            self.guest_health = Default::default();
+        }
         self.daily = Default::default();
         self.device_keys.clear();
         self.sample = sample;
@@ -375,6 +436,35 @@ impl Agenda {
         }
     }
 
+    // Match the selected calendars once each. A matching set alone hides duplicate
+    // rows, missing keys and events returned for a different account.
+    fn matches_device_read(&self, reply: &Value, days: u64) -> bool {
+        let Some(coverage) = reply["coverage"].as_array() else {
+            return false;
+        };
+        let mut keys: std::collections::BTreeSet<_> =
+            self.device_keys.iter().map(String::as_str).collect();
+        reply["read_only"] == true
+            && reply["missing_receipts"].is_boolean()
+            && reply["days"] == days
+            && !keys.is_empty()
+            && !keys.contains("")
+            && keys.len() == self.device_keys.len()
+            && reply["items"].as_array().is_some_and(|items| {
+                let selected =
+                    |e: &Value| e["endpoint"].as_str().is_some_and(|key| keys.contains(key));
+                items.iter().all(|event| {
+                    selected(event)
+                        && view::list(event, "copies").iter().all(selected)
+                        && view::list(event, "invitations").iter().all(selected)
+                })
+            })
+            && coverage
+                .iter()
+                .all(|row| row["key"].as_str().is_some_and(|key| keys.remove(key)))
+            && keys.is_empty()
+    }
+
     pub fn accept(&mut self, request: &str, value: Result<Value, String>) {
         if self.daily.offline || request != self.requested {
             return;
@@ -383,6 +473,9 @@ impl Agenda {
         self.last_read = Some(Instant::now());
         let example = self.sample && value.as_ref().is_ok_and(|v| v["invented"] == true);
         let result: Result<Page, String> = value.and_then(|v| {
+            if self.has_device_selection() && !self.matches_device_read(&v, self.read_range().1) {
+                return Err("Couldn’t verify the selected calendars on this Mac. Refresh the calendar list and try again.".into());
+            }
             if self.paired {
                 let (start, days) = if self.discovering {
                     let tz = v["owner_zone"]
@@ -428,10 +521,12 @@ impl Agenda {
                         self.requested = format!("false-true-false-{first}-{days}");
                     }
                 }
-                self.review.ingest(&page, self.paired, self.sample);
+                self.review
+                    .ingest(&page, self.paired, self.sample, self.has_device_selection());
                 self.page = page;
                 if !self.sample && self.page.errors.is_empty() {
                     self.daily.bind(&self.page, self.paired, &self.device_keys);
+                    self.seed_reminders(Utc::now());
                 }
                 self.daily.checked =
                     (!self.sample && self.page.errors.is_empty()).then(|| Utc::now().timestamp());
@@ -447,7 +542,12 @@ impl Agenda {
                 }
                 self.error = None;
             }
-            Err(message) => self.error = Some(message),
+            Err(message) => {
+                self.error = Some(message);
+                if !self.sample {
+                    self.review.read_failed();
+                }
+            }
         }
     }
 
@@ -466,6 +566,7 @@ impl Agenda {
             Ok(_) => {
                 self.new_title = None;
                 self.rename_error = None;
+                self.daily.invalidate_reminders();
                 self.requested.clear();
             }
             Err(message) => self.rename_error = Some(message),
@@ -473,6 +574,10 @@ impl Agenda {
     }
 
     fn load(&mut self, ctx: &egui::Context, worker: &mut Worker) {
+        self.read_agenda(ctx, worker, false);
+    }
+
+    fn read_agenda(&mut self, ctx: &egui::Context, worker: &mut Worker, retry: bool) {
         let (first, days) = self.read_range();
         let mut key = format!(
             "{}-{}-{}-{first}-{days}",
@@ -493,13 +598,16 @@ impl Agenda {
                 || self.actions.active()
                 || worker.pending.contains_key(&Job::Agenda(key.clone()))
                 // A failed read may be a permission prompt. Never replay it unattended.
-                || self.error.is_some()
+                || (!retry && (self.error.is_some()
                 || !self.page.errors.is_empty()
-                || !self.last_read.is_some_and(|read|read.elapsed()>=Duration::from_secs(300))
+                || !self.last_read.is_some_and(|read|read.elapsed()>=Duration::from_secs(300))))
             {
                 return;
             }
             // Keep the displayed day and selection through a background read.
+        } else if retry {
+            // A day or account switch owns the next read. Never clear a draft here.
+            return;
         } else {
             self.loaded = false;
             self.daily.checked = None;
@@ -511,21 +619,34 @@ impl Agenda {
             self.rename_error = None;
             self.requested.clone_from(&key);
         }
+        self.discovering = self.paired && self.source_zone.is_none();
+        let cursors = previous.as_ref().unwrap_or(&self.page.refresh_cursors);
+        let (args, input) = self.agenda_query(first, days, Some(cursors));
+        worker.start(
+            ctx,
+            Job::Agenda(key),
+            "Reading calendar events",
+            args,
+            input,
+        );
+    }
+
+    fn agenda_query(
+        &self,
+        first: NaiveDate,
+        days: u64,
+        cursors: Option<&BTreeMap<String, String>>,
+    ) -> (Vec<String>, Option<Zeroizing<String>>) {
         if self.paired {
-            self.discovering = self.source_zone.is_none();
-            let request = if self.discovering {
+            let request = if self.discovering && cursors.is_some() {
                 json!({"days":1,"owner_details":true})
             } else {
                 json!({"from":first.to_string(),"days":days,"owner_details":true})
             };
-            worker.start(
-                ctx,
-                Job::Agenda(key),
-                "Reading paired calendars",
+            return (
                 words(&["paired-settings", "agenda"]),
                 Some(Zeroizing::new(request.to_string())),
             );
-            return;
         }
         let mut args = words(&[
             "agenda",
@@ -547,20 +668,13 @@ impl Agenda {
                 args.extend(words(&["--calendar", id]));
             }
         }
-        let input = if self.sample || !self.device_keys.is_empty() {
-            None
-        } else {
-            args.push("--track-changes".into());
-            let cursors = previous.as_ref().unwrap_or(&self.page.refresh_cursors);
-            Some(Zeroizing::new(json!(cursors).to_string()))
-        };
-        worker.start(
-            ctx,
-            Job::Agenda(key),
-            "Reading calendar events",
-            args,
-            input,
-        );
+        let input = cursors
+            .filter(|_| !self.sample && self.device_keys.is_empty())
+            .map(|c| {
+                args.push("--track-changes".into());
+                Zeroizing::new(json!(c).to_string())
+            });
+        (args, input)
     }
 
     pub fn has_device_selection(&self) -> bool {
@@ -607,8 +721,8 @@ impl Agenda {
 
     #[cfg(target_os = "macos")]
     fn picker(&mut self, ui: &mut Ui, worker: &mut Worker) {
-        egui::CollapsingHeader::new("Calendars on this Mac · read only").default_open(true).show(ui, |ui| {
-            muted(ui, "macOS asks for full access to let this reader see events. It reads only your selection and never changes a calendar. Nothing is sent to a model.");
+        egui::CollapsingHeader::new(if calendar_sync_providers::STORE_EDITION {"Calendars on this Mac"}else{"Calendars on this Mac · read only"}).default_open(true).show(ui, |ui| {
+            muted(ui, if calendar_sync_providers::STORE_EDITION {"Choose which calendars to show. Calendar remembers your choices on this Mac. Saving an appointment requires a separate confirmation."}else{"macOS asks for full access to let this reader see events. It reads only your selection and never changes a calendar. Nothing is sent to a model."});
             if ui.add_enabled(!worker.pending.contains_key(&Job::DeviceCalendars),
                 egui::Button::new(if self.device.names.is_empty() { "Choose calendars…" } else { "Refresh calendar list" })).clicked() {
                 worker.start(ui.ctx(), Job::DeviceCalendars, "Reading calendar names", words(&["mac", "list"]), None);
@@ -635,14 +749,21 @@ impl Agenda {
                     }
                 }
             });
-            if worker.client.as_ref().is_ok_and(|c|c.data_dir.is_none()){
+            if !calendar_sync_providers::STORE_EDITION && worker.client.as_ref().is_ok_and(|c|c.data_dir.is_none()){
                 ui.checkbox(&mut self.device.pending_match,"Group Busy blocks using local sync records");
                 muted(ui,"Matches the source and destination identifiers from this Mac. Uncertain matches stay visible. No event is changed.");
             }
             if view::primary(ui, "View and compare selected calendars", !self.device.chosen.is_empty()) {
+                let selection:Vec<_> = self.device.chosen.iter().cloned().collect();
+                if !self.remember_device(&selection){return;}
                 self.switch(false);
                 self.device.match_local = self.device.pending_match;
-                self.device_keys = self.device.chosen.iter().cloned().collect();
+                self.device_keys = selection;
+                self.nav.tools=false;
+            }
+            if calendar_sync_providers::STORE_EDITION && !self.device_keys.is_empty() && ui.button("Forget this selection").clicked() && self.remember_device(&[]) {
+                self.device.chosen.clear();
+                self.switch(false);
             }
         });
     }

@@ -25,15 +25,21 @@ impl Vault {
         }
         const ERROR: &str =
             "Cannot unlock offline storage. Check the operating system’s credential vault.";
-        let dirs = directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
-            .ok_or(ERROR)?;
+        let dirs = calendar_sync_providers::profile_dirs().ok_or(ERROR)?;
         let root = dirs.data_local_dir().join("offline-v1").join(scope);
         fs::create_dir_all(&root).map_err(|_| STORE)?;
         if root.is_symlink() {
             return Err(STORE);
         }
-        let entry = keyring::Entry::new("org.synthesiswork.CalendarSync.offline", scope)
-            .map_err(|_| ERROR)?;
+        let entry = keyring::Entry::new(
+            if calendar_sync_providers::STORE_EDITION {
+                "org.synthesiswork.SynthesisCalendar.mac.offline"
+            } else {
+                "org.synthesiswork.CalendarSync.offline"
+            },
+            scope,
+        )
+        .map_err(|_| ERROR)?;
         let secret = match entry.get_secret() {
             Ok(v) if v.len() == 32 => Zeroizing::new(v),
             Err(keyring::Error::NoEntry)
@@ -141,7 +147,7 @@ impl Preferences {
             return None;
         }
         Some(
-            directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")?
+            calendar_sync_providers::profile_dirs()?
                 .config_dir()
                 .join("display-v1.json"),
         )
@@ -177,7 +183,10 @@ impl Preferences {
     }
 }
 
+#[path = "reminders.rs"]
+mod reminders;
 pub(super) struct Daily {
+    reminders: reminders::Feed,
     contrast: bool,
     zoom: u32,
     pub checked: Option<i64>,
@@ -203,6 +212,7 @@ impl Default for Daily {
             work: [8, 18],
             quiet: [22, 7],
             minutes: 0,
+            reminders: Default::default(),
             dismissed: BTreeMap::new(),
             checked: None,
             offline: false,
@@ -257,7 +267,7 @@ impl Daily {
             self.problem = Some("Could not save display settings. Check this device’s storage.");
         }
     }
-    pub fn bind(&mut self, page: &Page, paired: bool, devices: &[String]) {
+    fn profile_for(page: &Page, paired: bool, devices: &[String]) -> Option<String> {
         use ring::digest::{SHA256, digest};
         let mut keys = if paired {
             page.owner_accounts.clone()
@@ -267,14 +277,17 @@ impl Daily {
             page.calendars.keys().cloned().collect()
         };
         keys.sort();
-        let profile = (!keys.is_empty() && keys.iter().all(|k| !k.is_empty())).then(|| {
+        (!keys.is_empty() && keys.iter().all(|k| !k.is_empty())).then(|| {
             let bytes = Zeroizing::new(json!([paired, !devices.is_empty(), keys]).to_string());
             digest(&SHA256, bytes.as_bytes())
                 .as_ref()
                 .iter()
                 .map(|v| format!("{v:02x}"))
                 .collect::<String>()
-        });
+        })
+    }
+    pub fn bind(&mut self, page: &Page, paired: bool, devices: &[String]) {
+        let profile = Self::profile_for(page, paired, devices);
         if profile != self.profile {
             if self.profile.is_some() {
                 *self = Self {
@@ -360,71 +373,8 @@ impl Daily {
         self.vault = Some(vault);
         Ok(())
     }
-    fn due(&self, event: &Event, now: DateTime<Tz>) -> bool {
-        let [a, b] = self.quiet;
-        let h = now.hour();
-        let quiet = if a > b {
-            h >= a || h < b
-        } else {
-            (a..b).contains(&h)
-        };
-        if self.minutes == 0
-            || quiet
-            || event.all_day
-            || event.standalone_copy
-            || event.response.as_deref() == Some("declined")
-            || needs_review(&event.review)
-        {
-            return false;
-        }
-        let Some(at) = zones::instant(&event.start, now.timezone()) else {
-            return false;
-        };
-        let secs = (at - now).num_seconds();
-        (0..=self.minutes * 60).contains(&secs)
-    }
-    pub fn remind(&mut self, ui: &mut Ui, page: &Page, now: DateTime<Tz>) {
-        let mut shown = std::collections::BTreeSet::new();
-        for event in &page.items {
-            if !self.due(event, now) {
-                continue;
-            }
-            let key = (
-                event.calendar.clone(),
-                event.id.clone(),
-                event.start.clone(),
-            );
-            if !shown.insert(key.clone())
-                || self
-                    .dismissed
-                    .get(&key)
-                    .is_some_and(|t| *t > now.timestamp())
-            {
-                continue;
-            }
-            ui.push_id(&key, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!(
-                        "{} · {}",
-                        zones::instant(&event.start, now.timezone())
-                            .unwrap()
-                            .format("%-I:%M %p"),
-                        event.title
-                    ));
-                    if let Some(url) = &event.video {
-                        calendar_ui::open(ui, "Join", url, true);
-                    }
-                    for (label, until) in [
-                        ("Snooze 5 min", now.timestamp() + 300),
-                        ("Dismiss", i64::MAX),
-                    ] {
-                        if ui.small_button(label).clicked() {
-                            self.dismissed.insert(key.clone(), until);
-                        }
-                    }
-                });
-            });
-        }
+    pub(super) fn invalidate_reminders(&mut self) {
+        self.reminders = Default::default();
     }
 }
 impl Agenda {
@@ -465,11 +415,11 @@ impl Agenda {
                 ui.strong("Display");
                 ui.checkbox(&mut daily.contrast,"Higher contrast");
                 ui.add(egui::Slider::new(&mut daily.zoom,90..=180).step_by(5.).suffix("%").text("Zoom"));
-                muted(ui,"D Day · W Week · M Month · A Agenda · T Today · R Review selected event · ← → Navigate");
+                muted(ui,"D Day · W Week · M Month · A Agenda · T Today · R Review selection · Shift+R All reviews · I Invitations · Esc Back · ← → Navigate");
                 ui.separator();
-                ui.label("In-app reminders for events in this view");
+                ui.label("In-app reminders across all dates");
                 ui.add(egui::Slider::new(&mut daily.minutes,0..=60).text("min before · 0 off"));
-                muted(ui,"Reminders appear while this view is open. Leave off if your provider already alerts you. Provider settings stay unchanged.");
+                muted(ui,"Reminders work across views while the app is open and online. Set to zero if another app already alerts you. Your provider settings stay unchanged.");
                 for (name,hours) in [("Quiet hours",&mut daily.quiet),("Working hours",&mut daily.work)]{
                     ui.horizontal(|ui|{
                         ui.label(name);
@@ -506,6 +456,7 @@ impl Agenda {
                     daily.snapshot = Some((saved.anchor, saved.mode, saved.zone));
                     daily.checked = Some(saved.checked);
                     daily.offline = true;
+                    daily.invalidate_reminders();
                     daily.problem = None;
                     self.page = saved.page;
                     self.anchor = saved.anchor;

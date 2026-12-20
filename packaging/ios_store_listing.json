@@ -1,0 +1,19 @@
+{
+  "name": "Synthesis Calendar",
+  "primary_language": "en-US",
+  "platform": "iOS",
+  "version": "1.0",
+  "build": "1",
+  "device_families": [
+    "iPhone",
+    "iPad"
+  ],
+  "category": "Productivity",
+  "price": "Free",
+  "release": "MANUAL",
+  "support_url": "https://github.com/synthesisengineering/synthesis-calendar-sync/blob/docs/mac-app-store/docs/mac-support.md#iphone-and-ipad",
+  "privacy_url": "https://github.com/synthesisengineering/synthesis-calendar-sync/blob/docs/mac-app-store/docs/mac-privacy.md",
+  "keywords": "schedule,planner,agenda,meetings,availability,organizer,events,shortcuts,appointments",
+  "description": "See your work and personal calendars together. Tap the clock to find an open hour or see where you are in the day. Overlapping appointments sit side by side. On a wider screen, keep your schedule in view while you read the details of a meeting.\n\nFind an appointment\nSwitch between Day, Week, Month and Agenda. Search by event, calendar or organizer. Open an event to see the location, notes and guest responses when your calendar provides them.\n\nCheck what’s keeping you busy\nSynthesis Calendar groups matching invitations and lets you link a reservation to its original event. Two appointments at the same time stay separate when the app can’t confirm a match. Review a hold on your device without changing your availability. The desktop app handles automatic blocking across calendars.\n\nMake a change\nChoose the calendars already set up on your iPhone or iPad. Start in read-only mode. When you enable editing, create appointments or edit eligible originals in Apple’s calendar editor.\n\nHear your day\nChoose which calendars and labels to include in the optional Read my Synthesis day action for Siri and Shortcuts. Preview the answer before turning it on.\n\nExplore an invented schedule without connecting a calendar. No Synthesis account is required.",
+  "review_notes": "No sign-in or desktop app is needed. Choose Explore invented calendars on the opening screen to use the app without Calendar access. Select the school band appointment to inspect its two linked reservations. Tap Done, try Month or tap the clock to see overlaps. On a wide iPad window, the schedule and timeline can appear side by side.\n\nFor editing, use a disposable writable calendar configured in Apple Calendar. Tap Use my calendars, allow full Calendar access and select that calendar. Tap + and enable editing. Cancel without saving or save an invented appointment without guests. Open a saved original to edit it. The invented example is read-only.\n\nThe optional My Agenda and Siri setting lets the owner approve labels and preview a summary. The Siri action requires device authentication. Review choices are local. This app does not create cross-calendar busy blocks. The desktop product handles that separately. Privacy policy and Calendar help are in Calendars and settings."
+}

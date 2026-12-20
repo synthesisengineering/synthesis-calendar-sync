@@ -67,6 +67,104 @@ fn busy_only_readers_skip_model_discovery_even_with_private_titles() -> Result<(
     );
     Ok(())
 }
+#[test]
+fn private_proposal_never_enters_viewer_projection_or_provider_data() -> Result<()> {
+    let route = route()?;
+    let (_, mut original, _) = calendar_sync_core::sample::source_events("normal")
+        .into_iter()
+        .next()
+        .unwrap();
+    original.title = "Family visit with a cousin".into();
+    original.notes = "Echo a private topic".into();
+    original.etag = Some("invented-revision".into());
+    let source = [original];
+    let changes = reconcile(
+        &route,
+        &Audience::Unknown,
+        &source,
+        &[],
+        &BTreeMap::new(),
+        &window(),
+        |_| Decision::unknown("Uncertain classification"),
+    )?;
+    assert_eq!(changes.len(), 1);
+    let prior = serde_json::to_value(&changes[0].mirror)?;
+    let rows =
+        owner_suggestion::owner_rows(&route, &changes, &source, Some(&mut Model::discover()?));
+    assert_eq!(rows[0].title, "Busy");
+    assert!(rows[0].status.contains("Family commitment"));
+    assert_eq!(
+        rows[0].correction_version,
+        route.correction_version(&source[0])
+    );
+    assert!(!serde_json::to_string(&rows)?.contains("cousin"));
+    assert!(!serde_json::to_string(&rows)?.contains("invented-revision"));
+    for viewer in [Viewer::Availability, Viewer::Titles] {
+        let text = viewer_projection(&changes, viewer).to_string();
+        assert!(text.contains("Busy"));
+        for excluded in [
+            "Family",
+            "cousin",
+            "private topic",
+            "suggestion",
+            "revision",
+            "source_ref",
+        ] {
+            assert!(!text.contains(excluded));
+        }
+    }
+    assert_eq!(prior, serde_json::to_value(&changes[0].mirror)?);
+    assert_eq!(
+        owner_suggestion::owner_rows(&route, &changes, &source, None)[0].status,
+        "Uncertain classification"
+    );
+    Ok(())
+}
+#[test]
+fn contextual_suggestion_requires_a_current_approved_correction() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(temp.path())?;
+    let mut route = route()?;
+    route.policy.guidance = true;
+    route.policy.book_over_focus = true;
+    route
+        .policy
+        .guidance_readers
+        .insert("desk@example.invalid".into());
+    let audience = Audience::Readers(vec!["desk@example.invalid".into()]);
+    let mut events = [calendar_sync_core::sample::source_events("normal")
+        .remove(0)
+        .1];
+    events[0].title = "Focus time for astronomy".into();
+    events[0].etag = Some("revision-one".into());
+    let mut model = None;
+    let plan = |r: &Route, e: &[Event], m: &mut Option<Model>| {
+        projection(&store, r, &audience, e, &[], &window(), m)
+    };
+    let proposals = plan(&route, &events, &mut model)?;
+    assert_eq!(proposals[0].mirror.title, "Busy");
+    let rows = owner_suggestion::owner_rows(&route, &proposals, &events, model.as_mut());
+    assert!(rows[0].status.contains("Focus time"));
+    assert!(
+        !viewer_projection(&proposals, Viewer::Titles)
+            .to_string()
+            .contains("Focus")
+    );
+    route.correct(
+        rows[0].source_ref.as_ref().unwrap(),
+        Some(Category::Focus),
+        rows[0].correction_version.as_deref(),
+    )?;
+    assert!(route.approved.is_none());
+    route.approved = Some(route.approval(&audience)?);
+    assert_eq!(
+        plan(&route, &events, &mut model)?[0].mirror.title,
+        "May book over"
+    );
+    events[0].etag = Some("revision-two".into());
+    assert_eq!(plan(&route, &events, &mut model)?[0].mirror.title, "Busy");
+    Ok(())
+}
 struct Interrupted {
     calls: Cell<usize>,
     guard: Option<Rc<dyn Fn() -> Result<()>>>,
@@ -95,6 +193,53 @@ impl Writer for Interrupted {
         Ok(())
     }
 }
+#[test]
+fn restored_receipt_requires_the_current_original_after_handoff() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = Store::open(temp.path())?;
+    let route = route()?;
+    db.save_route(&route)?;
+    let key = route.fragment_key("occurrence", 0);
+    let mut receipt = Tracked {
+        mirror: Mirror {
+            key: key.clone(),
+            span: calendar_sync_core::sample::source_events("normal")[0]
+                .1
+                .span
+                .clone(),
+            title: "Busy".into(),
+            mobile_link: None,
+        },
+        receipt: Receipt {
+            id: "destination".into(),
+            etag: "original".into(),
+        },
+    };
+    let missing = |now| db.missing_origin(&route.id, &key, now);
+    db.import_receipt(&route.id, &receipt, Some("before"))?;
+    assert_eq!(missing(0)?, None);
+    // An ID can change even without an edit to an existing destination.
+    db.import_receipt(&route.id, &receipt, Some("after"))?;
+    assert_eq!(missing(90)?, None);
+    db.import_receipt(&route.id, &receipt, Some("after"))?;
+    assert_eq!(missing(149)?, None);
+    assert_eq!(missing(150)?.as_deref(), Some("after"));
+    receipt.receipt.etag = "new".into();
+    db.import_receipt(&route.id, &receipt, Some("after"))?;
+    assert_eq!(missing(151)?, None);
+    assert_eq!(missing(211)?.as_deref(), Some("after"));
+    // A missing or invalid source must never reuse stale cancellation proof.
+    assert!(
+        db.import_receipt(&route.id, &receipt, Some("bad\nref"))
+            .is_err()
+    );
+    assert_eq!(db.source_remote(&route.id, &key)?.as_deref(), Some("after"));
+    db.import_receipt(&route.id, &receipt, None)?;
+    assert_eq!(missing(300)?, None);
+    assert_eq!(missing(500)?, None);
+    Ok(())
+}
+
 #[test]
 fn retry_after_partial_writes_keeps_saved_identity() -> Result<()> {
     let temp = tempfile::tempdir()?;

@@ -603,6 +603,17 @@ pub(super) fn month(
                     },
                     vec2(3., 2.),
                 );
+                ui.painter().rect_stroke(
+                    bounds,
+                    0.,
+                    Stroke::new(0.5_f32, EDGE),
+                    egui::StrokeKind::Inside,
+                );
+                // Keep the date, appointments and overflow control inside the same cell.
+                let row_height = 22.;
+                cell.spacing_mut().interact_size.y = row_height;
+                cell.spacing_mut().item_spacing.y = 2.;
+                cell.spacing_mut().button_padding = vec2(4., 1.);
                 let hits = on_date(*axis, events);
                 let caption = if d.day() == 1 {
                     d.format("%b %-d").to_string()
@@ -620,13 +631,25 @@ pub(super) fn month(
                 if button.clicked() {
                     action = Some(Action::Day(d));
                 }
-                let max = ((height - 31.) / 25.).floor() as usize;
+                let gap = cell.spacing().item_spacing.y;
+                let max = ((cell.available_height() + gap) / (row_height + gap))
+                    .floor()
+                    .max(1.) as usize;
                 for (j, s) in hits.iter().enumerate() {
                     if j + 1 == max && hits.len() > max {
-                        if cell
-                            .small_button(format!("+ {} more", hits.len() - j))
-                            .clicked()
-                        {
+                        let remaining = hits.len() - j;
+                        let more = cell.small_button(format!("+ {remaining} more"));
+                        more.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!(
+                                    "Show {remaining} more events on {}",
+                                    d.format("%A, %B %-d, %Y")
+                                ),
+                            )
+                        });
+                        if more.clicked() {
                             action = Some(Action::Day(d));
                         }
                         break;
@@ -636,11 +659,11 @@ pub(super) fn month(
                     let time = if e.all_day {
                         "All day".into()
                     } else {
-                        axis.at(s.start).format("%H:%M").to_string()
+                        hm(axis.at(s.start))
                     };
                     let label = format!("{time}  {}", e.title);
                     let row = cell.add_sized(
-                        [width - 6., 21.],
+                        [cell.available_width(), row_height],
                         Button::new(RichText::new(&label).size(12.).color(fg))
                             .fill(bg)
                             .selected(selected == Some(&key(e)))
@@ -745,6 +768,49 @@ mod tests {
             });
         }
         assert!(matches!(action,Some(Action::Day(d)) if d==date));
+    }
+
+    #[test]
+    fn crowded_month_cell_opens_the_remaining_appointments() {
+        let date = example_date();
+        let (first, count) = month_range(date);
+        let dates: Vec<_> = (0..count)
+            .map(|i| Axis::new(first + Days::new(i), chrono_tz::UTC))
+            .collect();
+        let appointments: Vec<Event> = (0..7)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("sample-{i}"), "calendar": "Example", "title": format!("Rehearsal {i}"),
+                    "start": "2027-03-16", "end": "2027-03-17", "all_day": true
+                })).unwrap()
+            })
+            .collect();
+        let events: Vec<_> = appointments.iter().collect();
+        for (height, hidden) in [(560., 5), (890., 3)] {
+            let mut screen = Screen::new();
+            screen.frame(None, |ui, _| view::style(ui.ctx()));
+            let mut action = None;
+            let label = format!("Show {hidden} more events on Tuesday, March 16, 2027");
+            for click in [None, None, Some(label.as_str())] {
+                screen.frame(click, |ui, _| {
+                    let rect = Rect::from_min_size(ui.next_widget_position(), vec2(940., height));
+                    let mut calendar = ui.new_child(UiBuilder::new().max_rect(rect));
+                    action = month(
+                        &mut calendar,
+                        &dates,
+                        &events,
+                        &BTreeMap::new(),
+                        date,
+                        None,
+                        None,
+                    );
+                });
+            }
+            assert!(screen.has(&format!("Rehearsal {}", 6 - hidden)));
+            assert!(!screen.has(&format!("Rehearsal {}", 7 - hidden)));
+            assert!(matches!(action, Some(Action::Day(day)) if day == date));
+            assert!(screen.worker.pending.is_empty());
+        }
     }
 
     #[test]

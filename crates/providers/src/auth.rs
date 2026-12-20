@@ -1,3 +1,5 @@
+#[path = "guest_directory.rs"]
+pub mod guest_directory;
 use crate::http::{Api, Auth, client, send};
 use crate::vault::Vault;
 use crate::{Account, Provider, ProviderKind};
@@ -42,7 +44,11 @@ pub(super) fn calendar_vault(account: &Account) -> Result<Vault> {
         "Provide a local account identifier"
     );
     Ok(Vault {
-        service: "org.synthesiswork.calendar-sync",
+        service: if crate::STORE_EDITION {
+            "org.synthesiswork.SynthesisCalendar.mac.accounts"
+        } else {
+            "org.synthesiswork.calendar-sync"
+        },
         id: format!(
             "{:x}",
             Sha256::digest(format!("{:?}:{}", account.provider, account.id))
@@ -604,11 +610,17 @@ pub(super) fn browser_code(
         ("code_challenge", &challenge),
         ("code_challenge_method", "S256"),
     ]);
+    let guests = kind == ProviderKind::Google && guest_directory::is_google_guest_scope(scope);
     if kind == ProviderKind::Google {
+        let prompt = if guests {
+            "select_account consent"
+        } else {
+            "consent"
+        };
         url.query_pairs_mut()
-            .extend_pairs([("access_type", "offline"), ("prompt", "consent")]);
+            .extend_pairs([("access_type", "offline"), ("prompt", prompt)]);
     }
-    if scope == crate::google_coordination::DRIVE_FILE {
+    if guests || scope == crate::google_coordination::DRIVE_FILE {
         url.query_pairs_mut()
             .append_pair("include_granted_scopes", "false");
     }

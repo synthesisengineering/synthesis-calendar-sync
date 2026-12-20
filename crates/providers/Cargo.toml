@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "Google Calendar, Microsoft Graph and iCloud CalDAV adapters for Synthesis Calendar Sync"
 
 [features]
+mac-app-store = []
 disposable-providers = []
 google-coordination-pilot = []
 
@@ -14,6 +15,7 @@ anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
+directories = "6"
 ical = { version = "0.11", default-features = false, features = ["ical"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
@@ -24,6 +26,9 @@ sha2 = "0.10"
 url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
 windows-zones = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", features = ["apple-native"] }

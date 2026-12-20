@@ -3,6 +3,158 @@ use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText, Ui};
 use serde_json::Value;
 
+// Status replies contain both account configuration and time-limited evidence.
+// Keep the configuration for the open agenda. Never treat a failed read or a
+// refresh attempt as new evidence, even before the first poll after sleep.
+#[derive(Default)]
+pub struct Reading {
+    read_at: Option<i64>,
+    until: Option<i64>,
+    pub problem: Option<&'static str>,
+}
+
+const INCOMPLETE: &str = "The sync report is incomplete. Refresh health to read it again.";
+const EXPIRED: &str = "The last sync report has expired. Refresh health to check again.";
+
+impl Reading {
+    pub fn receive(&mut self, result: Result<Value, String>, now: i64) -> Result<Value, String> {
+        let status = result.inspect_err(|_| {
+            self.problem = Some("Couldn’t read the sync report. Refresh health to try again.");
+        })?;
+        if !["accounts", "routes", "local_workers"].iter().all(|key| {
+            status[*key]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(Value::is_object))
+        }) {
+            self.problem = Some(INCOMPLETE);
+            return Err(INCOMPLETE.into());
+        }
+        let deadline = match deadline(&status, now) {
+            Ok(d) => d,
+            Err(reason) => {
+                self.problem = Some(reason);
+                return Err(reason.into());
+            }
+        };
+        self.read_at = Some(now);
+        self.until = deadline;
+        self.problem = None;
+        self.expire(now);
+        Ok(status)
+    }
+
+    pub fn expire(&mut self, now: i64) {
+        if self.problem.is_none()
+            && (self.read_at.is_some_and(|at| now < at) || self.until.is_some_and(|end| now >= end))
+        {
+            self.problem = Some(EXPIRED);
+        }
+    }
+
+    pub fn evidence<'a>(&self, status: &'a Value) -> &'a Value {
+        if self.problem.is_some() {
+            &Value::Null
+        } else {
+            status
+        }
+    }
+
+    pub fn summary(&self, status: &Value) -> String {
+        self.problem.map_or_else(|| summary(status), str::to_owned)
+    }
+
+    pub fn show_problem(&self, ui: &mut Ui, status: &Value) -> bool {
+        let Some(reason) = self.problem else {
+            return false;
+        };
+        card().show(ui, |ui| {
+            ui.strong("Coverage unconfirmed");
+            ui.label(reason);
+            if let Some(previous) = paired(status).filter(|p| p["checked_at"].is_string()) {
+                muted(
+                    ui,
+                    format!(
+                        "Last known primary check · {}",
+                        when(&previous["checked_at"])
+                    ),
+                );
+            }
+            if let Some(at) = self.read_at.and_then(|t| DateTime::from_timestamp(t, 0)) {
+                muted(
+                    ui,
+                    format!("Last report read · {}", view::local_stamp(&at.to_rfc3339())),
+                );
+            }
+            muted(
+                ui,
+                "Your calendar stays open. Refreshing reads reports without running sync.",
+            );
+        });
+        true
+    }
+}
+
+// Match the worker's 15-minute freshness window, bounded by the primary
+// lease. Rereading the same report must never extend that window.
+fn deadline(status: &Value, now: i64) -> Result<Option<i64>, &'static str> {
+    let mut until = None::<i64>;
+    let fresh_until = |stamp: &Value| {
+        let at = DateTime::parse_from_rfc3339(stamp.as_str().ok_or(INCOMPLETE)?)
+            .map_err(|_| INCOMPLETE)?
+            .timestamp();
+        if at > now {
+            return Err(
+                "The sync report is ahead of this computer. Check the clocks and refresh health.",
+            );
+        }
+        Ok(at + 900)
+    };
+    let jobs = list(status, "local_workers");
+    for job in jobs {
+        let state = job["state"].as_str().ok_or(INCOMPLETE)?;
+        // A failed, paused or stale report has its own remedy. Never replace it
+        // with a generic timeout just because the retained timestamps are old.
+        if !matches!(state, "current" | "standby_attention" | "review") {
+            continue;
+        }
+        let mut end = fresh_until(&job["checked_at"])?;
+        if field(job, "kind") == "paired" && state == "current" {
+            let devices = list(job, "devices");
+            let routes = job["routes"].as_array().ok_or(INCOMPLETE)?;
+            if jobs.len() != 1
+                || devices.len() != 2
+                || !matches!(job["primary"].as_str(), Some("Home" | "Travel"))
+                || !devices
+                    .iter()
+                    .all(|d| matches!(d["name"].as_str(), Some("Home" | "Travel")))
+                || !devices.iter().any(|d| {
+                    d["state"] == "primary"
+                        && d["name"] == job["primary"]
+                        && d["at"] == job["checked_at"]
+                })
+                || !devices
+                    .iter()
+                    .any(|d| d["state"] == "standby" && d["name"] != job["primary"])
+                || job["directions"].as_u64() != Some(routes.len() as u64)
+                || job["healthy"] != job["directions"]
+                || job["missing"] != 0
+                || job["duplicates"] != 0
+                || routes.iter().any(|route| route["state"] != "current")
+            {
+                return Err(INCOMPLETE);
+            }
+            let lease =
+                DateTime::parse_from_rfc3339(field(job, "expires")).map_err(|_| INCOMPLETE)?;
+            end = end.min(lease.timestamp());
+            for mac in devices {
+                end = end.min(fresh_until(&mac["at"])?);
+            }
+        }
+        until = Some(until.map_or(end, |prior| prior.min(end)));
+    }
+    Ok(until)
+}
+
 fn worker_state(row: &Value) -> (&'static str, &'static str) {
     match field(row, "state") {
         "current" => ("Last check passed", ""),

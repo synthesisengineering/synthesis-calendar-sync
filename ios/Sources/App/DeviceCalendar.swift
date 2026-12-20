@@ -6,10 +6,11 @@ import SwiftUI
 #endif
 
 @MainActor final class DeviceCalendar: ObservableObject {
-  enum Mode { case sample, device }
-  @Published var mode: Mode = .sample
+  @Published var mode: CalendarMode = .setup
+  @Published private(set) var reconnecting = false
+  private var lastActive = Date()
   @Published var entries: [CalendarEntry] = []
-  @Published var date = InventedCalendar.date(16, 12)
+  @Published var date = Date()
   @Published var selected = Set<String>()
   @Published var available: [String: String] = [:]
   @Published var message: String?
@@ -19,6 +20,17 @@ import SwiftUI
   @Published private(set) var scopes: [String: String] = [:]
   @Published private(set) var lastRefresh: Date?
   @Published private(set) var missing = 0
+  @Published private(set) var writable = Set<String>()
+  var writableSelection: Set<String> {
+    guard mode == .device else { return [] }
+    return selected.intersection(writable).subtracting(outputs)
+  }
+  var destinations: [String] {
+    guard !observing else { return [] }
+    return writableSelection.sorted {
+      (available[$0] ?? "", $0) < (available[$1] ?? "", $1)
+    }
+  }
   private var reviews: [String: OwnerReview]
   @Published private(set) var observing: Bool
   let store = EKEventStore()
@@ -30,12 +42,6 @@ import SwiftUI
     reviews = OwnerPreferences.reviews(in: defaults)
     voice = OwnerPreferences.voice(in: defaults)
     outputs = OwnerPreferences.outputs(in: defaults)
-    if defaults.bool(forKey: "use-device-calendars"),
-      EKEventStore.authorizationStatus(for: .event) == .fullAccess
-    {
-      mode = .device
-      date = Date()
-    }
     refresh()
   }
   func setObservation(_ enabled: Bool) {
@@ -50,8 +56,12 @@ import SwiftUI
   }
   private var preferenceKey: String { mode == .sample ? "sample-calendars" : "device-calendars" }
   func setCalendar(_ id: String, included: Bool) {
-    if included { selected.insert(id) } else { selected.remove(id) }
-    defaults.set(Array(selected), forKey: preferenceKey)
+    guard available[id] != nil else { return }
+    // A calendar temporarily absent from EventKit should still be selected when it returns.
+    var requested = Set(defaults.stringArray(forKey: preferenceKey) ?? Array(selected))
+    if included { requested.insert(id) } else { requested.remove(id) }
+    selected = requested.intersection(available.keys)
+    defaults.set(requested.sorted(), forKey: preferenceKey)
     if mode == .device {
       if !included && voice.choices[id] != nil { setVoice(AgendaPolicy()) }
       refresh()
@@ -70,10 +80,15 @@ import SwiftUI
     } catch { message = error.localizedDescription }
   }
   func sample() {
+    setVoice(AgendaPolicy())
     mode = .sample
     date = InventedCalendar.date(16, 12)
-    defaults.set(false, forKey: "use-device-calendars")
-    setVoice(AgendaPolicy())
+    refresh()
+  }
+  func resume(now: Date = Date()) {
+    let next = mode.resuming(date, since: lastActive, now: now, clock: clock)
+    lastActive = now
+    if next != date { date = next }
     refresh()
   }
   func refresh() {
@@ -83,6 +98,7 @@ import SwiftUI
     originals = [:]
     lastRefresh = nil
     missing = 0
+    writable = []
     if mode == .sample {
       entries = InventedCalendar.entries()
       available = Dictionary(
@@ -91,19 +107,25 @@ import SwiftUI
         .intersection(available.keys)
       return
     }
-    guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+    let optedIn = defaults.bool(forKey: "use-device-calendars")
+    let allowed = EKEventStore.authorizationStatus(for: .event) == .fullAccess
+    mode = CalendarMode.launch(optedIn: optedIn, allowed: allowed)
+    reconnecting = optedIn && !allowed
+    guard mode == .device else {
       available = [:]
       selected = []
-      setVoice(AgendaPolicy())
-      message = "Calendar access is off. You can enable it in Settings."
+      if reconnecting { setVoice(AgendaPolicy()) }
       return
     }
-    guard let week = clock.dateInterval(of: .weekOfYear, for: date) else { return }
-    let end = clock.date(byAdding: .day, value: 7, to: week.end) ?? week.end
+    guard let range = DaySchedule.readRange(containing: date, clock: clock) else {
+      missing = 1
+      return
+    }
     let calendars = store.calendars(for: .event).filter { $0.source != nil }
     available = Dictionary(
       calendars.map { ($0.calendarIdentifier, $0.source.title + " · " + $0.title) },
       uniquingKeysWith: { a, _ in a })
+    writable = Set(calendars.filter(\.allowsContentModifications).map(\.calendarIdentifier))
     scopes = Dictionary(
       calendars.map { ($0.calendarIdentifier, DeviceRows.scope($0)) },
       uniquingKeysWith: { _, _ in "" })
@@ -117,7 +139,7 @@ import SwiftUI
     }
     let data = DeviceRows.read(
       store, calendars: calendars.filter { selected.contains($0.calendarIdentifier) },
-      range: DateInterval(start: week.start, end: end), outputs: outputs)
+      range: range, outputs: outputs)
     missing = requested.subtracting(selected).count + data.invalid
     originals = data.items
     let (items, resolved) = OwnerPreferences.choices(
@@ -180,11 +202,33 @@ import SwiftUI
     record(OwnerReview(.link, entry: copy, source: original), for: copy)
   }
   func unlink(_ copy: CalendarEntry) { record(nil, for: copy) }
+  /// Only the system editor can commit this new event. No default account
+  /// fallback is safe when a selected destination has gone away.
+  func draft(in id: String, now: Date = Date()) -> EKEvent? {
+    guard destinations.contains(id), EKEventStore.authorizationStatus(for: .event) == .fullAccess,
+      let calendar = store.calendar(withIdentifier: id), calendar.allowsContentModifications,
+      let scope = scopes[id], !scope.isEmpty, scope == DeviceRows.scope(calendar),
+      let interval = DaySchedule.draftInterval(day: date, now: now, clock: clock)
+    else { return nil }
+    let event = EKEvent(eventStore: store)
+    event.calendar = calendar
+    event.startDate = interval.start
+    event.endDate = interval.end
+    return event
+  }
+
+  func details(_ row: CalendarEntry) -> EKEvent? {
+    guard mode == .device, selected.contains(row.calendarID), row.canOwn,
+      EKEventStore.authorizationStatus(for: .event) == .fullAccess, entries.contains(row),
+      links[row.id] == nil, !outputs.contains(row.calendarID),
+      let event = originals[row.id], DeviceRows.entry(event)?.version == row.version
+    else { return nil }
+    return event
+  }
+
   func edit(_ row: CalendarEntry) -> EKEvent? {
-    guard !observing, mode == .device, EKEventStore.authorizationStatus(for: .event) == .fullAccess,
-      entries.contains(row), row.canEdit, links[row.id] == nil, !outputs.contains(row.calendarID),
-      let event = originals[row.id], event.calendar.allowsContentModifications,
-      DeviceRows.entry(event)?.version == row.version
+    guard !observing, row.canEdit, let event = details(row),
+      event.calendar.allowsContentModifications
     else { return nil }
     return event
   }

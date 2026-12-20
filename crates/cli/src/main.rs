@@ -295,6 +295,9 @@ enum Routes {
         route: String,
         source_ref: String,
         category: String,
+        /// Bind this correction to the current occurrence from the owner preview.
+        #[arg(long)]
+        revision: Option<String>,
     },
     /// Exclude a legacy block by its preview reference, or restore it with --undo.
     Exclude {
@@ -523,17 +526,15 @@ fn config(s: &Store, command: Routes) -> Result<Value> {
             route,
             source_ref,
             category,
+            revision,
         } => {
             let source_ref = source_ref.to_ascii_lowercase();
             valid_source_ref(&source_ref)?;
             let mut r = s.route(&route)?;
-            if category == "clear" {
-                r.overrides.remove(&source_ref);
-            } else {
-                r.overrides
-                    .insert(source_ref, category.parse::<Category>()?);
-            }
-            r.approved = None;
+            let choice = (category != "clear")
+                .then(|| category.parse::<Category>())
+                .transpose()?;
+            r.correct(&source_ref, choice, revision.as_deref())?;
             r
         }
         Routes::Exclude {
@@ -593,6 +594,43 @@ fn valid_source_ref(value: &str) -> Result<()> {
 }
 
 fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
+    if calendar_sync_providers::STORE_EDITION {
+        if matches!(
+            &command,
+            Command::Service {
+                command: service::ServiceCommand::Install { dry_run: true }
+            }
+        ) {
+            return Ok(
+                json!({"dry_run":true,"service":"SMAppService.mainAppService","interval":300,"active_while_open":true,"requires_consent":true}),
+            );
+        }
+        ensure!(
+            !matches!(&command, Command::Service { .. } | Command::Watch { .. }),
+            "Use Calendar’s built-in startup controls on this Mac."
+        );
+        ensure!(
+            !matches!(
+                &command,
+                Command::Pilot { .. } | Command::Coordination { .. }
+            ),
+            "Paired workers are unavailable in the App Store app."
+        );
+        #[cfg(target_os = "macos")]
+        ensure!(
+            !matches!(
+                &command,
+                Command::PairedSettings { .. }
+                    | Command::Mac {
+                        action: mac::Action::Compare {
+                            match_local_blocks: true,
+                            ..
+                        }
+                    }
+            ),
+            "This operation requires a separate private installation."
+        );
+    }
     match command {
         #[cfg(target_os = "macos")]
         Command::Mac { action } => {
@@ -640,12 +678,10 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
                 if fresh {
                     let profile = match dir.as_ref() {
                         Some(path) => path.to_path_buf(),
-                        None => {
-                            directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
-                                .context("Could not locate the user data directory")?
-                                .data_local_dir()
-                                .to_path_buf()
-                        }
+                        None => calendar_sync_providers::profile_dirs()
+                            .context("Could not locate the user data directory")?
+                            .data_local_dir()
+                            .to_path_buf(),
                     };
                     calendar_sync_core::model::Model::profile(&profile)?;
                 }
@@ -686,11 +722,13 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
             || dir.is_some(),
         "Use --data-dir with a dedicated physical pilot profile"
     );
-    let native_profile =
-        cfg!(target_os = "macos") && dir.is_none() && BUILD_MODE == BuildMode::Standard;
+    let native_profile = cfg!(target_os = "macos")
+        && !calendar_sync_providers::STORE_EDITION
+        && dir.is_none()
+        && BUILD_MODE == BuildMode::Standard;
     let dir = match dir {
         Some(d) => d,
-        None => directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
+        None => calendar_sync_providers::profile_dirs()
             .context("Could not locate the user data directory")?
             .data_local_dir()
             .to_path_buf(),
@@ -742,7 +780,9 @@ fn run(command: Command, dir: Option<PathBuf>) -> Result<Value> {
         Command::Migration { action } => migration::run(&s, action),
         Command::Status => {
             #[cfg(target_os = "macos")]
-            let local = if native_profile {
+            let local = if calendar_sync_providers::STORE_EDITION {
+                Vec::new()
+            } else if native_profile {
                 local_workers::reports(&dir, chrono::Utc::now().timestamp())
             } else if BUILD_MODE == BuildMode::Standard {
                 // An explicit profile can supply its own isolated pair. Never
@@ -1019,6 +1059,14 @@ fn print_human(value: &Value) {
     }
 }
 fn main() {
+    if cfg!(feature = "mac-app-store")
+        && std::env::args_os()
+            .skip(1)
+            .eq([std::ffi::OsString::from("--store-identity")])
+    {
+        println!("{}", calendar_sync_providers::APP_ID);
+        return;
+    }
     let cli = Cli::parse();
     match run(cli.command, cli.data_dir) {
         Ok(value) => {

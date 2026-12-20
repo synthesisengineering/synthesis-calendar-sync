@@ -101,7 +101,11 @@ struct Grant {
 fn vault(id: &str) -> Result<Vault> {
     ensure!(valid_setup(id), "Invalid local coordination vault identity");
     Ok(Vault {
-        service: "org.synthesiswork.calendar-sync.google-coordination",
+        service: if crate::STORE_EDITION {
+            "org.synthesiswork.SynthesisCalendar.mac.coordination"
+        } else {
+            "org.synthesiswork.calendar-sync.google-coordination"
+        },
         id: id.into(),
     })
 }

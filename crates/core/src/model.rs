@@ -1,6 +1,7 @@
 //! Offline, opt-out, title-only classification. The prototypes are original
 //! invented examples released here under Apache-2.0 alongside the runtime.
 //! Neither an ownership decision nor a calendar grant can come from this API.
+pub mod activity;
 pub mod language;
 mod legacy;
 mod local;
@@ -12,7 +13,7 @@ use language::Selection;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -115,14 +116,32 @@ impl Model {
         None
     }
     pub fn classify(&mut self, event: &Event) -> Decision {
+        self.classify_title(&event.title)
+    }
+    /// Contextual matches are for the owner's private preview. Even on a
+    /// guidance-enabled route, they require an explicit versioned correction.
+    pub fn for_projection(&mut self, event: &Event) -> Decision {
+        let decision = self.classify(event);
+        if matches!(self.name.as_deref(), Some(NAME | language::BUNDLED))
+            && decision.category != Category::Unknown
+            && activity::evidence(&event.title)
+                .ok()
+                .flatten()
+                .map(|v| v.literal)
+                != Some(decision.category)
+        {
+            return Decision::unknown("Uncertain classification");
+        }
+        decision
+    }
+    pub fn classify_title(&mut self, title: &str) -> Decision {
         if self.digest.is_none() {
             return Decision::unknown("Local model unavailable");
         }
-        let key = fingerprint(&["calendar-lite-v1", &event.title]);
+        let key = fingerprint(&["calendar-lite-v1", title]);
         if let Some(value) = self.cache.get(&key) {
             return value.clone();
         }
-        let title = &event.title;
         let category = if title.len() > 512 || title.chars().any(char::is_control) {
             Ok(Category::Unknown)
         } else if let Some(provider) = &self.language {
@@ -231,50 +250,10 @@ fn run_child(mut process: Command, input: &[u8], timeout: Duration) -> Result<Ve
     Ok(response.stdout)
 }
 
-/// A nearest-neighbor classifier over binary word vectors. Abstain on
-/// contradictory, mixed, or novel content. Preserve combining marks.
+/// Retrieve activity features from the signed vocabulary. Additional
+/// context can inform the owner's preview, never a new destination title.
 pub fn infer(title: &str) -> Result<Category> {
-    verify(EXAMPLES)?;
-    if title.len() > 512 || title.chars().any(char::is_control) {
-        return Ok(Category::Unknown);
-    }
-    let words = |s: &str| {
-        s.split(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || matches!(c, '–' | '—'))
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect::<BTreeSet<_>>()
-    };
-    let input = words(title);
-    if input.len() < 2 || input.len() > 8 {
-        return Ok(Category::Unknown);
-    }
-    let mut scores = [0f64; 4];
-    let labels = [
-        Category::Family,
-        Category::Flexible,
-        Category::Focus,
-        Category::Firm,
-    ];
-    for row in std::str::from_utf8(EXAMPLES)?.lines() {
-        let (label, example) = row.split_once('\t').context("Invalid model")?;
-        let class = labels
-            .iter()
-            .position(|c| Some(*c) == label.parse().ok())
-            .context("Invalid class")?;
-        let prototype = words(example);
-        let common = input.intersection(&prototype).count();
-        if common >= 2 && input.is_subset(&prototype) {
-            scores[class] =
-                scores[class].max(common as f64 / ((input.len() * prototype.len()) as f64).sqrt());
-        }
-    }
-    let mut rank = [0, 1, 2, 3];
-    rank.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
-    if scores[rank[0]] >= 0.85 && scores[rank[0]] - scores[rank[1]] >= 0.25 {
-        Ok(labels[rank[0]])
-    } else {
-        Ok(Category::Unknown)
-    }
+    Ok(activity::evidence(title)?.map_or(Category::Unknown, |v| v.best()))
 }
 
 #[cfg(test)]
@@ -287,6 +266,31 @@ mod tests {
         corrupt[0] ^= 1;
         assert!(verify(&corrupt).is_err());
         assert!(verify_manifest(b"untrusted replacement", EXAMPLES).is_err());
+    }
+    #[test]
+    fn descriptive_titles_are_private_and_signed_examples_still_work() {
+        let mut model = Model::discover().unwrap();
+        let mut event = crate::sample::source_events("normal").remove(0).1;
+        let mut errors = vec![];
+        for line in std::str::from_utf8(EXAMPLES)
+            .unwrap()
+            .lines()
+            .chain(include_str!("../tests/classifier.tsv").lines())
+        {
+            let (label, title) = line.split_once('\t').unwrap();
+            let expected = label.parse::<Category>().unwrap();
+            event.title = title.into();
+            let actual = model.classify(&event).category;
+            if expected != actual {
+                errors.push((title, expected, actual));
+            }
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+        event.title = "Focus time for drafting".into();
+        assert_eq!(model.classify(&event).category, Category::Focus);
+        assert_eq!(model.for_projection(&event).category, Category::Unknown);
+        event.title = "Focus time".into();
+        assert_eq!(model.for_projection(&event).category, Category::Focus);
     }
     #[test]
     fn invented_multilingual_titles_and_abstentions() {
@@ -309,6 +313,33 @@ mod tests {
             assert_eq!(infer(title).unwrap(), label, "{title}");
         }
     }
+    #[test]
+    fn activity_mentions_and_contextual_suggestions_do_not_change_destination_titles() {
+        use Category::*;
+        let mut model = Model::discover().unwrap();
+        let mut event = crate::sample::source_events("normal").remove(0).1;
+        for (title, expected) in [
+            ("Topic list for the family dinner campaign", Unknown),
+            ("Pricing review for Flexible Time software", Unknown),
+            ("Entwurf für die Fokuszeit", Unknown),
+            ("Présentation sur le dîner en famille", Unknown),
+            ("Notas sobre una cita flexible", Unknown),
+            ("Cita flexible sin autorización", Unknown),
+            ("Fija una cita para mañana", Unknown),
+            ("Cita fija mañana", Firm),
+            ("Trabajo individual sin interrupciones ni fecha", Unknown),
+            ("Abendessen mit der Familie am See", Family),
+            ("Travail de fond sur la maquette", Focus),
+            ("Trabajo individual sin interrupciones", Focus),
+            ("एकाग्रता का समय रिपोर्ट के लिए", Focus),
+            ("Cita inamovible de registro", Firm),
+        ] {
+            event.title = title.to_owned();
+            assert_eq!(model.classify(&event).category, expected, "{title}");
+            assert_eq!(model.for_projection(&event).category, Unknown, "{title}");
+        }
+    }
+
     #[test]
     fn notes_do_not_supply_model_input_and_links_do_not_claim_ownership() {
         let mut model = Model::discover().unwrap();

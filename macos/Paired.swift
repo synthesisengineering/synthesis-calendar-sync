@@ -41,6 +41,7 @@ private struct Output: Encodable {
     var receipts: [String: Receipt]
     var changes: [Work]
     var review, kept, covered, delayed: Int
+    var reviewItems: [ReviewItem]
     var busy: [[Int64]]
     var verified = false
 }
@@ -164,6 +165,7 @@ private func process(_ input: Input) throws -> Output {
     }
     return Output(destination: key, receipts: receipts, changes: plan.changes.map(Work.init),
                   review: plan.review, kept: plan.kept, covered: plan.covered, delayed: plan.missing,
+                  reviewItems: plan.reviewItems,
                   busy: x.targets.filter(\.busy).map { [$0.period.start, $0.period.end] },
                   verified: input.intent != nil)
 }

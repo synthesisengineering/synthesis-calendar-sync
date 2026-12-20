@@ -133,6 +133,7 @@ def macos(binary, out, staging, version, stem):
                 "LSMinimumSystemVersion": "13.0",
                 "NSHighResolutionCapable": True,
                 "NSPrincipalClass": "NSApplication",
+                "NSContactsUsageDescription": "Search names and email addresses in your Mac contacts to suggest guests. You choose whom to invite.",
                 "NSCalendarsFullAccessUsageDescription": "Compare busy times and view events on calendars you select. This device reader never changes calendar events.",
                 "NSCalendarsUsageDescription": "Read selected calendars to compare availability on this Mac.",
             },

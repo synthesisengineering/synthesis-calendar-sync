@@ -311,12 +311,23 @@ fn inspect(
         issued,
     })
 }
+// Keep the origin beside the destination proof, inside the same authenticated
+// record. Public projections, provider payloads and retirement receipts still
+// use Tracked alone. Old receipts with no origin need a fresh source sighting.
+#[derive(Serialize, serde::Deserialize)]
+struct SealedReceipt {
+    #[serde(flatten)]
+    tracked: Tracked,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_remote: Option<String>,
+}
 fn track(
     tx: &Transaction<'_>,
     cipher: &JournalCipher,
     route: &str,
     key: &str,
     result: Option<&Tracked>,
+    source_remote: Option<&str>,
 ) -> Result<()> {
     if let Some(t) = result {
         tx.execute("DELETE FROM tombstones WHERE key=?1", [key])?;
@@ -324,7 +335,11 @@ fn track(
             t.mirror.key == key && !t.receipt.id.is_empty() && !t.receipt.etag.is_empty(),
             "Invalid owned readback"
         );
-        tx.execute("INSERT INTO confirmed(key,route,body) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET body=excluded.body",params![key,route,seal(cipher,key,t)?])?;
+        let record = SealedReceipt {
+            tracked: t.clone(),
+            source_remote: source_remote.map(str::to_owned),
+        };
+        tx.execute("INSERT INTO confirmed(key,route,body) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET body=excluded.body",params![key,route,seal(cipher,key,&record)?])?;
     } else {
         tx.execute(
             "INSERT OR REPLACE INTO tombstones VALUES(?1,?2)",
@@ -424,10 +439,19 @@ fn settled_journal(tx: &Transaction<'_>, dir: Option<&Path>, route: &str) -> Res
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut confirmed = Vec::with_capacity(receipts.len());
+    let mut sources = std::collections::BTreeMap::new();
     if !receipts.is_empty() {
         let cipher = key(dir, tx)?;
         for (identity, body) in receipts {
-            confirmed.push(open(&cipher, &identity, body)?);
+            let record: SealedReceipt = open(&cipher, &identity, body)?;
+            ensure!(
+                record.tracked.mirror.key == identity,
+                "Mismatched mirror receipt"
+            );
+            if let Some(remote) = record.source_remote {
+                sources.insert(identity, remote);
+            }
+            confirmed.push(record.tracked);
         }
     }
     let removed = tx
@@ -436,6 +460,7 @@ fn settled_journal(tx: &Transaction<'_>, dir: Option<&Path>, route: &str) -> Res
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Journal {
         confirmed,
+        sources,
         removed,
         ..Journal::default()
     })
@@ -542,7 +567,7 @@ pub(super) fn apply(
             let keys = super::interrupted::owned(&route, &journal.confirmed, &evidence)?;
             for k in keys {
                 identity(&route.id, &k)?;
-                track(&tx, &cipher, &route.id, &k, None)?;
+                track(&tx, &cipher, &route.id, &k, None, None)?;
             }
             let empty = super::interrupted::empty();
             let policy = super::snapshot_digest(&empty)?;
@@ -850,6 +875,7 @@ pub(super) fn apply(
             fence,
             route,
             tracked,
+            source_remote,
         } => {
             validate(&s, &device, &fence, now)?;
             identity(&route, &tracked.mirror.key)?;
@@ -865,6 +891,7 @@ pub(super) fn apply(
                 &route,
                 &tracked.mirror.key,
                 Some(&tracked),
+                source_remote.as_deref(),
             )?;
             Value::Null
         }
@@ -886,7 +913,14 @@ pub(super) fn apply(
                 generation == s.generation,
                 "Only the issuing generation can finish this reservation"
             );
-            track(&tx, &cipher, &op.intent.route, &mirror, result.as_ref())?;
+            track(
+                &tx,
+                &cipher,
+                &op.intent.route,
+                &mirror,
+                result.as_ref(),
+                op.intent.source_remote.as_deref(),
+            )?;
             tx.execute("DELETE FROM pending WHERE key=?1", [mirror])?;
             Value::Null
         }
@@ -904,7 +938,14 @@ pub(super) fn apply(
                 op.issued && matches_proof(&op.intent, proof.as_ref(), replaced),
                 "Uncertain write: the provider has not proved the exact requested result; it will not be sent again"
             );
-            track(&tx, &cipher, &op.intent.route, &mirror, proof.as_ref())?;
+            track(
+                &tx,
+                &cipher,
+                &op.intent.route,
+                &mirror,
+                proof.as_ref(),
+                op.intent.source_remote.as_deref(),
+            )?;
             tx.execute("DELETE FROM pending WHERE key=?1", [mirror])?;
             Value::Null
         }

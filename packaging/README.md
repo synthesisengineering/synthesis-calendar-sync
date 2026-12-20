@@ -1,5 +1,15 @@
 # Installing Synthesis Calendar
 
+## Mac App Store distribution
+
+The Store target is a separate Apple silicon app for macOS 13 and later. It runs from its own sandbox and uses the calendars selected in Accounts. See [Store support](../docs/mac-support.md) and [privacy](../docs/mac-privacy.md). The signed direct app and its private workers do not participate in the Store build. Do not run an overlapping direction in two apps.
+
+Build the desktop and command together with Cargo's `mac-app-store` feature, the lockfile and release optimizations. Omit publisher OAuth environment variables. Prepare the pinned model in the release directory as described below. Use `mac_store.py prepare` with a fresh output directory under `dist` and the next numeric build. It compiles the two Swift helpers, signs a test copy inside out, verifies the effective entitlements and runs the packaged sample in a disposable profile. Review the four native screenshots and the [listing metadata](mac_store_listing.json) together.
+
+Use `mac_store.py sign` on the same checked directory and fingerprint. Supply a new distribution directory, team ID, the Mac App Store profile and the Mac App Distribution and Mac Installer Distribution certificate fingerprints. The private keys stay in the signing Mac’s Keychain. The script compares the restored installer payload with the signed bundle. Keep the package digest with the processing receipt. Submit only after the app information, pricing, availability, help, privacy and export questions have been verified in App Store Connect. Select manual release.
+
+## Direct downloads
+
 Each native package contains the desktop app and the `synthesis-calendar-sync` command. Open the app to explore the invented calendar. In **Assistant view**, compare the exact titles displayed on each sample destination. Connecting an account and enabling a route are separate actions.
 
 | Platform | Install | Remove |

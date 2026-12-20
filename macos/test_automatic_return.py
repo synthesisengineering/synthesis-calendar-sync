@@ -364,6 +364,59 @@ class Scheduled(unittest.TestCase):
             self.assertFalse(report["items"])
         self.assertFalse(self.actions)
 
+    def test_icloud_cases_require_complete_evidence_and_reopen_on_change(self):
+        row = event("apple-source", 340, 370)
+        self.calendars[0].items[row["id"]] = row
+        address = mesh.load(self.roots["home"] / "local.json")["accounts"][0]
+        source_key = paired.original_key(address, row["id"])
+        start = g.timestamp(row["start"]["dateTime"])
+        end = g.timestamp(row["end"]["dateTime"])
+        detail = {
+            "source": paired.sha(("apple-source/1/" + source_key).encode()),
+            "occurrence": "d" * 64,
+            "revision": "e" * 64,
+            "reason": "overlap",
+            "period": {"start": start, "end": end, "day": False},
+        }
+        cloud = {
+            "receipts": {},
+            "review": 1,
+            "delayed": 0,
+            "reviewItems": [detail],
+            "busy": [[start, start + 900]],
+        }
+        with patch.object(paired, "personal_preview", return_value=cloud):
+            page = self.settings("agenda", days=3, owner_details=True)
+            [case] = page["review_queue"]["items"]
+            original = next(e for e in page["items"] if e["start"] == g.stamp(start))
+            self.assertEqual(case["source_id"], original["id"])
+            self.assertEqual((case["kind"], case["gap_minutes"]), ("icloud-review", 15))
+            self.assertEqual(page["review_queue"]["unique_minutes"], 15)
+            self.assertNotIn("proofs", case)
+            self.assertNotIn(source_key, json.dumps(case))
+            self.assertNotIn(detail["source"], json.dumps(case))
+            cloud["busy"].append([start + 900, end])
+            [covered] = self.settings("review")["items"]
+            self.assertEqual((covered["gap_minutes"], covered["id"]), (0, case["id"]))
+            self.assertNotEqual(covered["revision"], case["revision"])
+            row["etag"] = "revised"
+            [changed] = self.settings("review")["items"]
+            self.assertNotEqual(changed["revision"], covered["revision"])
+            for count, records in [
+                (1, None),
+                (1, []),
+                (2, [detail, detail]),
+                (1, [dict(detail, source="0" * 64)]),
+                (1, [dict(detail, reason="unknown")]),
+                (1, [dict(detail, period=dict(detail["period"], end=end + 60))]),
+            ]:
+                cloud.update(review=count, reviewItems=records)
+                report = self.settings("review")
+                self.assertTrue(report["errors"])
+                self.assertFalse(report["items"])
+        self.assertFalse(self.actions)
+        self.assertEqual(self.cloud_writes, 0)
+
     def test_risk_totals_union_intersecting_reservations_on_each_destination(self):
         self.calendars[1].items["first"] = event("first", 300, 330, summary="Hold")
         self.calendars[1].items["second"] = event("second", 315, 345, summary="Hold")
@@ -792,7 +845,7 @@ class Scheduled(unittest.TestCase):
         self.assertEqual(self.tick("home")["writes"], 0)
         self.assertIsNone(self.jobs["pending"])
 
-    def test_seven_directions_private_exceptions_takeover_and_no_echo(self):
+    def protect_week(self):
         from test_google_direction import START
 
         cfg = self.jobs["journal"]["policy"]["config"]
@@ -815,6 +868,126 @@ class Scheduled(unittest.TestCase):
                 [local["group"], local["accounts"], paired.route_pin(cfg)]
             )
             g.atomic(root / "local.json", local)
+
+    def managed_week(self):
+        self.protect_week()
+        # The approved interval survives retirement of its legacy placeholder.
+        for key in ["special", *(f"old-{j}" for j in range(1, 7))]:
+            self.calendars[2].items.pop(key)
+        # The transfer starts with one protected destination already covered.
+        # Recreate its signed receipts before adding the two outbound routes.
+        journal = self.jobs["journal"]
+        local = mesh.load(self.roots["home"] / "local.json")
+        cfg, states, zone = paired.bind(journal, local)
+        for a, b, _ in cfg["protected"]:
+            slot = mesh.token(cfg, 2, "protected" + str(a)) + ".0"
+            g.change(
+                states[2],
+                self.calendars[2],
+                zone,
+                "create",
+                slot,
+                (a, b),
+                issue=lambda _: None,
+            )
+        paired.transfer_back(journal, states)
+        preview = self.settings("preview-batch")
+        self.assertEqual(preview["count"], 14)
+        self.settings("approve-batch", approval=preview["approval"])
+        self.assertEqual(self.tick("home")["writes"], 14)
+        self.assertTrue(self.tick("travel")["standby"])
+
+    def test_reserved_groups_without_legacy_parent_are_read_only_on_both_macs(self):
+        self.managed_week()
+        from test_google_mesh import block
+
+        for j in range(20):
+            key = f"historic-{j}"
+            item = block(key, 300 + j * 15, 315 + j * 15)
+            self.calendars[1].items[key] = item
+            policy = self.jobs["journal"]["policy"]
+            k = mesh.token(policy["config"], 1, key)
+            policy["before"][1][k] = [
+                g.timestamp(item["start"]["dateTime"]),
+                g.timestamp(item["end"]["dateTime"]),
+                True,
+                True,
+            ]
+        before = deepcopy([s.items for s in self.calendars])
+        snapshot = deepcopy(self.jobs)
+        for root in self.roots.values():
+            local = mesh.load(root / "local.json")
+            page = paired.settings.control(
+                paired,
+                local,
+                paired.Bridge(local),
+                {"action": "agenda", "owner_details": True, "days": 30},
+            )
+            groups = [x for x in page["items"] if x["title"] == "Reserved"]
+            self.assertEqual(len(groups), 7)
+            members = []
+            for parent in groups:
+                self.assertTrue(parent["exclude_from_agenda"])
+                self.assertFalse(parent["standalone_copy"])
+                cases = [parent, *parent["copies"]]
+                self.assertEqual({x["calendar"] for x in cases}, set(local["accounts"]))
+                for x in cases:
+                    self.assertTrue(x["verified"] and x["busy"])
+                    self.assertNotIn("details", x)
+                    self.assertNotIn("review", x)
+                    members.append(x["id"])
+            self.assertEqual(len(members), 21)
+            self.assertEqual(len(set(members)), 21)
+            history = page["review_queue"]["history"]
+            self.assertEqual(
+                sum(
+                    x["evidence"] == "notion"
+                    and x["calendar"] == local["accounts"][1]
+                    and x["start"] >= g.stamp(NOW + 86400 + 300 * 60)
+                    for x in history
+                ),
+                20,
+            )
+            self.assertFalse(any(x["id"] in members for x in history))
+        self.assertEqual([s.items for s in self.calendars], before)
+        self.assertEqual(self.jobs, snapshot)
+        self.assertEqual(self.tick("home")["writes"], 0)
+
+    def test_protected_requires_matching_receipts_or_signed_markers_on_each_destination(
+        self,
+    ):
+        self.managed_week()
+
+        def count():
+            return sum(
+                x["title"] == "Reserved"
+                for x in self.settings("agenda", days=30)["items"]
+            )
+
+        state = self.jobs["journal"]["google"][1]
+        cfg = self.jobs["journal"]["policy"]["config"]
+        a, _, _ = cfg["protected"][0]
+        key = mesh.token(cfg, 1, "protected" + str(a))
+        slot, rec = next(
+            (k, v) for k, v in state["owned"].items() if k.startswith(key + ".")
+        )
+        account = self.calendars[1].items
+        item = account.pop(rec["id"])
+        self.assertEqual(count(), 6)
+        account["manual"] = event("manual", 60, 90, summary="Busy")
+        self.assertEqual(count(), 6)
+        del account["manual"]
+        account[rec["id"]] = dict(item, etag="changed")
+        self.assertEqual(count(), 6)
+        account[rec["id"]] = item
+        self.assertEqual(count(), 7)
+        del state["owned"][slot]
+        self.assertEqual(count(), 7)
+        item["extendedProperties"]["private"][g.TAG] = "v2.invalid"
+        self.assertEqual(count(), 6)
+
+    def test_seven_directions_private_exceptions_takeover_and_no_echo(self):
+        self.protect_week()
         before = [set(s.items) for s in self.calendars]
         self.assertTrue(self.tick("travel")["thirdOutbound"])
         self.assertIn("rolling", self.tick("home", fail=True)["error"])

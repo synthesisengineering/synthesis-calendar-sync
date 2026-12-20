@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use zeroize::Zeroizing;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
 #[path = "owner_client.rs"]
 mod owner_client;
 
@@ -48,13 +48,20 @@ impl Client {
         if self.replaced() {
             return Err(crate::upgrade::CHANGED.into());
         }
+        #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+        if let [group, action] = args.as_slice()
+            && group == "service"
+            && secret.is_none()
+        {
+            return crate::store_runtime::service(action, self.data_dir.is_some());
+        }
         if args.first().is_some_and(|a| a == "owner-action")
             && (secret.is_none() || !(args.len() == 1 || args.len() == 2 && args[1] == "--confirm"))
         {
             return Err("Invalid standalone editor request.".into());
         }
         if args.first().is_some_and(|a| a == "owner-event") {
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", not(feature = "mac-app-store")))]
             if args.len() == 1
                 && self.data_dir.is_none()
                 && let Some(request) = secret
@@ -65,6 +72,9 @@ impl Client {
         }
         // Never echo external diagnostics from a request that could contain a pairing key.
         let private_failure = match args.as_slice() {
+            [action, ..] if action == "device-action" => Some(
+                "Check Calendar access, refresh and verify the original event before trying again.",
+            ),
             [action] if action == "owner-action" => {
                 Some("Could not verify this draft. Check the account and refresh.")
             }
@@ -85,11 +95,23 @@ impl Client {
             },
             _ => None,
         };
-        let mut command = Command::new(&self.binary);
-        command.arg("--json");
-        if let Some(dir) = &self.data_dir {
-            command.arg("--data-dir").arg(dir);
-        }
+        let mut command = if args.first().is_some_and(|a| a == "device-action") {
+            if !cfg!(all(target_os = "macos", feature = "mac-app-store"))
+                || self.data_dir.is_some()
+                || secret.is_none()
+                || !(args.len() == 1 || args.len() == 2 && args[1] == "--confirm")
+            {
+                return Err("A selected Mac calendar and a verified draft are required.".into());
+            }
+            Command::new(self.binary.with_file_name("MacCalendarReader"))
+        } else {
+            let mut cli = Command::new(&self.binary);
+            cli.arg("--json");
+            if let Some(dir) = &self.data_dir {
+                cli.arg("--data-dir").arg(dir);
+            }
+            cli
+        };
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -162,6 +184,7 @@ pub enum Job {
     #[cfg(target_os = "macos")]
     DeviceCalendars,
     Agenda(String),
+    Reminders(std::time::Instant),
     Rename,
     OwnerEvent,
     Demo,
@@ -280,10 +303,15 @@ pub enum StartView {
     Health,
 }
 
+pub enum Capture {
+    File(PathBuf),
+    Sample(crate::agenda::Mode),
+}
+
 #[derive(Default)]
 pub struct Options {
     pub data_dir: Option<PathBuf>,
-    pub screenshot: Option<PathBuf>,
+    pub screenshot: Option<Capture>,
     pub smoke_test: bool,
     pub view: StartView,
     pub retirement_route: Option<String>,
@@ -293,7 +321,26 @@ pub struct Options {
 impl Options {
     pub fn parse(input: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut options = Self::default();
-        let mut args = input.into_iter();
+        let mut args = input.into_iter().peekable();
+        if args.peek().is_some_and(|arg| arg == "--capture-sample") {
+            use crate::agenda::Mode;
+            args.next();
+            let layout = match args.next().as_deref().and_then(|s| s.to_str()) {
+                Some("day") => Mode::Day,
+                Some("week") => Mode::Week,
+                Some("month") => Mode::Month,
+                Some("agenda") => Mode::Agenda,
+                _ => return Err("Choose day, week, month or agenda for the sample.".into()),
+            };
+            if args.next().is_some() {
+                return Err("The sample capture takes only a calendar layout.".into());
+            }
+            return Ok(Self {
+                smoke_test: true,
+                screenshot: Some(Capture::Sample(layout)),
+                ..Default::default()
+            });
+        }
         let mut view_selected = false;
         while let Some(arg) = args.next() {
             if matches!(arg.to_str(), Some("--view" | "--preview-retirement")) {
@@ -309,7 +356,7 @@ impl Options {
                     options.retirement_route = Some(route);
                 }
                 Some("--data-dir") => options.data_dir = Some(args.next().ok_or("--data-dir needs a directory")?.into()),
-                Some("--screenshot") => options.screenshot = Some(args.next().ok_or("--screenshot needs a PNG path")?.into()),
+                Some("--screenshot") => options.screenshot = Some(Capture::File(args.next().ok_or("--screenshot needs a PNG path")?.into())),
                 Some("--smoke-test") => options.smoke_test = true,
                 Some("--google-audience") => options.google.audience = args.next().and_then(|v| v.into_string().ok()).ok_or("Missing demo audience")?,
                 Some("--google-view") => options.google.view = args.next().and_then(|v| v.into_string().ok()).ok_or("Missing demo view")?,
@@ -331,5 +378,29 @@ impl Options {
             .google
             .validate(matches!(options.view, StartView::GoogleDemo))?;
         Ok(options)
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+
+    #[test]
+    fn capture_cannot_take_a_live_profile_or_another_view() {
+        let parse = |args: &[&str]| Options::parse(args.iter().map(OsString::from));
+        for layout in ["day", "week", "month", "agenda"] {
+            let opt = parse(&["--capture-sample", layout]).unwrap();
+            assert!(opt.smoke_test && opt.data_dir.is_none());
+            assert!(matches!(opt.screenshot, Some(Capture::Sample(_))));
+        }
+        for invalid in [
+            &["--capture-sample", "contacts"][..],
+            &["--capture-sample", "day", "--data-dir", "live"],
+            &["--view", "health", "--capture-sample", "day"],
+            &["--capture-sample", "week", "--screenshot", "test.png"],
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+        assert!(parse(&[]).unwrap().screenshot.is_none());
     }
 }

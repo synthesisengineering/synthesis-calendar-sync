@@ -9,6 +9,7 @@ homepage.workspace = true
 description = "Local calendar availability, privacy-aware busy blocks and background sync"
 
 [features]
+mac-app-store = ["calendar-sync-providers/mac-app-store"]
 disposable-providers = ["calendar-sync-providers/disposable-providers"]
 google-coordination-pilot = ["calendar-sync-providers/google-coordination-pilot"]
 

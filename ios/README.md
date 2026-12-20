@@ -1,12 +1,18 @@
 # Synthesis Calendar for iPhone and iPad
 
-The app opens on an invented day. Open **Calendars and settings → Try My Agenda** to see how five commitments fit into Tuesday, March 16. At 1 p.m. a board call begins. A separate project meeting starts at 1:30. Expand the call to see why one of its Busy blocks lasts only half an hour. Toggle the reservation or exclude Advisory from the spoken agenda and compare the answer with the owner's view. The example needs no calendar access.
+The app opens on today. Choose **Use my calendars** to connect, or **Explore invented calendars** for a demonstration. A demonstration stays in the current session. Entering it turns off your voice approval until you preview and approve the labels again. Reopening returns to your selected calendars or setup. If access is lost, the app shows a reconnect message and clears the displayed events. It never substitutes an invented schedule.
+
+In the demonstration, open **Calendars and settings → Try My Agenda** to see how five commitments fit into Tuesday, March 16. At 1 p.m. a board call begins. A separate project meeting starts at 1:30. Expand the call to see why one of its Busy blocks lasts only half an hour. Toggle the reservation or exclude Advisory from the spoken agenda and compare the answer with the owner's view. The example needs no calendar access.
 
 ## Your calendars
 
 **Use my calendars** requests access to calendars configured in iOS. Select the calendars to read. The app refreshes from the device when you open it, tap **Refresh** or receive a change from Apple’s calendar framework, EventKit. The last read time refers to the device. Provider updates may still be in transit.
 
-Choose Day, Week or Agenda. Expand an event or turn on **Show availability copies**. A shared invitation can appear once when the organizer, invitation ID, occurrence, response, title and time agree across accounts. Check each account before editing. Different events can occupy the same interval.
+Choose Day, Week, Month or Agenda. In Month, tap a date to see that day’s appointments. Agenda starts with the selected date and covers seven days. Search by event, calendar or organizer in the selected period. **Only items needing review** narrows the list to uncertain entries. Use **Show full schedule** to clear both filters before checking for free time. Tap the clock for an hourly view. The line follows the current time on today’s live schedule. All-day events stay above the hours. Tap an event to see its details and tap **Done** to return. Larger accessibility text sizes switch to a list.
+
+Open the iPhone Duo or widen an iPad window to see your calendar and the selected event side by side when space permits. Folding or narrowing the window keeps the same selection. With a keyboard, use Command-T for today, Command-Shift-T for the timeline and Command-Left or Command-Right to move between periods.
+
+Expand an event or turn on **Show availability copies**. A shared invitation can appear once when the organizer, invitation ID, occurrence, response, title and time agree across accounts. Check each account before editing. Different events can occupy the same interval.
 
 ### When a block needs review
 
@@ -18,7 +24,9 @@ An older note or a title like Busy can suggest a copy. Anyone can paste a note, 
 
 These decisions apply to one occurrence on this device. They never create, remove or update a calendar block. A changed or missing original puts a linked copy back in view. After losing device settings, select your calendars again and review uncertain holds. The desktop handles cross-calendar synchronization.
 
-**Read-only on this device** starts on. To change an original yourself, turn it off, open the correct account and choose **Edit original event**. Apple’s editor handles invitations and recurrence scope. Copies, unknown holds and agenda outputs have no editor.
+**Read-only on this device** starts on. Tap **+** or press Command-N to create an event. Enable editing if you choose, select a writable calendar and review the details in Apple’s editor. The initial time is the next quarter hour for today or 9 a.m. on another date. You can change it. A draft never changes availability until you save. Cancel to leave the calendar untouched.
+
+Open an original for the location, event link, attendee responses, time zone and notes supplied by the calendar. To change an original, turn off read-only mode in **Calendars and settings**, open the correct account and choose **Edit original event**. Apple’s editor handles invitations and recurrence scope. Copies, unknown holds and agenda outputs have no editor. The same settings screen links to the support and privacy pages.
 
 ## Read my Synthesis day
 
@@ -34,11 +42,17 @@ The action checks the selection and access on each invocation. It requests no ad
 
 Open [CalendarSync.xcodeproj](CalendarSync.xcodeproj) in Xcode. Choose the CalendarSync scheme and an iOS 17 or newer iPhone or iPad simulator. The UI test opens an invented family appointment and checks the labels on its copies. The calendar-index tests also run with Swift Package Manager.
 
-The iPhone workflow creates a disposable simulator for the EventKit integration tests. It checks the reader with Calendar access revoked, then grants full access and creates two local fixture calendars. The test opens the original in Apple's event editor, changes its title, and reads both events back from a separate EventKit store. The scheduling copy keeps its label and has no editor, even when its original is filtered out. The workflow removes its simulator after testing.
+Build with the iOS 27.1 SDK or newer for the full iPhone Duo display. The minimum deployment target remains iOS 17. The workflow uses a disposable phone for the EventKit integration tests. It checks the reader with Calendar access revoked, then grants full access and creates two local fixture calendars. The test opens the original in Apple's event editor, changes its title, and reads both events back from a separate EventKit store. The scheduling copy keeps its label and has no editor, even when its original is filtered out. The same test build runs interface checks on a fresh iPhone Duo and iPad. The workflow removes the three devices it created.
+
+Before release, open an invented appointment on the outer display. Unfold, rotate, and fold again. Check that the same appointment stays selected and **Done** returns to the same day. On iPad, resize the window from wide to narrow with another app alongside it. Check the date, selection and calendar filters. Check the timeline with overlapping commitments and the largest accessibility text size. Rotation alone cannot establish continuity through a fold.
 
 For device or App Store builds, use your organization's Apple Developer team. App Store and TestFlight distribution require a signed distribution build and the publisher's Apple agreements. No Apple credentials are needed for simulator tests. The generated project is committed. If the target configuration changes, regenerate it from [project.yml](project.yml) with XcodeGen.
 
 The **iPhone calendar** workflow attaches **CalendarSync-iOS-Simulator** to a successful run. The download contains a standalone Release build for Simulator, a PNG of the invented day captured by the UI test, and SHA-256 checksums. The workflow extracts the finished ZIP, checks its app for test bundles, installs it on the disposable iPhone and launches the same executable it packaged. Extract the ZIP and drag **CalendarSync.app** into an open iOS Simulator to install it. The full test results and event-detail screenshot are in the separate **iPhone-calendar-verification** artifact.
+
+## Store screenshots
+
+The UI tests attach full-size PNGs of the invented schedule in six views. Export the attachments from a passing result with Xcode’s xcresulttool. Use the `screens` command in [ios_release.py](../packaging/ios_release.py) with the exported attachments folder, device family (`iphone`, `ipad` or `duo`) and a fresh destination. The check accepts the supported display sizes in either orientation, rejects transparency and omits other attachments. When XCTest includes an unused alpha channel, the export requires ImageMagick 7 on the packaging Mac. It verifies that every pixel is opaque and compares the RGB copy with the original, rejecting any pixel difference. Inspect the actual screenshots before submission. The [Apple specifications](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/) describe each display size.
 
 ## Signing an IPA
 

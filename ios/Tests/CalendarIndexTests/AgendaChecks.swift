@@ -1,7 +1,7 @@
 import Foundation
 
 #if !CALENDAR_PORTABLE
-  import XCTest
+  import Testing
   @testable import CalendarIndex
 #endif
 
@@ -17,6 +17,23 @@ private enum AgendaChecks {
     }
     let now = InventedCalendar.date(16, 8)
     let clock = InventedCalendar.clock
+    for optedIn in [false, true] {
+      for granted in [false, true] {
+        try expect(
+          CalendarMode.launch(optedIn: optedIn, allowed: granted)
+            == (optedIn && granted ? .device : .setup))
+      }
+    }
+    let previous = InventedCalendar.date(16, 23)
+    let nextDay = InventedCalendar.date(17, 1)
+    let explicit = InventedCalendar.date(19, 9)
+    for mode in [CalendarMode.device, .setup] {
+      try expect(mode.resuming(previous, since: previous, now: nextDay, clock: clock) == nextDay)
+      try expect(mode.resuming(explicit, since: previous, now: nextDay, clock: clock) == explicit)
+    }
+    try expect(
+      CalendarMode.sample.resuming(previous, since: previous, now: nextDay, clock: clock)
+        == previous)
     let example = TuesdayExample()
     let raw = example.originals
     let family = raw[0]
@@ -146,6 +163,105 @@ private enum AgendaChecks {
     let grouped = CalendarIndex.group(demo, clock: clock)
     try expect(grouped.count == 6)
     let original = grouped.first { $0.id == "band" }!
+    // A folded phone and a wide window use the same occurrence identifiers.
+    // Switching presentation must leave the calendar groups unmodified.
+    let day = InventedCalendar.date(16)
+    let march = DaySchedule.monthDays(containing: day, clock: clock)
+    try expect(march.count == 31 && march.first == InventedCalendar.date(1))
+    try expect(march.last == InventedCalendar.date(31))
+    try expect(march[14].timeIntervalSince(march[13]) == 23 * 3600)
+    let leap = clock.date(from: DateComponents(year: 2028, month: 2, day: 29))!
+    try expect(DaySchedule.monthDays(containing: leap, clock: clock).count == 29)
+    let span = DaySchedule.readRange(containing: day, clock: clock)!
+    try expect(span.start == clock.dateInterval(of: .weekOfYear, for: march[0])?.start)
+    try expect(span.end == clock.date(byAdding: .day, value: 7, to: march.last!))
+    let proposed = DaySchedule.draftInterval(day: day, now: now, clock: clock)!
+    try expect(proposed.start == InventedCalendar.date(16, 8, 15) && proposed.duration == 1800)
+    let midnight = DaySchedule.draftInterval(
+      day: day, now: InventedCalendar.date(16, 23, 59), clock: clock)
+    try expect(midnight?.start == InventedCalendar.date(17))
+    try expect(DaySchedule.draftInterval(day: explicit, now: now, clock: clock)?.start == explicit)
+    let springJump = InventedCalendar.date(14, 1, 59)
+    try expect(
+      DaySchedule.draftInterval(day: springJump, now: springJump, clock: clock)?.start
+        == InventedCalendar.date(14, 3))
+    try expect(DaySchedule.search("  BAND ", in: grouped).map(\.id) == ["band"])
+    try expect(DaySchedule.search("iCloud", in: grouped).count == 2)
+    try expect(DaySchedule.search("Busy", in: grouped).isEmpty)
+    try expect(DaySchedule.search("  ", in: grouped).count == grouped.count)
+    try expect(
+      DaySchedule.search("other@example.invalid", in: CalendarIndex.group([first, second])).count
+        == 1)
+    let timeline = DaySchedule(day: day, clock: clock, groups: grouped.reversed())
+    try expect(timeline.hours.count == 24 && timeline.allDay.isEmpty)
+    try expect(timeline.timed.map(\.id) == ["band", "write", "review", "map"])
+    try expect(timeline.timed.map(\.lanes) == [1, 1, 2, 2])
+    try expect(timeline.timed.map(\.lane) == [0, 0, 0, 1])
+    try expect(timeline.timed.first?.group.copies.count == 2)
+    try expect(timeline.initialHour(now: nil) == InventedCalendar.date(16, 8))
+    try expect(
+      timeline.initialHour(now: InventedCalendar.date(16, 14, 45)) == InventedCalendar.date(16, 13))
+    try expect(timeline.currentOffset(InventedCalendar.date(16, 13, 45)) == 13.75)
+    try expect(timeline.currentOffset(day) == 0)
+    try expect(timeline.currentOffset(InventedCalendar.date(17)) == nil)
+    try expect(timeline.currentOffset(InventedCalendar.date(15, 23, 59)) == nil)
+    let priorDay = DaySchedule(day: InventedCalendar.date(15), clock: clock, groups: grouped)
+    try expect(priorDay.allDay.map(\.id) == ["fair"] && priorDay.timed.isEmpty)
+    try expect(
+      DaySchedule.resolve(id: "band", in: grouped, days: [day], clock: clock)?.original
+        == original.original)
+    try expect(
+      DaySchedule.resolve(id: "band", in: grouped, days: [InventedCalendar.date(17)], clock: clock)
+        == nil)
+    try expect(
+      DaySchedule.resolve(
+        id: "band", in: grouped.filter { $0.id != "band" }, days: [day], clock: clock) == nil)
+    try expect(
+      DaySchedule.resolve(id: "band", in: grouped + [original], days: [day], clock: clock) == nil)
+
+    func reservation(_ id: String, _ start: Date, _ end: Date) -> CalendarGroup {
+      CalendarGroup(
+        original: CalendarEntry(
+          id: id, calendarID: "a", calendar: "Studio", externalID: id, title: "Hold",
+          start: start, end: end, allDay: false, marker: nil, editable: false), copies: [])
+    }
+    let edge = [
+      reservation("before", day.addingTimeInterval(-3600), day),
+      reservation("carry", day.addingTimeInterval(-600), day.addingTimeInterval(300)),
+      reservation("short", day.addingTimeInterval(300), day.addingTimeInterval(600)),
+      reservation("ends", InventedCalendar.date(16, 23, 50), InventedCalendar.date(17, 1)),
+      reservation("after", InventedCalendar.date(17), InventedCalendar.date(17, 1)),
+    ]
+    let clipped = DaySchedule(day: day, clock: clock, groups: edge)
+    try expect(clipped.timed.map(\.id) == ["carry", "short", "ends"])
+    try expect(clipped.timed.map(\.lanes) == [1, 1, 1])
+    try expect(clipped.timed[0].start == day && clipped.timed[2].end == InventedCalendar.date(17))
+    let hit = DaySchedule(day: day, clock: clock, groups: edge, minimumHitTime: 1800)
+    try expect(hit.timed.map(\.lanes) == [2, 2, 1])
+    try expect(
+      hit.timed.map(\.start) == clipped.timed.map(\.start)
+        && hit.timed.map(\.end) == clipped.timed.map(\.end))
+    let dense = DaySchedule(
+      day: day, clock: clock,
+      groups: (0..<9).map { i in
+        reservation(String(i), day, day.addingTimeInterval(Double(i + 1) * 60))
+      })
+    try expect(dense.timed.count == 9 && dense.timed.allSatisfy { $0.lanes == 9 })
+    try expect(Set(dense.timed.map(\.lane)).count == 9)
+
+    let spring = DaySchedule(day: InventedCalendar.date(14), clock: clock, groups: [])
+    try expect(
+      spring.hours.count == 23 && !spring.hours.contains { clock.component(.hour, from: $0) == 2 })
+    let november = clock.date(from: DateComponents(year: 2027, month: 11, day: 7))!
+    let fall = DaySchedule(day: november, clock: clock, groups: [])
+    let autumnDraft = DaySchedule.draftInterval(
+      day: november, now: november.addingTimeInterval(7140), clock: clock)
+    try expect(autumnDraft?.start == november.addingTimeInterval(7200))
+    let repeatedHours = fall.hours.filter { clock.component(.hour, from: $0) == 1 }
+    try expect(fall.hours.count == 25 && repeatedHours.count == 2)
+    try expect(repeatedHours.map { fall.hourOffset($0) } == [1, 2])
+    try expect(fall.currentOffset(fall.interval.end) == nil)
+
     var pasted = original.copies[0]
     pasted.kind = .legacy
     try expect(CalendarIndex.group([original.original, pasted]).count == 2)
@@ -180,7 +296,5 @@ private enum AgendaChecks {
     }
   }
 #else
-  final class AgendaChecksTests: XCTestCase {
-    func testOwnerReviewAndSpokenAgenda() throws { _ = try AgendaChecks.run() }
-  }
+  @Test func testOwnerReviewAndSpokenAgenda() throws { _ = try AgendaChecks.run() }
 #endif

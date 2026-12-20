@@ -1,3 +1,5 @@
+#[path = "owner_suggestion.rs"]
+mod owner_suggestion;
 #[cfg(test)]
 #[path = "review/worker_tests.rs"]
 mod review_verification;
@@ -150,7 +152,7 @@ fn projection(
         let d = match cached {
             Some(v) => v,
             None => {
-                let value = model.classify(event);
+                let value = model.for_projection(event);
                 if let Some(key) = key
                     && matches!(
                         value.status.as_str(),
@@ -232,7 +234,7 @@ fn read_preview(
     let token = store.preview_receipt(&route.id, &digest)?;
     Ok(
         json!({"route_id":route.id,"approval":token,"approval_valid_minutes":30,"window":w,
-        "audience":audience,"rows":rows(route,&changes),"model":model.as_ref().filter(|_| route.policy.uses_classification(&audience)).and_then(|m| m.name.as_deref()),"enabled":route.enabled,
+        "audience":audience,"rows":owner_suggestion::owner_rows(route,&changes,&source,model.as_mut()),"model":model.as_ref().filter(|_| route.policy.uses_classification(&audience)).and_then(|m| m.name.as_deref()),"enabled":route.enabled,
         "held_for_migration":held,"possible_existing_blocks":existing_blocks(route,&source,&dest),
         "review":issues,"coexistence":coexistence}),
     )
@@ -361,17 +363,19 @@ impl Writer for Provider {
 #[derive(Default)]
 struct Recovery {
     unresolved: BTreeSet<String>,
-    confirmed: BTreeMap<String, Tracked>,
+    confirmed: BTreeMap<String, (Tracked, Option<String>)>,
 }
 fn recover(store: &Store, route: &Route, api: &impl Writer, lease: &Lease) -> Result<Recovery> {
     let mut recovery = Recovery::default();
-    let journal = lease.journal(&route.id)?;
+    let mut journal = lease.journal(&route.id)?;
     for removed in journal.removed {
         store.forget(&route.id, &removed)?;
     }
     for item in journal.confirmed {
-        store.remember(&route.id, &item)?;
-        recovery.confirmed.insert(item.mirror.key.clone(), item);
+        let key = item.mirror.key.clone();
+        let remote = journal.sources.remove(&key);
+        store.import_receipt(&route.id, &item, remote.as_deref())?;
+        recovery.confirmed.insert(key, (item, remote));
     }
     for pending in journal.pending {
         if !pending.issued {
@@ -393,8 +397,9 @@ fn recover(store: &Store, route: &Route, api: &impl Writer, lease: &Lease) -> Re
         }
         lease.recover(&pending, proof.clone(), replaced)?;
         if let Some(t) = proof {
-            store.remember(&route.id, &t)?;
-            recovery.confirmed.insert(key.clone(), t);
+            let remote = pending.intent.source_remote;
+            store.import_receipt(&route.id, &t, remote.as_deref())?;
+            recovery.confirmed.insert(key.clone(), (t, remote));
         } else {
             recovery.confirmed.remove(key);
             store.forget(&route.id, key)?;
@@ -408,10 +413,15 @@ fn apply(
     dest: &mut impl Writer,
     changes: &[Change],
     lease: &Lease,
-    confirmed: &BTreeMap<String, Tracked>,
+    confirmed: &BTreeMap<String, (Tracked, Option<String>)>,
 ) -> Result<()> {
     for item in changes {
         let previous = item.previous.as_ref();
+        let source_remote = if item.action == Action::Remove {
+            None
+        } else {
+            store.source_remote(&route.id, &item.mirror.key)?
+        };
         if item.action == Action::Keep {
             let t = Tracked {
                 mirror: item.mirror.clone(),
@@ -419,11 +429,10 @@ fn apply(
             };
             // The authority's verified journal already contains most unchanged events.
             // One route-level read suffices even on calendars with thousands of copies.
-            if confirmed
-                .get(&t.mirror.key)
-                .is_none_or(|r| r.mirror != t.mirror || r.receipt != t.receipt)
-            {
-                lease.adopt(&route.id, &t)?;
+            if confirmed.get(&t.mirror.key).is_none_or(|(r, id)| {
+                r.mirror != t.mirror || r.receipt != t.receipt || *id != source_remote
+            }) {
+                lease.adopt(&route.id, &t, source_remote)?;
                 store.remember(&route.id, &t)?;
             }
             continue;
@@ -465,6 +474,7 @@ fn apply(
         };
         let op = lease.reserve(Intent {
             route: route.id.clone(),
+            source_remote,
             mirror: item.mirror.clone(),
             previous: previous.cloned(),
             kind,
@@ -514,6 +524,7 @@ fn redact_tracked(
     let key = t.mirror.key.clone();
     let op = lease.reserve(Intent {
         route: route.id.clone(),
+        source_remote: store.source_remote(&route.id, &key)?,
         mirror: t.mirror.clone(),
         previous: Some(t.receipt.clone()),
         kind: Kind::Redact,

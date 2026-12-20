@@ -27,6 +27,7 @@ PRIVATE_NETWORKS = tuple(
     ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
 OUTLOOK_EVENTS = "/outlook/me/calendars/office/events"
+MOVED_SOURCE = "/google/calendars/studio/events/moved-source-object"
 READ_PATHS = {
     "/google/users/me/calendarList",
     "/google/users/me/calendarList/primary",
@@ -78,7 +79,7 @@ CN={name}
 [leaf]
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
-extendedKeyUsage={'serverAuth' if role == 'travel' else 'clientAuth'}
+extendedKeyUsage={"serverAuth" if role == "travel" else "clientAuth"}
 subjectAltName=DNS:{name}
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid:always
@@ -174,6 +175,10 @@ def request_allowed(run, method, raw_path, body):
         re.escape(OUTLOOK_EVENTS) + r"/outlook-item-[1-9][0-9]{0,8}", path
     )
     if method == "GET":
+        # The returning worker must look up the current provider ID.
+        # An old ID could return 404 while the moved event still exists.
+        if raw_path == MOVED_SOURCE:
+            return not body
         return not body and (path in READ_PATHS or bool(item))
     if method == "POST":
         return path == OUTLOOK_EVENTS and bool(body) and not url.query
@@ -195,6 +200,7 @@ class FixtureGateway(ThreadingHTTPServer):
         self.stopped = threading.Event()
         self.closed = threading.Event()
         self.requests = {}
+        self.cancellation_lookups = 0
         self.count_lock = threading.Lock()
         super().__init__(bind, handler)
         self.timeout = 0.25
@@ -255,6 +261,8 @@ class GatewayHandler(Handler):
                             else path.path.split("/")[1]
                         )
                         self.server.requests[key] = self.server.requests.get(key, 0) + 1
+                        if self.path == MOVED_SOURCE and response.status == 404:
+                            self.server.cancellation_lookups += 1
                     self.reply(
                         response.status,
                         data,

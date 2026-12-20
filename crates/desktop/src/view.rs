@@ -186,6 +186,8 @@ pub struct Slot {
     pub action: String,
     #[serde(default)]
     pub source_ref: String,
+    #[serde(default)]
+    pub correction_version: Option<String>,
 }
 
 pub fn slots(v: &Value) -> Result<Vec<Slot>, String> {

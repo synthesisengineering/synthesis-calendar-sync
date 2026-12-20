@@ -19,8 +19,7 @@ impl Zones {
         self.primary.unwrap_or(system)
     }
     fn path() -> Option<std::path::PathBuf> {
-        directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")
-            .map(|p| p.config_dir().join("calendar-zones.json"))
+        calendar_sync_providers::profile_dirs().map(|p| p.config_dir().join("calendar-zones.json"))
     }
     #[cfg(not(test))]
     pub fn read() -> Self {

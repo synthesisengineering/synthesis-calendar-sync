@@ -279,7 +279,7 @@ mod tests {
         review.accept("review",Ok(json!({"items":[{
             "id":"imaginary","proofs":{"original":"invented"},"issued":100,"title":"Hold","calendar":"One","reason":"Unconfirmed reservation","start":"2027-03-16T15:00:00Z","end":"2027-03-16T15:30:00Z",
             "gap_minutes":30,"gaps":[{"calendar":"Two","minutes":30,"intervals":[["2027-03-16T15:00:00Z","2027-03-16T15:30:00Z"]]}]
-        }],"coexistence":1,"paused":false})));
+        }],"coexistence":1,"paused":false,"history":[],"errors":[],"verified":[],"checked_at":"2027-03-16T14:00:00Z"})));
         screen.frame(None, |ui, w| review.show(ui, w));
         assert!(screen.has("Two · 30 min"));
         assert!(screen.has("Another service"));
@@ -292,6 +292,26 @@ mod tests {
         assert_eq!(
             screen.worker.last_args,
             Some(words(&["paired-settings", "classify"]))
+        );
+    }
+
+    #[test]
+    fn damaged_settings_reply_clears_confirmation_and_explains_recovery() {
+        let mut review = Review {
+            report: Some(json!({})),
+            choice: Some(("id".into(), "local".into(), "Confirm".into())),
+            ..Default::default()
+        };
+        review.refresh_evidence(Ok(json!({"items":[]})));
+        assert!(review.report.is_none() && review.choice.is_none());
+        let mut screen = crate::test_ui::Screen::new();
+        screen.frame(None, |ui, w| review.show(ui, w));
+        assert!(screen.has("Incomplete calendar results"));
+        assert!(!screen.has("0 reservations"));
+        screen.frame(Some("Check reservations"), |ui, w| review.show(ui, w));
+        assert_eq!(
+            screen.worker.last_args,
+            Some(words(&["paired-settings", "review"]))
         );
     }
 
@@ -369,6 +389,11 @@ fn choices(row: &Value) -> &'static [(&'static str, &'static str, &'static str)]
 }
 
 impl Review {
+    pub fn refresh_evidence(&mut self, value: Result<Value, String>) {
+        if self.report.is_some() {
+            let _ = self.accept("review", value);
+        }
+    }
     pub fn accept(&mut self, action: &str, result: Result<Value, String>) -> bool {
         self.choice = None;
         self.batch = None;
@@ -377,6 +402,12 @@ impl Review {
             Err(message) => {
                 self.report = None;
                 self.notice = message;
+                false
+            }
+            Ok(v) if action == "review" && !crate::agenda::valid_review_snapshot(&v, true) => {
+                self.report = None;
+                self.notice =
+                    "Incomplete calendar results. Check reservations again before deciding.".into();
                 false
             }
             Ok(v) if action == "review" => {
@@ -469,7 +500,7 @@ impl Review {
                                 if let Some(d)=row["decision"].as_str(){ui.label(format!("Current decision · {}",crate::view::human(d)));}
                                 ui.horizontal_wrapped(|ui|{
                                     for &(decision,label,explain) in choices(row){
-                                        if !row["proofs"][decision].is_string(){continue;}
+                                        if !crate::view::list(report,"errors").is_empty() || !row["proofs"][decision].is_string(){continue;}
                                         if decision=="undo" && !row["decision"].is_string(){continue;}
                                         if decision=="suppress" && row["decision"]=="suppress"{continue;}
                                         if ui.add_enabled(!id.is_empty(),egui::Button::new(label)).clicked(){

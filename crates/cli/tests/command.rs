@@ -183,6 +183,24 @@ fn service_preview_works_with_the_calendar_database_offline() {
         "--dry-run",
     ]);
     assert_eq!(preview["dry_run"], true);
+    // Workspace feature unification can also select the Store provider through the desktop.
+    if calendar_sync_providers::STORE_EDITION {
+        assert_eq!(preview["requires_consent"], true);
+        assert_eq!(preview["active_while_open"], true);
+        assert_eq!(preview["service"], "SMAppService.mainAppService");
+        let result = Command::new(env!("CARGO_BIN_EXE_synthesis-calendar-sync"))
+            .args([
+                "--data-dir",
+                path.to_str().unwrap(),
+                "--json",
+                "service",
+                "install",
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("built-in startup controls"));
+    }
     assert!(!path.exists());
 }
 #[test]

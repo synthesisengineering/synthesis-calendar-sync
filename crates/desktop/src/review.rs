@@ -10,9 +10,14 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 #[path = "review_selection.rs"]
 mod selection;
+#[path = "review_store.rs"]
+mod store;
+#[path = "review_updates.rs"]
+mod updates;
 use selection::{decision_label, proposal, selectable, valid_selection, verified_all};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,7 +28,8 @@ enum Section {
     Activity,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Preference {
     action: String,
     target: String,
@@ -39,6 +45,7 @@ pub(super) struct Inbox {
     section: Section,
     selected: String,
     query: String,
+    focus_search: bool,
     rows: Vec<Value>,
     issues: Vec<String>,
     checked: String,
@@ -47,11 +54,12 @@ pub(super) struct Inbox {
     waiting: Option<Value>,
     notice: String,
     preferences: BTreeMap<String, Preference>,
-    loaded: bool,
+    updates: updates::Updates,
     visible_targets: BTreeSet<String>,
     submitted: bool,
     selection: BTreeSet<String>,
     bulk: Option<Value>,
+    report_missing: bool,
     pending_checks: Vec<Value>,
     completed: Vec<Value>,
 }
@@ -63,15 +71,17 @@ fn opaque(text: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn prefs_path() -> Option<std::path::PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
+fn profile_path() -> Option<std::path::PathBuf> {
     Some(
-        directories::ProjectDirs::from("org", "Synthesis Work", "Calendar Sync")?
+        calendar_sync_providers::profile_dirs()?
             .data_local_dir()
-            .join("view-v1.json"),
+            .to_path_buf(),
     )
+}
+#[cfg(target_os = "macos")]
+pub(super) fn check_sync() -> Result<String, String> {
+    store::diagnostic(profile_path().ok_or("Profile unavailable")?)
+        .map_err(|_| "Could not verify the paired Review snapshots.".into())
 }
 fn fingerprint(v: &Value) -> String {
     opaque(
@@ -109,6 +119,52 @@ fn when(value: &Value) -> String {
         value["all_day"] == true,
     )
 }
+// An Apple review is evidence only. A view decision can never be used to
+// acknowledge a gap, an incomplete read, or a disputed receipt.
+fn apple_minutes(row: &Value) -> Option<u64> {
+    let [destination] = list(row, "destinations") else {
+        return None;
+    };
+    let minutes = row["gap_minutes"].as_u64()?;
+    let opaque_id =
+        |key| field(row, key).len() == 64 && field(row, key).bytes().all(|c| c.is_ascii_hexdigit());
+    (row["kind"] == "icloud-review"
+        && row["blocked"].is_null()
+        && row["calendar"] == "iCloud"
+        && row["decision"].is_null()
+        && ["id", "source_id", "revision"].into_iter().all(opaque_id)
+        && destination["calendar"] == "icloud"
+        && row["unique_minutes"] == minutes
+        && destination["minutes"] == minutes
+        && destination["intervals"].as_array()?.is_empty() == (minutes == 0)
+        && row["gaps"].as_array()?.is_empty() == (minutes == 0))
+        .then_some(minutes)
+}
+
+// Only the device reader and example calendars omit the decision queue.
+// Missing fields on an owner read must never turn into a successful empty list.
+pub(crate) fn valid_review_snapshot(queue: &Value, paired: bool) -> bool {
+    let strings = |key: &str| {
+        queue[key].as_array().is_some_and(|xs| {
+            xs.iter()
+                .all(|s| s.as_str().is_some_and(|x| !x.trim().is_empty()))
+        })
+    };
+    let mut seen = BTreeSet::new();
+    DateTime::parse_from_rfc3339(field(queue, "checked_at")).is_ok()
+        && strings("verified")
+        && strings("errors")
+        && queue["items"].is_array()
+        && (queue["history"].is_array() || (!paired && queue.get("history").is_none()))
+        && list(queue, "items")
+            .iter()
+            .chain(list(queue, "history"))
+            .all(|row| {
+                let id = field(row, "id");
+                !id.trim().is_empty() && seen.insert(id)
+            })
+}
+
 fn issue(status: &Value, rows: &[Value]) -> Option<&'static str> {
     if crate::health::paired(status).is_none() {
         for route in list(status, "routes")
@@ -154,14 +210,37 @@ fn issue(status: &Value, rows: &[Value]) -> Option<&'static str> {
     let pair = crate::health::paired(status)?;
     let known = rows
         .iter()
-        .filter(|r| r["kind"] != "historical" && r["decision"].is_null())
+        .filter(|r| {
+            !matches!(
+                field(r, "kind"),
+                "historical" | "icloud-review" | "checking"
+            ) && r["decision"].is_null()
+        })
         .count() as u64;
     if pair["unresolved"].as_u64().is_some_and(|n| n > known) {
         return Some(
             "The scheduled report lists more decisions than the current calendar read. Refresh evidence and check the last successful run in Sync health.",
         );
     }
+    let apple_cases = rows.iter().filter(|r| apple_minutes(r).is_some()).count() as u64;
+    let apple_reported = pair["review"].as_u64().unwrap_or(0);
+    let awaiting = pair["delayed"].as_u64().unwrap_or(0);
+    let checks = rows
+        .iter()
+        .filter(|r| {
+            r["kind"] == "checking" && r["calendar"] == "iCloud" && r["changed"].is_string()
+        })
+        .count() as u64;
+    let accounted = (apple_reported > 0 || awaiting > 0)
+        && apple_reported == apple_cases
+        && awaiting == checks
+        && list(pair, "routes").iter().all(|route| {
+            field(route, "state") == "current"
+                || (field(route, "to").eq_ignore_ascii_case("icloud")
+                    && matches!(field(route, "state"), "review" | "pending"))
+        });
     match field(pair, "state") {
+        "current" | "review" if accounted => None,
         "current"
             if pair["review"].as_u64().unwrap_or(0) == 0
                 && pair["delayed"].as_u64().unwrap_or(0) == 0 =>
@@ -170,7 +249,8 @@ fn issue(status: &Value, rows: &[Value]) -> Option<&'static str> {
         }
         "review"
             if pair["unresolved"].as_u64().unwrap_or(0) > 0
-                && pair["review"].as_u64().unwrap_or(0) == 0 =>
+                && apple_reported == 0
+                && awaiting == 0 =>
         {
             None
         }
@@ -196,55 +276,44 @@ fn issue(status: &Value, rows: &[Value]) -> Option<&'static str> {
 impl Inbox {
     fn remember(&mut self, row: &Value, action: &str, target: String, until: i64) {
         let key = fingerprint(row);
-        if action == "undo" {
-            self.preferences.remove(&key);
-        } else {
-            self.preferences.insert(
-                key,
-                Preference {
-                    action: action.into(),
-                    target,
-                    until,
-                    at: Utc::now().timestamp(),
-                },
-            );
-        }
-        if self.sample || cfg!(test) {
+        let choice = Preference {
+            action: action.into(),
+            target,
+            until,
+            at: Utc::now().timestamp(),
+        };
+        if self.sample || (cfg!(test) && self.updates.store.is_none()) {
+            if action == "undo" {
+                self.preferences.remove(&key);
+            } else {
+                self.preferences.insert(key, choice);
+            }
             return;
         }
-        if self.save().is_err() {
-            self.notice =
-                "This view choice lasts only until you close the app. Check storage access.".into();
-        }
-    }
-    // Only one-way version fingerprints and display preferences. No raw
-    // event IDs, calendar names, titles, provider operations or permissions.
-    fn save(&self) -> Result<(), ()> {
-        let path = prefs_path().ok_or(())?;
-        let dir = path.parent().ok_or(())?;
-        std::fs::create_dir_all(dir).map_err(|_| ())?;
-        if dir.canonicalize().map_err(|_| ())? != dir {
-            return Err(());
-        }
-        let tmp = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            Utc::now().timestamp_micros()
-        ));
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
+        match self
+            .updates
+            .store
+            .as_ref()
+            .and_then(|s| s.decide(key, choice).ok())
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            Some(state) => {
+                self.notice.clear();
+                self.updates.changed();
+                self.apply_choices(state);
+            }
+            None => {
+                self.notice = "Couldn’t save this choice. Check local storage and try again.".into()
+            }
         }
-        let mut file = options.open(&tmp).map_err(|_| ())?;
-        serde_json::to_writer(&mut file, &self.preferences).map_err(|_| ())?;
-        file.sync_all().map_err(|_| ())?;
-        drop(file);
-        std::fs::rename(tmp, path).map_err(|_| ())
     }
     fn pref(&self, row: &Value) -> Option<&Preference> {
+        if row["kind"] == "icloud-review"
+            && (apple_minutes(row) != Some(0)
+                || self.updates.read_failed
+                || !self.issues.is_empty())
+        {
+            return None;
+        }
         self.preferences.get(&fingerprint(row)).filter(|p| {
             (p.until == 0 || p.until > Utc::now().timestamp())
                 && (p.action != "link" || self.visible_targets.contains(&p.target))
@@ -266,15 +335,48 @@ impl Inbox {
             .and_then(|r| self.pref(r))
             .is_some_and(|p| matches!(p.action.as_str(), "hide" | "link"))
     }
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn open_invitations(&mut self) {
+        self.open("");
+        self.section = Section::Invitations;
+    }
+
+    fn back(&mut self) {
+        if self.preview.take().is_some() || self.bulk.take().is_some() {
+            return;
+        }
+        if !self.selected.is_empty() {
+            self.selected.clear();
+        } else if !self.query.is_empty() {
+            self.query.clear();
+        } else {
+            self.open = false;
+        }
+        self.focus_search = false;
+    }
+
     pub(super) fn open(&mut self, id: &str) {
         self.open = true;
+        self.focus_search = false;
         self.section = Section::Review;
-        self.selected = id.into();
+        self.selected = if !id.is_empty() && !self.rows.iter().any(|row| row["id"] == id) {
+            self.rows
+                .iter()
+                .find(|row| {
+                    row["kind"] == "icloud-review" && row["source_id"] == id && !self.answered(row)
+                })
+                .map_or_else(|| id.into(), |row| field(row, "id").to_owned())
+        } else {
+            id.into()
+        };
         self.preview = None;
         self.bulk = None;
         self.query.clear();
     }
-    pub(super) fn ingest(&mut self, page: &Page, paired: bool, sample: bool) {
+    pub(super) fn ingest(&mut self, page: &Page, paired: bool, sample: bool, device: bool) {
         if self.sample != sample || self.paired != paired {
             *self = Self {
                 sample,
@@ -282,19 +384,48 @@ impl Inbox {
                 ..Self::default()
             };
         }
-        if !self.loaded && !sample {
-            self.loaded = true;
-            if let Some(path) = prefs_path()
-                && path
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() < 4_194_304)
-                && let Ok(data) = std::fs::read(path)
-                && let Ok(p) = serde_json::from_slice(&data)
-            {
-                self.preferences = p;
-            }
+        self.updates.import = true;
+        if sample || device {
+            self.updates.read_failed = false;
+            self.rows.clear();
+            self.ingest_queue(&Value::Null, &page.items);
+        } else {
+            self.ingest_snapshot(&page.review_queue, &page.items);
         }
-        self.ingest_queue(&page.review_queue, &page.items);
+        if !sample && !page.errors.is_empty() {
+            self.read_failed();
+        }
+    }
+
+    fn incomplete(&self) -> bool {
+        self.report_missing || self.updates.read_failed || !self.issues.is_empty()
+    }
+
+    fn invalidate_choices(&mut self) {
+        self.preview = None;
+        self.bulk = None;
+        self.selection.clear();
+        self.verified.clear();
+        for row in &mut self.rows {
+            row["proofs"] = Value::Null;
+        }
+    }
+
+    pub(super) fn read_failed(&mut self) {
+        self.updates.read_failed = true;
+        self.invalidate_choices();
+    }
+
+    fn ingest_snapshot(&mut self, queue: &Value, events: &[Event]) {
+        if !valid_review_snapshot(queue, self.paired) {
+            self.read_failed();
+            return;
+        }
+        self.updates.read_failed = false;
+        self.ingest_queue(queue, events);
+        if !self.issues.is_empty() {
+            self.invalidate_choices();
+        }
     }
     fn ingest_queue(&mut self, queue: &Value, events: &[Event]) {
         self.checked = field(queue, "checked_at").into();
@@ -330,7 +461,7 @@ impl Inbox {
         }
         if (!self.issues.is_empty() || !queue.is_object()) && !self.sample {
             for previous in &self.rows {
-                if !seen.contains(field(previous, "id")) && previous["kind"] != "historical" {
+                if !seen.contains(field(previous, "id")) {
                     let mut stale = previous.clone();
                     stale["proofs"] = Value::Null;
                     stale["blocked"] = json!(
@@ -358,12 +489,26 @@ impl Inbox {
         self.rows = rows;
     }
     fn answered(&self, r: &Value) -> bool {
+        if r["kind"] == "icloud-review" {
+            return self.pref(r).is_some_and(|p| p.action == "separate");
+        }
         r["decision"].is_string() || self.pref(r).is_some()
     }
     fn needed(&self) -> usize {
-        self.rows.iter().filter(|r| !self.answered(r)).count() + self.issues.len()
+        self.rows.iter().filter(|r| !self.answered(r)).count()
+            + self.issues.len()
+            + usize::from(
+                (self.report_missing || self.updates.read_failed) && self.issues.is_empty(),
+            )
     }
     fn verify(&mut self, status: &Value) {
+        self.report_missing = status.is_null();
+        if self.report_missing {
+            self.preview = None;
+            self.bulk = None;
+            self.selection.clear();
+            return;
+        }
         if let Some(p) = self.waiting.take() {
             self.pending_checks.push(p);
         }
@@ -388,7 +533,7 @@ impl Inbox {
     }
     fn verify_one(&mut self, status: &Value) {
         let Some(p) = &self.waiting else { return };
-        if !self.issues.is_empty() {
+        if self.incomplete() {
             return;
         }
         if p["standalone"] == true {
@@ -512,10 +657,11 @@ impl Agenda {
         }
         self.review.verify(status);
         let mut clicked = false;
-        let service = usize::from(
-            issue(status, &self.review.rows).is_some() && self.review.issues.is_empty(),
-        );
-        let n = self.review.needed() + service + usize::from(self.error.is_some());
+        let service =
+            usize::from(issue(status, &self.review.rows).is_some() && !self.review.incomplete());
+        let n = self.review.needed()
+            + service
+            + usize::from(self.error.is_some() && !self.review.incomplete());
         let invites = self
             .page
             .items
@@ -551,8 +697,7 @@ impl Agenda {
                 })
                 .clicked()
         {
-            self.review.open("");
-            self.review.section = Section::Invitations;
+            self.review.open_invitations();
             clicked = true;
         }
         clicked
@@ -563,11 +708,15 @@ impl Agenda {
             return;
         }
         match (action, result) {
-            ("review", Ok(reply)) => {
-                self.review.notice = "Calendar evidence refreshed.".into();
-                self.review.ingest_queue(reply, &self.page.items);
+            ("sync-read" | "review", Ok(reply)) => {
+                self.review.ingest_snapshot(reply, &self.page.items);
+                if action == "review" && !self.review.incomplete() {
+                    self.review.notice.clear();
+                }
             }
+            ("sync-read", Err(_)) => self.review.read_failed(),
             ("classify", Ok(reply)) => {
+                self.review.updates.publish_check = true;
                 self.review.submitted = false;
                 self.review.preview = None;
                 self.review.bulk = None;
@@ -597,14 +746,10 @@ impl Agenda {
                 self.review.notice=if reply["standalone"]==true {"Decision saved. Checking the latest calendar evidence."} else {"Decision saved. Waiting for the primary’s scheduled check and a new calendar read."}.into();
             }
             ("classify" | "review", Err(_)) => {
-                self.review.submitted = false;
-                self.review.preview = None;
-                self.review.bulk = None;
-                self.review.selection.clear();
-                self.review.notice =
-                    "The full result is unconfirmed. Some selections may have been saved. Refresh and check Activity before deciding again.".into();
-                for row in &mut self.review.rows {
-                    row["proofs"] = Value::Null;
+                self.review.read_failed();
+                if action == "classify" {
+                    self.review.submitted = false;
+                    self.review.notice = "The full result is unconfirmed. Some selections may have been saved. Refresh and check Activity before deciding again.".into();
                 }
             }
             _ => {}
@@ -620,15 +765,34 @@ impl Agenda {
         if !self.review.open {
             return None;
         }
-        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.review.preview.take().is_none() && self.review.bulk.take().is_none() {
-                self.review.open = false;
+        let filter = egui::Id::new("review-query");
+        let keys = !self.actions.active()
+            && self.new_title.is_none()
+            && !self.nav.tools
+            && !ctx.is_popup_open();
+        if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if ctx.memory(|m| m.has_focus(filter)) {
+                ctx.memory_mut(|m| m.surrender_focus(filter));
+                self.review.query.clear();
+            } else {
+                self.review.back();
             }
-            return None;
+            if !self.review.open {
+                return None;
+            }
+        }
+        if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            self.review.preview = None;
+            self.review.bulk = None;
+            self.review.selected.clear();
+            self.review.focus_search = true;
         }
         let mut target = None;
         let mut go = None;
-        let offline = self.daily.offline || self.error.is_some() || !self.loaded;
+        let offline = self.daily.offline
+            || self.error.is_some()
+            || !self.loaded
+            || !self.page.errors.is_empty();
         let invitations: Vec<_> = self
             .page
             .items
@@ -644,33 +808,55 @@ impl Agenda {
                 ui.horizontal(|ui|{
                     ui.heading("Review");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                        if ui.button("Close").clicked(){self.review.open=false;}
+                        if ui.button("Close review").clicked(){self.review.open=false;}
                     });
                 });
                 ui.horizontal_wrapped(|ui|{
                     for (s,label) in [(Section::Review,"To review".to_string()),(Section::Invitations,format!("Invitations  {}",invitations.len())),(Section::Activity,"Activity".into())]{
                         if ui.selectable_label(self.review.section==s,label).clicked(){
-                            self.review.section=s;self.review.bulk=None;
+                            self.review.section=s;self.review.bulk=None;self.review.query.clear();
                             self.review.selected.clear();
                             self.review.preview=None;
                         }
                     }
                 });
-                let pending=worker.pending.keys().any(|j|matches!(j,Job::PairedReview(_)|Job::PairedSettings));
+                let pending=worker.pending.keys().any(|j|matches!(j,Job::PairedReview(_)|Job::PairedSettings|Job::Agenda(_)));
+                let missing_report = !self.sample && status.is_null();
+                let incomplete = self.review.incomplete() || offline || missing_report;
+                let locked = pending || incomplete;
+                let service = issue(status,&self.review.rows);
                 let paired=self.paired&&!self.sample;
                 ui.horizontal_wrapped(|ui|{
-                    if paired&&ui.add_enabled(!pending&&!offline,egui::Button::new("Refresh evidence")).clicked(){
-                        Inbox::send(ui,worker,"review",None);
+                    if missing_report {
+                        ui.label("Coverage unconfirmed. Your decisions are waiting for a current report.");
+                        if ui.add_enabled(!worker.pending.contains_key(&Job::Status),egui::Button::new("Check reports")).clicked(){target=Some("status");}
+                    } else if paired && !offline {
+                        if ui.add_enabled(!pending,egui::Button::new("Refresh evidence")).clicked(){
+                            Inbox::send(ui,worker,"review",None);
+                        }
+                    } else if !self.sample && !self.daily.offline && (incomplete || service.is_some())
+                        && ui.add_enabled(!pending && keys && self.loaded,egui::Button::new("Retry calendar read")).clicked(){
+                        self.read_agenda(ctx, worker, true);
                     }
                     if pending{ui.spinner();}
                     if let Ok(t)=DateTime::parse_from_rfc3339(&self.review.checked){
                         muted(ui,format!("Checked {}",t.with_timezone(&self.display_zone()).format("%b %-d · %-I:%M %p %Z")));
                     }
                 });
-                if offline{ui.label("Last known information. Read the calendars again before making a decision.");}
-                if !self.review.notice.is_empty(){ui.colored_label(view::PINE,&self.review.notice);}
+                if let Some(note)=self.review.updates.status(paired){muted(ui,note);}
+                if self.daily.offline { ui.label("Go online to check the latest calendar before deciding."); }
+                else if incomplete && !missing_report { ui.label("Review is incomplete. Showing last known results. Refresh before deciding."); }
+                if !missing_report && !self.review.notice.is_empty(){ui.colored_label(view::PINE,&self.review.notice);}
                 if self.review.selected.is_empty(){
-                    ui.add(egui::TextEdit::singleline(&mut self.review.query).hint_text("Find an event, date or calendar").desired_width(f32::INFINITY));
+                    let name=match self.review.section{
+                        Section::Invitations=>"Search invitations",Section::Review=>"Search review",Section::Activity=>"Search activity"
+                    };
+                    let edit=ui.add(egui::TextEdit::singleline(&mut self.review.query).id(filter).hint_text(name).desired_width(f32::INFINITY));
+                    ui.ctx().accesskit_node_builder(edit.id,|n|n.set_label(name));
+                    if self.review.focus_search && keys {
+                        edit.request_focus();
+                        self.review.focus_search=false;
+                    }
                 }
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt((&self.review.selected,self.review.section as u8)).show(ui,|ui|{
@@ -680,17 +866,24 @@ impl Agenda {
                         let row=self.review.rows.iter().find(|r|r["id"]==id).cloned()
                             .or_else(||self.page.items.iter().find(|e|e.id==id).map(row_for));
                         if let Some(row)=row{
-                            target=self.review.details(ui,worker,&row,&self.page.items,offline||pending);
-                            if self.page.items.iter().any(|e|e.id==id) && ui.button("Show on calendar").clicked(){go=Some(id);}
+                            target=self.review.details(ui,worker,&row,&self.page.items,locked);
+                            let source = if row["kind"]=="icloud-review" {field(&row,"source_id")} else {&id};
+                            if self.page.items.iter().any(|e|e.id==source) && ui.button("Show on calendar").clicked(){go=Some(source.to_owned());}
+                            for other in self.review.rows.iter().filter(|r|r["kind"]=="icloud-review" && r["source_id"]==source && r["id"]!=id){
+                                if ui.button(format!("Review iCloud · {}",when(other))).clicked(){
+                                    self.review.selected=field(other,"id").to_owned();
+                                    self.review.preview=None;
+                                }
+                            }
                         }else{
                             ui.label("This occurrence is no longer in the current results. Check Activity and refresh before acting.");
                         }
                         return;
                     }
                     if self.review.section==Section::Review{
-                        if self.review.select_panel(ui,worker,offline||pending) {return;}
+                        if self.review.select_panel(ui,worker,locked) {return;}
                         let mut issues=self.review.issues.clone();
-                        if let Some(msg)=issue(status,&self.review.rows)&&issues.is_empty(){issues.push(msg.into());}
+                        if let Some(msg)=service&&issues.is_empty()&&!missing_report{issues.push(msg.into());}
                         if self.error.is_some(){issues.push("The latest agenda read failed. Check your account and connection.".into());}
                         if !issues.is_empty(){
                             ui.strong("Needs attention");
@@ -700,7 +893,7 @@ impl Agenda {
                                     ui.horizontal_wrapped(|ui|{
                                         if ui.button("Sync health").clicked(){target=Some("health");}
                                         if ui.button("Accounts").clicked(){target=Some("accounts");}
-                                        if ui.button("Check reports").clicked(){target=Some("status");}
+                                        if !missing_report && ui.button("Check reports").clicked(){target=Some("status");}
                                     });
                                 }
                             });
@@ -718,7 +911,7 @@ impl Agenda {
                             ui.strong(format!("Waiting for verification · {}",action_label(field(check,"decision"))));
                             ui.label(format!("{} · {}",field(check,"calendar"),field(check,"title")));
                             if check["start"].is_string(){ui.label(when(check));}
-                            if let Some(row)=self.review.rows.iter().find(|v|v["id"]==check["id"]) {
+                            if !incomplete && let Some(row)=self.review.rows.iter().find(|v|v["id"]==check["id"]) {
                                 for dest in list(row,"destinations"){
                                     ui.label(format!("{} · {}",field(dest,"calendar"),if dest["minutes"]==0 && row["blocked"].is_null(){"Covered".to_string()}else{format!("{} min still unverified",dest["minutes"])}));
                                 }
@@ -748,12 +941,19 @@ impl Agenda {
                                 ui.set_min_width(ui.available_width());
                                 if section==Section::Review && !self.sample && selectable(row) {
                                     let mut picked=self.review.selection.contains(event_id);
-                                    if ui.add_enabled(!offline&&!pending&&(picked||self.review.selection.len()<12),
-                                        egui::Checkbox::new(&mut picked,"Select reservation")).changed() {
+                                    let checkbox=ui.add_enabled(!locked&&(picked||self.review.selection.len()<12),
+                                        egui::Checkbox::new(&mut picked,"Select reservation"));
+                                    ui.ctx().accesskit_node_builder(checkbox.id,|n|n.set_label(format!("Select reservation · {title} · {calendar} · {when}")));
+                                    if checkbox.changed() {
                                         toggle=Some((event_id.to_owned(),picked));
                                     }
                                 }
-                                if ui.button(RichText::new(title).strong().color(view::PINE)).clicked(){
+                                let open=ui.button(RichText::new(title).strong().color(view::PINE));
+                                let action=match section {
+                                    Section::Invitations=>"Open invitation",Section::Review=>"Review",Section::Activity=>"Open decision"
+                                };
+                                ui.ctx().accesskit_node_builder(open.id, |n|n.set_label(format!("{action} · {title} · {calendar} · {when}")));
+                                if open.clicked(){
                                     if section==Section::Invitations{go=Some(event_id.to_owned())}
                                     else{next=Some(event_id.to_owned());}
                                 }
@@ -762,6 +962,15 @@ impl Agenda {
                                 if section==Section::Activity{
                                     let state=self.review.pref(row).map_or_else(||field(row,"decision"),|p|p.action.as_str());
                                     ui.label(decision_label(row,state));
+                                }else if incomplete && section==Section::Review {
+                                    muted(ui,"Coverage needs a new check");
+                                }else if row["kind"]=="icloud-review" {
+                                    ui.label(field(row,"reason"));
+                                    ui.label(match apple_minutes(row){
+                                        Some(0)=>"Already covered".to_owned(),
+                                        Some(n)=>format!("{n} min open on iCloud"),
+                                        None=>"Coverage needs a new check".to_owned(),
+                                    });
                                 }else if let Some(n)=row["gap_minutes"].as_u64(){
                                     ui.label(format!("{} destinations · {n} uncovered min",list(row,"destinations").iter().filter(|d|d["minutes"].as_u64().is_some_and(|v|v>0)).count()));
                                 }else if section==Section::Invitations{ui.label("Open to respond");}
@@ -769,16 +978,25 @@ impl Agenda {
                         });
                     }
                     if let Some((id,picked))=toggle {if picked {self.review.selection.insert(id);} else {self.review.selection.remove(&id);}}
-                    if let Some(id)=next{self.review.open(&id);}
+                    if let Some(id)=next{
+                        self.review.selected=id;
+                        self.review.preview=None;
+                        self.review.bulk=None;
+                    }
                     if shown==0 && !(section==Section::Activity && (self.review.waiting.is_some() || !self.review.completed.is_empty())){
-                        muted(ui,if !query.is_empty(){"No matching entries."}else if section==Section::Invitations{"No unanswered invitations in the displayed dates."}else if section==Section::Activity{"No decisions in this window."}else if offline{"Waiting for a complete calendar read."}else{"No further decisions in the current results."});
+                        muted(ui,if !query.is_empty(){"No matching entries."}else if section==Section::Invitations{"No unanswered invitations in the displayed dates."}else if section==Section::Activity{"No decisions in this window."}else if incomplete || service.is_some() {"Waiting for a complete calendar read."}else{"No further decisions in the current results."});
                     }
                     if !self.sample&&!self.paired&&section==Section::Review&&ui.button("Compare calendar directions").clicked(){target=Some("migration");}
                 });
             });
         if let Some(id) = go {
-            self.show_event(&id);
-            self.review.open = false;
+            if self.show_event(&id) {
+                self.review.open = false;
+            } else {
+                self.review.notice =
+                    "The invitation changed. Refresh your calendar to see its latest status."
+                        .into();
+            }
         }
         if target.is_some_and(|s| s != "status") {
             self.review.open = false;
@@ -790,6 +1008,7 @@ impl Agenda {
 fn review_group(row: &Value) -> (u8, &'static str) {
     match field(row, "kind") {
         "checking" | "duplicate" => (0, "Needs attention"),
+        "icloud-review" if apple_minutes(row).is_none_or(|n| n == 0) => (0, "Needs attention"),
         "historical" => (2, "Organize my view"),
         _ => (1, "Time at risk"),
     }
@@ -815,6 +1034,66 @@ fn action_label(key: &str) -> &'static str {
 }
 
 impl Inbox {
+    fn apple_details(
+        &mut self,
+        ui: &mut Ui,
+        worker: &mut Worker,
+        row: &Value,
+        events: &[Event],
+        locked: bool,
+    ) -> Option<&'static str> {
+        if let Some(source) = events.iter().find(|e| row["source_id"] == e.id) {
+            ui.strong(&source.title);
+        }
+        muted(ui, field(row, "source_calendar"));
+        ui.label(field(row, "reason"));
+        let current = !locked
+            && self.paired
+            && !self.sample
+            && !self.updates.read_failed
+            && self.issues.is_empty();
+        ui.add_space(6.);
+        match apple_minutes(row) {
+            Some(0) if current => {
+                ui.strong("This time is already busy on iCloud.");
+                ui.label("Keep both entries. This choice only clears this review until the evidence changes.");
+                if self.answered(row) {
+                    if ui.button("Undo view choice").clicked() {
+                        self.remember(row, "undo", String::new(), 0);
+                    }
+                } else if ui.button("Keep separate").clicked() {
+                    self.remember(row, "separate", String::new(), 0);
+                }
+            }
+            Some(n) if current => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("{n} min open on iCloud"),
+                );
+                for span in list(&row["destinations"][0], "intervals") {
+                    if let (Some(start), Some(end)) = (span[0].as_str(), span[1].as_str()) {
+                        ui.label(super::range_label(start, end, false));
+                    }
+                }
+                ui.label("Check the original and iCloud availability. This stays in Review until the time is covered.");
+            }
+            _ => {
+                ui.label("Coverage is unconfirmed. Refresh the evidence before deciding.");
+            }
+        }
+        muted(ui, "Checking again leaves all calendar entries in place.");
+        if ui
+            .add_enabled(
+                !locked && self.paired && !self.sample,
+                egui::Button::new("Check iCloud again"),
+            )
+            .clicked()
+        {
+            Self::send(ui, worker, "review", None);
+        }
+        ui.button("Check sync health").clicked().then_some("health")
+    }
+
     fn details(
         &mut self,
         ui: &mut Ui,
@@ -833,6 +1112,9 @@ impl Inbox {
         let changed = row["kind"] == "changed";
         let duplicate = row["kind"] == "duplicate";
         ui.add_space(8.);
+        if row["kind"] == "icloud-review" {
+            return self.apple_details(ui, worker, row, events, locked);
+        }
         ui.strong(if row["kind"] == "checking" {
             "Why is this still pending?"
         } else if changed {
@@ -927,7 +1209,12 @@ impl Inbox {
         if let Some(d) = row["decision"].as_str() {
             ui.label(format!("Your choice · {}", decision_label(row, d)));
         }
-        if let Some(n) = row["unique_minutes"].as_u64() {
+        if self.incomplete() {
+            muted(
+                ui,
+                "Coverage needs a new check. These times are from the last read.",
+            );
+        } else if let Some(n) = row["unique_minutes"].as_u64() {
             ui.label(format!(
                 "{n} min at risk · {} min across destinations",
                 row["gap_minutes"]
@@ -939,7 +1226,9 @@ impl Inbox {
             view::card().show(ui,|ui|{
                 ui.set_min_width(ui.available_width());
                 ui.strong(field(destination,"calendar"));
-                if destination["minutes"]==0{
+                if self.incomplete() {
+                    muted(ui,"Awaiting coverage check");
+                } else if destination["minutes"]==0{
                     ui.label("Already covered · no additional time needed");
                 }else{
                     ui.label(format!("{} min open",destination["minutes"]));
@@ -1018,12 +1307,16 @@ impl Inbox {
                 "Select an option to preview. No invitations will be sent.",
             );
         }
-        if historical || row["decision"] == "copy" {
+        if !self.incomplete() && (historical || row["decision"] == "copy") {
             ui.separator();
             ui.strong("Organize this view");
             muted(
                 ui,
-                "These choices change the display on this device only. Show copies reveals hidden entries.",
+                if self.paired {
+                    "View choices sync privately between paired Macs. Calendar availability stays unchanged."
+                } else {
+                    "These choices affect this view only. Show copies reveals hidden entries."
+                },
             );
             if let Some(p) = self.pref(row) {
                 ui.label(action_label(&p.action));
@@ -1077,7 +1370,9 @@ impl Inbox {
                 .map_or(now + 3600, |t| (t.timestamp() - 900).min(now + 3600));
             if until > now && ui.button("Remind me in an hour or 15 min before").clicked() {
                 self.remember(row, "later", String::new(), until);
-                self.notice="Still visible on the calendar. Review will reopen automatically while the app is running.".into();
+                if self.pref(row).is_some() {
+                    self.notice="Still visible on the calendar. Review will reopen automatically while the app is running.".into();
+                }
             }
         } else if self.pref(row).is_some_and(|p| p.action == "later")
             && ui.button("Reopen now").clicked()
@@ -1098,6 +1393,104 @@ mod tests {
         "proofs":{"original":"unique-authorization","local":"different-authorization"},
         "destinations":[{"calendar":"Personal","creator":"owner@example.invalid","visibility":"Private","minutes":15,"intervals":[["2027-03-16T15:15:00Z","2027-03-16T15:30:00Z"]]},
         {"calendar":"Family","creator":"another@example.invalid","visibility":"Private","minutes":30,"intervals":[["2027-03-16T15:00:00Z","2027-03-16T15:30:00Z"]]}]})
+    }
+    fn apple() -> Value {
+        let mut row = hold();
+        row["id"] = json!("a".repeat(64));
+        row["kind"] = json!("icloud-review");
+        row["source_id"] = json!("b".repeat(64));
+        row["revision"] = json!("c".repeat(64));
+        row["calendar"] = json!("iCloud");
+        row["destinations"] = json!([{"calendar":"icloud","minutes":0,"intervals":[]}]);
+        row["gaps"] = json!([]);
+        row["gap_minutes"] = json!(0);
+        row["unique_minutes"] = json!(0);
+        row
+    }
+
+    #[test]
+    fn apple_choices_need_coverage_and_cannot_write_or_hide_a_gap() {
+        let mut screen = Screen::new();
+        let mut inbox = Inbox {
+            paired: true,
+            ..Default::default()
+        };
+        let mut row = apple();
+        inbox.ingest_queue(&json!({"items":[row]}), &[]);
+        inbox.open(field(&row, "source_id"));
+        assert_eq!(inbox.selected, field(&row, "id"));
+        for (clicked, remaining) in [
+            (None, 1),
+            (Some("Keep separate"), 0),
+            (None, 0),
+            (Some("Undo view choice"), 1),
+            (None, 1),
+            (Some("Keep separate"), 0),
+        ] {
+            screen.frame(clicked, |ui, w| {
+                inbox.details(ui, w, &row, &[], false);
+            });
+            assert_eq!(inbox.needed(), remaining);
+            assert!(screen.worker.last_args.is_none());
+        }
+        let old = row.clone();
+        for change in [
+            "revision",
+            "blocked",
+            "gaps",
+            "gap_minutes",
+            "unique_minutes",
+            "destinations",
+        ] {
+            let mut next = old.clone();
+            next[change] = if change == "blocked" {
+                json!("Stale result")
+            } else {
+                Value::Null
+            };
+            inbox.ingest_queue(&json!({"items":[next]}), &[]);
+            assert_eq!(inbox.needed(), 1);
+        }
+        row["gap_minutes"] = json!(15);
+        row["unique_minutes"] = json!(15);
+        row["destinations"][0]["minutes"] = json!(15);
+        row["destinations"][0]["intervals"] =
+            json!([["2027-03-16T15:15:00Z", "2027-03-16T15:30:00Z"]]);
+        row["gaps"] = row["destinations"].clone();
+        inbox.ingest_queue(&json!({"items":[row]}), &[]);
+        for click in [None, Some("Check iCloud again")] {
+            screen.frame(click, |ui, w| {
+                inbox.details(ui, w, &row, &[], false);
+            });
+            assert!(screen.has("15 min open"));
+            assert!(!screen.has("Keep separate") && !screen.has("Protect my time"));
+        }
+        assert_eq!(
+            screen.worker.last_args,
+            Some(words(&["paired-settings", "review"]))
+        );
+        assert_eq!(inbox.needed(), 1);
+        inbox.ingest_queue(&json!({"items":[old],"errors":["partial"]}), &[]);
+        assert_eq!(inbox.needed(), 2);
+        screen.frame(None, |ui, w| {
+            inbox.details(ui, w, &old, &[], true);
+        });
+        assert!(!screen.has("Keep separate"));
+    }
+
+    #[test]
+    fn apple_report_matches_only_the_corresponding_queue() {
+        let mut status = json!({"local_workers":[{"kind":"paired","state":"review","review":1,"delayed":0,
+            "routes":[{"to":"iCloud","state":"review"}]}]});
+        assert_eq!(issue(&status, &[apple()]), None);
+        assert!(issue(&status, &[hold()]).is_some());
+        for k in ["unresolved", "delayed", "review"] {
+            let mut other = status.clone();
+            other["local_workers"][0][k] = json!(if k == "review" { 2 } else { 1 });
+            assert!(issue(&other, &[apple()]).is_some());
+        }
+        status["local_workers"][0]["routes"][0]["to"] = json!("Other");
+        assert!(issue(&status, &[apple()]).is_some());
     }
     #[test]
     fn independent_review_uses_its_own_path_and_verifies_coverage() {
@@ -1232,6 +1625,189 @@ mod tests {
         assert!(inbox.rows[0]["proofs"].is_null());
     }
 
+    fn snapshot() -> Value {
+        json!({"items":[hold()],"history":[],"errors":[],"verified":["saved"],
+            "checked_at":"2027-03-16T15:20:00Z"})
+    }
+
+    #[test]
+    fn missing_sync_report_preserves_the_draft_and_offers_a_read_only_check() {
+        let mut app = Agenda {
+            loaded: true,
+            sample: false,
+            paired: true,
+            ..Agenda::initial(Some(super::super::Mode::Day))
+        };
+        app.actions.sample_composition();
+        let draft = app.actions.composition();
+        app.review.ingest_queue(&snapshot(), &[]);
+        app.open_review();
+        let mut screen = Screen::new();
+        app.review.preview = Some(hold());
+        app.review.bulk = Some(hold());
+        app.review.selection.insert("id-1".into());
+        screen.frame(None, |ui, _| {
+            app.review_header(ui, &Value::Null, false);
+        });
+        assert!(app.review.preview.is_none() && app.review.bulk.is_none());
+        assert!(app.review.selection.is_empty());
+        screen.events(vec![], |ctx, w| {
+            app.review_panel(ctx, w, &Value::Null);
+        });
+        assert!(screen.has("Coverage unconfirmed") && screen.has("Hold"));
+        assert!(!screen.has("min at risk"));
+        let mut choice = None;
+        screen.activate("Check reports", |ctx, w| {
+            choice = app.review_panel(ctx, w, &Value::Null);
+        });
+        assert_eq!(choice, Some("status"));
+        assert!(screen.worker.last_args.is_none());
+        assert!(app.has_local_draft());
+        assert_eq!(draft, app.actions.composition());
+        assert!(app.review.incomplete());
+        screen.frame(None, |ui, w| app.review.submit(ui, w, hold()));
+        assert!(screen.worker.last_args.is_none());
+        app.review.verify(&json!({"local_workers":[]}));
+        assert!(!app.review.incomplete());
+        assert!(app.review.preview.is_none() && app.review.bulk.is_none());
+    }
+
+    #[test]
+    fn bad_refresh_retains_cases_and_draft_but_never_stale_authority() {
+        let mut app = Agenda {
+            loaded: true,
+            paired: true,
+            new_title: Some("Unfinished".into()),
+            ..Default::default()
+        };
+        let mut screen = Screen::new();
+        let mut repeated = snapshot();
+        repeated["history"] = json!([hold()]);
+        let mut damaged = vec![Err("offline".into()), Ok(Value::Null), Ok(repeated)];
+        for key in ["items", "history", "errors", "verified", "checked_at"] {
+            let mut bad = snapshot();
+            bad.as_object_mut().unwrap().remove(key);
+            damaged.push(Ok(bad));
+        }
+        for (key, broken) in [
+            ("items", json!([{"id":""}])),
+            ("history", json!(false)),
+            ("verified", json!([1])),
+            ("errors", json!([null])),
+            ("checked_at", json!("x")),
+        ] {
+            let mut bad = snapshot();
+            bad[key] = broken;
+            damaged.push(Ok(bad));
+        }
+        for bad in damaged {
+            let page = Page {
+                review_queue: snapshot(),
+                ..Default::default()
+            };
+            app.review.ingest(&page, true, false, false);
+            assert!(!app.review.incomplete());
+            let choice = proposal(&app.review.rows[0], "original").unwrap();
+            app.review.preview = Some(choice.clone());
+            app.review.bulk = Some(json!({"selected":[choice]}));
+            app.review.selection.insert("id-1".into());
+            app.review_response("sync-read", &bad);
+            assert_eq!(app.review.rows.len(), 1);
+            assert!(app.review.incomplete());
+            assert!(app.review.verified.is_empty());
+            assert!(app.review.rows[0]["proofs"].is_null());
+            assert!(
+                app.review.selection.is_empty()
+                    && app.review.preview.is_none()
+                    && app.review.bulk.is_none()
+            );
+            screen.frame(None, |ui, w| app.review.submit(ui, w, choice.clone()));
+            assert!(screen.worker.last_args.is_none());
+            assert_eq!(app.new_title.as_deref(), Some("Unfinished"));
+        }
+        app.open_review();
+        let draw = |ctx: &egui::Context, w: &mut Worker| {
+            app.review_panel(ctx, w, &json!({}));
+        };
+        screen.events(vec![], draw);
+        assert!(screen.has("Review is incomplete"));
+        assert!(screen.has("Hold"));
+        assert!(!screen.has("min at risk"));
+        screen.activate("Refresh evidence", |ctx, w| {
+            app.review_panel(ctx, w, &json!({}));
+        });
+        assert_eq!(
+            screen.worker.last_args,
+            Some(words(&["paired-settings", "review"]))
+        );
+        app.review_response("review", &Ok(snapshot()));
+        assert_eq!(app.new_title.as_deref(), Some("Unfinished"));
+        assert!(!app.review.incomplete());
+        assert!(proposal(&app.review.rows[0], "original").is_some());
+        assert!(app.review.preview.is_none());
+    }
+
+    #[test]
+    fn partial_read_cannot_confirm_a_pending_decision_or_claim_an_empty_queue() {
+        let mut app = Agenda {
+            loaded: true,
+            ..Default::default()
+        };
+        app.open_review();
+        let mut screen = Screen::new();
+        app.review.ingest_snapshot(&json!({}), &[]);
+        screen.events(vec![], |ctx, w| {
+            app.review_panel(ctx, w, &json!({}));
+        });
+        assert!(!screen.has("No further decisions"));
+        assert!(screen.has("Waiting for a complete"));
+        let mut data = snapshot();
+        data.as_object_mut().unwrap().remove("history");
+        data["items"][0]["standalone"] = json!(true);
+        data["items"][0]["case"] = json!("a");
+        app.review.ingest_snapshot(&data, &[]);
+        app.review.waiting = Some(
+            json!({"id":"id-1","case":"a","submitted_at":1,"standalone":true,"decision":"local"}),
+        );
+        data["items"][0]["decision"] = json!("local");
+        data["errors"] = json!(["One account unavailable"]);
+        app.review.ingest_snapshot(&data, &[]);
+        app.review.verify(&json!({}));
+        assert!(app.review.waiting.is_some());
+        assert!(app.review.rows[0]["proofs"].is_null());
+        data["errors"] = json!([]);
+        app.review.ingest_snapshot(&data, &[]);
+        app.review.verify(&json!({}));
+        assert!(app.review.waiting.is_none());
+        assert_eq!(app.review.completed.len(), 1);
+    }
+
+    #[test]
+    fn retry_reads_the_same_calendar_without_resetting_selection_or_examples() {
+        let mut app = Agenda::default();
+        let mut screen = Screen::new();
+        screen.events(vec![], |ctx, w| app.load(ctx, w));
+        let args = screen.worker.last_args.take().unwrap();
+        let key = app.requested.clone();
+        screen.worker.pending.clear();
+        app.accept(&key, Err("Unavailable".into()));
+        app.open_review();
+        screen.events(vec![], |ctx, w| {
+            app.review_panel(ctx, w, &json!({}));
+        });
+        assert!(screen.has("Retry calendar read"));
+        screen.activate("Retry calendar read", |ctx, w| {
+            app.review_panel(ctx, w, &json!({}));
+        });
+        assert_eq!(screen.worker.last_args, Some(args));
+        assert_eq!(app.requested, key);
+        assert!(app.review.is_open());
+        app.review.ingest(&Page::default(), false, false, true);
+        assert!(!app.review.incomplete());
+        app.review.ingest(&Page::default(), false, true, false);
+        assert!(!app.review.incomplete());
+    }
+
     #[test]
     fn no_verified_restoration_from_a_missing_case_or_old_report() {
         let mut inbox = Inbox {
@@ -1253,6 +1829,8 @@ mod tests {
             &json!({"verified":["right-slot"],"checked_at":"1970-01-01T00:04:00Z"}),
             &[],
         );
+        inbox.verify(&Value::Null);
+        assert!(inbox.waiting.is_some() && inbox.completed.is_empty());
         inbox.verify(&status);
         assert!(inbox.waiting.is_none());
     }

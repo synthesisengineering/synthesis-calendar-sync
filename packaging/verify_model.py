@@ -23,6 +23,13 @@ CASES = [
 ]
 
 
+def activity_cases():
+    path = Path(__file__).resolve().parents[1] / "crates/core/tests/classifier.tsv"
+    for line in path.read_text(encoding="utf-8").splitlines():
+        label, title = line.split("\t", 1)
+        yield title, label
+
+
 def verify(cli, source):
     prepare_model.verify(source)
     with tempfile.TemporaryDirectory(prefix="calendar-example-") as folder:
@@ -44,7 +51,8 @@ def verify(cli, source):
             if success:
                 return json.loads(proc.stdout)
 
-        data = "".join(json.dumps(title) + "\n" for title, _ in CASES)
+        cases = [*CASES, *activity_cases()]
+        data = "".join(json.dumps(title) + "\n" for title, _ in cases)
         proc = subprocess.run(
             [*cmd, "local-inference"],
             input=data,
@@ -56,8 +64,16 @@ def verify(cli, source):
         lines = [json.loads(line) for line in proc.stdout.splitlines()]
         if lines and lines[-1] is None:
             lines.pop()
-        if lines != [category for _, category in CASES]:
-            raise ValueError(f"Unexpected classifications {lines!r}")
+        expected = [category for _, category in cases]
+        if len(lines) != len(expected):
+            raise ValueError("Incomplete offline classification results")
+        errors = [
+            i
+            for i, (got, want) in enumerate(zip(lines, expected, strict=True), 1)
+            if got != want
+        ]
+        if errors:
+            raise ValueError(f"Unexpected classification at invented cases {errors}")
         choose = ("setup", "--model", "smollm2-135m")
         active = action(*choose)
         if not active.get("example_passed"):
@@ -73,7 +89,7 @@ def verify(cli, source):
         if action("status")["model"] != lite["model"]:
             raise ValueError("An invalid model replaced the prior selection")
         print(
-            "Verified ten invented decisions, opt-in, pause, resume and safe recovery."
+            f"Verified {len(cases)} invented decisions, opt-in, pause, resume and safe recovery."
         )
 
 

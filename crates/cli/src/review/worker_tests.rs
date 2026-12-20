@@ -62,8 +62,9 @@ fn confirmed_review_keeps_the_exact_survivor_and_next_pass_writes_nothing() -> R
     let lease = coordination::testing_lease(authority.path())?;
     let tracked = s.tracked(&r.id)?;
     for t in tracked.values() {
-        lease.adopt(&r.id, t)?;
+        lease.adopt(&r.id, t, None)?;
     }
+    let tracked = recover(&s, &r, &writer, &lease)?.confirmed;
     let project = |rows: &[Event]| projection(&s, &r, &Audience::Unknown, src, rows, &w, &mut None);
     assert!(project(&writer.rows.borrow())?.is_empty());
     let plan = managed::inspect(

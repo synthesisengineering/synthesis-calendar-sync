@@ -95,6 +95,7 @@ impl Rig {
 fn intent(kind: Kind, previous: Option<Receipt>) -> Intent {
     let route = "a".repeat(24);
     Intent {
+        source_remote: None,
         mirror: Mirror {
             key: format!("scs1-{}-{}", route, "b".repeat(32)),
             title: "Busy".into(),
@@ -376,7 +377,8 @@ fn healthy_pending_polls_keep_travel_until_explicit_return_and_preserve_gap() ->
 fn expired_writer_delayed_dispatch_and_100_unknown_replies_are_fenced() -> Result<()> {
     let rig = Rig::new()?;
     let p = rig.dir.path();
-    let op = intent(Kind::Put, Some(receipt("r", "old")));
+    let mut op = intent(Kind::Put, Some(receipt("r", "old")));
+    op.source_remote = Some("moved-original".into());
     let key = op.mirror.key.clone();
     let id = token(&rig.home, p, 101, &fence(1), &op)?;
     rig.home.send(p, 101, dispatch(&fence(1), &op, &id))?;
@@ -464,6 +466,11 @@ fn expired_writer_delayed_dispatch_and_100_unknown_replies_are_fenced() -> Resul
     )?)?;
     assert!(journal.pending.is_empty());
     assert_eq!(journal.confirmed[0].receipt, exact.receipt);
+    assert_eq!(
+        journal.sources.get(&key).map(String::as_str),
+        Some("moved-original")
+    );
+    assert!(!serde_json::to_string(&journal.confirmed)?.contains("moved-original"));
     assert!(
         rig.home
             .send(p, 111, dispatch(&fence(1), &op, &id))

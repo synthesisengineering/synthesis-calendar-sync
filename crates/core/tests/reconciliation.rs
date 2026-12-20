@@ -227,6 +227,73 @@ fn rewording_guidance_updates_the_owned_block_once() -> Result<()> {
 }
 
 #[test]
+fn private_choice_is_bound_to_one_revision_and_does_not_expand_visibility() -> Result<()> {
+    let mut r = route();
+    let mut original = event("s", 9);
+    original.etag = Some("first".into());
+    let reference = r.source_ref(&original.id);
+    let version = r.correction_version(&original).unwrap();
+    let render = |r: &Route, e: &Event, viewers: &Audience, reason: &str| -> Result<Change> {
+        Ok(reconcile(
+            r,
+            viewers,
+            std::slice::from_ref(e),
+            &[],
+            &BTreeMap::new(),
+            &window(),
+            |_| Decision::unknown(reason),
+        )?
+        .remove(0))
+    };
+    let uncertain = "Uncertain classification";
+    r.overrides.insert(reference.clone(), Category::Family);
+    let before = r.approval(&audience())?;
+    r.approved = Some(before.clone());
+    assert_eq!(
+        render(&r, &original, &audience(), uncertain)?.mirror.title,
+        "Busy"
+    );
+    assert!(
+        r.correct(&reference, Some(Category::Family), Some("bad"))
+            .is_err()
+    );
+    assert_eq!(r.approved.as_deref(), Some(before.as_str()));
+    r.correct(&reference, Some(Category::Family), Some(&version))?;
+    assert!(r.approved.is_none());
+    assert_ne!(r.approval(&audience())?, before);
+    let mut r: Route = serde_json::from_slice(&serde_json::to_vec(&r)?)?;
+    assert_eq!(
+        render(&r, &original, &audience(), uncertain)?.mirror.title,
+        "Ask first — family commitment"
+    );
+    for reason in [
+        "Local model unavailable",
+        "Possible Notion copy",
+        "Busy-only visibility",
+    ] {
+        assert_eq!(
+            render(&r, &original, &audience(), reason)?.mirror.title,
+            "Busy"
+        );
+    }
+    for readers in [Audience::Unknown, Audience::Readers(vec!["other".into()])] {
+        assert_eq!(
+            render(&r, &original, &readers, uncertain)?.mirror.title,
+            "Busy"
+        );
+    }
+    for tag in [Some("changed".into()), None] {
+        original.etag = tag;
+        let stale = render(&r, &original, &audience(), uncertain)?;
+        assert_eq!(stale.mirror.title, "Busy");
+        assert!(stale.status.contains("changed"));
+    }
+    r.correct(&reference, None, None)?;
+    assert_eq!(r.approval(&audience())?, route().approval(&audience())?);
+    Ok(())
+}
+
+#[test]
 fn audience_and_model_failure_cannot_upgrade_a_title() -> Result<()> {
     let mut r = route();
     let all = [

@@ -663,6 +663,9 @@ fn person(ui: &mut Ui, g: &Guest, i: usize) {
     }
 }
 pub(super) fn open(ui: &mut Ui, text: &str, url: &str, emphasis: bool) {
+    open_named(ui, text, url, emphasis, text);
+}
+pub(super) fn open_named(ui: &mut Ui, text: &str, url: &str, emphasis: bool, label: &str) {
     if !url.starts_with("https://") {
         return;
     }
@@ -674,7 +677,10 @@ pub(super) fn open(ui: &mut Ui, text: &str, url: &str, emphasis: bool) {
     )
     .fill(if emphasis { PINE } else { WASH })
     .min_size(vec2(66., 32.));
-    if ui.add(button).on_hover_text(url).clicked() {
+    let button = ui.add(button).on_hover_text(url);
+    ui.ctx()
+        .accesskit_node_builder(button.id, |node| node.set_label(label));
+    if button.clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
 }
@@ -967,15 +973,29 @@ impl Agenda {
         self.selection = None;
     }
 
-    pub fn show_event(&mut self, id: &str) {
-        if let Some(e) = self.page.items.iter().find(|e| e.id == id) {
-            self.nav.query.clear();
-            self.nav.jump = true;
-            self.nav.compact_open = true;
-            self.filter = None;
-            self.show_all = !self.review.visible(id);
-            self.selection = Some(key(e));
-        }
+    pub fn show_event(&mut self, id: &str) -> bool {
+        let Some(parent) = self
+            .page
+            .items
+            .iter()
+            .find(|e| e.id == id || e.invitations.iter().any(|i| i.id == id))
+        else {
+            return false;
+        };
+        // Direct a reply to the selected account even when the original and
+        // a second invitation are grouped on the calendar.
+        let child = parent
+            .invitations
+            .iter()
+            .find(|i| i.id == id && i.endpoint.is_some());
+        let event = child.unwrap_or(parent);
+        self.nav.query.clear();
+        self.nav.jump = true;
+        self.nav.compact_open = true;
+        self.filter = child.and_then(|i| i.endpoint.clone());
+        self.show_all = !self.review.visible(&event.id);
+        self.selection = Some(key(event));
+        true
     }
     fn navigate(&mut self, day: NaiveDate) {
         if !(1901..=9998).contains(&day.year()) {
@@ -1031,6 +1051,10 @@ impl Agenda {
                     self.paired = true;
                 }
                 if connected && ui.button("Connected calendars").clicked() {
+                    #[cfg(target_os = "macos")]
+                    if !self.remember_device(&[]) {
+                        return;
+                    }
                     self.switch(false);
                 }
                 if self.sample && ui.button("Five commitments example").clicked() {
@@ -1148,20 +1172,31 @@ impl Agenda {
             if sidebar {
                 ui.label(RichText::new(title).size(25.).family(view::semibold()));
             } else {
-                ui.menu_button(
-                    RichText::new(format!("{title}  ▾"))
-                        .size(21.)
-                        .family(view::semibold()),
-                    |ui| {
-                        ui.set_width(208.);
-                        if let Some(day) =
-                            mini_month(ui, self.anchor, &mut self.nav.month, false, today)
-                        {
-                            self.navigate(day);
-                            ui.close();
-                        }
-                    },
-                );
+                let date_menu = ui
+                    .menu_button(
+                        RichText::new(format!("{title}    "))
+                            .size(21.)
+                            .family(view::semibold()),
+                        |ui| {
+                            ui.set_width(208.);
+                            if let Some(day) =
+                                mini_month(ui, self.anchor, &mut self.nav.month, false, today)
+                            {
+                                self.navigate(day);
+                                ui.close();
+                            }
+                        },
+                    )
+                    .response;
+                let center = date_menu.rect.right_center() - vec2(14., 0.);
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        center + vec2(-4., -2.),
+                        center + vec2(0., 2.),
+                        center + vec2(4., -2.),
+                    ],
+                    Stroke::new(1.6_f32, MUTED),
+                ));
             }
             if self.anchor == today && !self.sample {
                 chip(ui, "Today", PINE, WASH);
@@ -1187,10 +1222,7 @@ impl Agenda {
                     ui.close();
                 }
                 small(ui, "D Day · W Week · M Month · A Agenda · T Today");
-                small(
-                    ui,
-                    "Left / right to navigate · Up / down to select · R to review",
-                );
+                small(ui, "← → Dates · ↑ ↓ Events · R Review · I Invitations");
             });
             if self.can_create()
                 && self.editable_date()
@@ -1321,7 +1353,7 @@ impl Agenda {
     }
 
     fn keys(&mut self, ui: &Ui) {
-        if self.actions.active() {
+        if self.actions.active() || self.review.is_open() || ui.ctx().is_popup_open() {
             return;
         }
         if self.can_create()
@@ -1365,10 +1397,16 @@ impl Agenda {
         if pressed(M) {
             self.mode = Mode::Month;
         }
-        if !self.daily.offline
-            && pressed(R)
-            && let Some((_, id)) = &self.selection
-        {
+        if !self.sample && pressed(I) {
+            self.review.open_invitations();
+        } else if !self.sample && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, R)) {
+            self.open_review();
+        } else if !self.sample && pressed(R) {
+            let id = self
+                .selection
+                .as_ref()
+                .map(|(_, id)| id.as_str())
+                .unwrap_or("");
             self.review.open(id);
         }
         if pressed(A) {
@@ -1494,13 +1532,7 @@ impl Agenda {
             });
             return;
         }
-        if !self.sample
-            && !self.daily.offline
-            && self.error.is_none()
-            && self.page.errors.is_empty()
-        {
-            self.daily.remind(&mut main, &self.page, now);
-        }
+
         if let Some(error) = &self.error {
             main.colored_label(Color32::DARK_RED, error);
             if main.button("Retry calendar").clicked() {
@@ -1568,6 +1600,12 @@ impl Agenda {
         let initial = active
             .first()
             .or(next.first())
+            .or_else(|| {
+                let day = dates.iter().find(|day| day.date == self.anchor)?;
+                chronological
+                    .iter()
+                    .find(|e| !e.standalone_copy && day.bounds(e).is_some())
+            })
             .or_else(|| chronological.iter().find(|e| !e.standalone_copy))
             .or(chronological.first())
             .map(|e| key(e));
@@ -1579,10 +1617,14 @@ impl Agenda {
         let mut jump = self.nav.jump || (self.selection.is_none() && selected.is_some());
         let mut find_event = !self.nav.query.is_empty();
         self.nav.jump = false;
-        let mut open_sheet = !self.actions.active()
+        let keyboard = !self.actions.active()
+            && !self.review.is_open()
+            && !self.nav.tools
+            && self.new_title.is_none()
             && !ui.ctx().wants_keyboard_input()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if !ui.ctx().wants_keyboard_input() && !chronological.is_empty() {
+            && !ui.ctx().is_popup_open();
+        let mut open_sheet = keyboard && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if keyboard && !chronological.is_empty() {
             let step = main.input(|i| {
                 i32::from(i.key_pressed(egui::Key::ArrowDown))
                     - i32::from(i.key_pressed(egui::Key::ArrowUp))
@@ -1823,6 +1865,88 @@ impl Agenda {
 mod tests {
     use super::*;
     use crate::test_ui::Screen;
+    fn draw_keys(agenda: &mut Agenda, ctx: &egui::Context, w: &mut Worker) {
+        agenda.review_panel(ctx, w, &json!({}));
+        egui::CentralPanel::default().show(ctx, |ui| agenda.keys(ui));
+    }
+    #[test]
+    fn review_keys_search_back_and_draft_boundaries() {
+        use egui::{Key, Modifiers};
+        let mut app = Agenda {
+            loaded: true,
+            ..Default::default()
+        };
+        let mut screen = Screen::new();
+        screen.key(Key::R, Modifiers::NONE, |c, w| draw_keys(&mut app, c, w));
+        screen.events(vec![], |c, w| draw_keys(&mut app, c, w));
+        assert!(screen.has("Search review") && screen.has("Close review"));
+        screen.key(Key::F, Modifiers::COMMAND, |c, w| draw_keys(&mut app, c, w));
+        screen.events(vec![egui::Event::Text("travel".into())], |c, w| {
+            draw_keys(&mut app, c, w)
+        });
+        assert!(screen.has("No matching entries"));
+        screen.key(Key::Escape, Modifiers::NONE, |c, w| {
+            draw_keys(&mut app, c, w)
+        });
+        assert!(app.review.is_open());
+        assert!(screen.has("No further decisions"));
+        screen.key(Key::Escape, Modifiers::NONE, |c, w| {
+            draw_keys(&mut app, c, w)
+        });
+        assert!(!app.review.is_open());
+        app.selection = Some(("Sample".into(), "missing".into()));
+        screen.key(Key::R, Modifiers::NONE, |c, w| draw_keys(&mut app, c, w));
+        screen.events(vec![], |c, w| draw_keys(&mut app, c, w));
+        assert!(screen.has("All decisions"));
+        screen.key(Key::Escape, Modifiers::NONE, |c, w| {
+            draw_keys(&mut app, c, w)
+        });
+        assert!(screen.has("Search review"));
+        app.actions.sample_composition();
+        let draft = app.actions.composition();
+        for key in [Key::Escape, Key::I, Key::R, Key::ArrowLeft] {
+            screen.key(key, Modifiers::NONE, |c, w| draw_keys(&mut app, c, w));
+        }
+        assert!(app.review.is_open());
+        assert!(screen.has("Search review"));
+        assert_eq!(draft, app.actions.composition());
+        assert!(screen.worker.last_args.is_none());
+    }
+
+    #[test]
+    fn invitation_shortcut_and_accessible_action_open_the_selected_guest_account() {
+        use egui::{Key, Modifiers};
+        let mut app = Agenda {
+            loaded: true,
+            ..Default::default()
+        };
+        let mut screen = Screen::new();
+        let mut row = json!({"id":"second","calendar":"Second","endpoint":"two","title":"Open studio","start":"2027-03-16T16:00:00Z","end":"2027-03-16T17:00:00Z","response":"needsAction"});
+        let other = row.clone();
+        row["id"] = json!("first");
+        row["calendar"] = json!("First");
+        row["endpoint"] = json!("one");
+        row["response"] = json!("accepted");
+        row["invitations"] = json!([other]);
+        app.page.items = vec![serde_json::from_value(row).unwrap()];
+        screen.key(Key::I, Modifiers::NONE, |c, w| draw_keys(&mut app, c, w));
+        screen.events(vec![], |c, w| draw_keys(&mut app, c, w));
+        assert!(screen.has("Search invitations"));
+        assert!(!screen.has("Open invitation · Open studio · First"));
+        screen.activate("Open invitation · Open studio · Second", |c, w| {
+            draw_keys(&mut app, c, w)
+        });
+        assert!(!app.review.is_open());
+        assert_eq!(app.filter.as_deref(), Some("two"));
+        assert_eq!(
+            app.selection,
+            Some(("Second".to_string(), "second".to_string()))
+        );
+        assert!(app.nav.compact_open && screen.worker.last_args.is_none());
+        screen.key(Key::R, Modifiers::SHIFT, |c, w| draw_keys(&mut app, c, w));
+        screen.events(vec![], |c, w| draw_keys(&mut app, c, w));
+        assert!(screen.has("Search review"));
+    }
     #[test]
     fn choosing_an_event_displays_the_whole_guest_list_notes_and_files_without_expansion() {
         let today = Local::now().date_naive();

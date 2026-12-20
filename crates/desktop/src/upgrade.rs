@@ -60,6 +60,10 @@ impl Launch {
 pub fn notice(ctx: &egui::Context, draft: bool) {
     egui::TopBottomPanel::top("new-calendar-version").show(ctx,|ui|{
         ui.strong("A new version of Synthesis Calendar is installed");
+        if calendar_sync_providers::STORE_EDITION {
+            ui.label(if draft {"Save your draft before closing. Reopen Calendar to use the new tools and resume scheduled checks."} else {"Reopen Calendar to use the new tools and resume scheduled checks."});
+            return;
+        }
         ui.label(if draft {"Keep your draft in encrypted storage or copy your changes before closing this window. Open the updated app to send. Background sync continues."}else{"Reopen Synthesis Calendar to use the updated tools. This window shows the last read. Background sync continues."});
     });
 }

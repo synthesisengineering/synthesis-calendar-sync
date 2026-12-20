@@ -1,5 +1,6 @@
 //! Original event actions. No automatic write on launch, selection or refresh.
 use super::*;
+use crate::guest_picker;
 use chrono::{NaiveDateTime, NaiveTime, TimeDelta, Utc};
 use egui::{Align, Button, Layout, ScrollArea, TextEdit, vec2};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -140,6 +141,8 @@ struct Draft {
     control: Option<Control>,
     nonce: String,
     guests: String,
+    #[serde(default)]
+    guest_input: String,
     initial: Option<Values>,
     values: Values,
     response: Option<String>,
@@ -201,6 +204,7 @@ impl Draft {
             control: None,
             nonce: nonce.iter().map(|n| format!("{n:02x}")).collect(),
             guests: String::new(),
+            guest_input: String::new(),
             initial: None,
             values,
             response: None,
@@ -249,6 +253,7 @@ impl Draft {
             selection: None,
             old_guests: guests.clone(),
             guests,
+            guest_input: String::new(),
             organizer: e.organizer.clone().unwrap_or_default(),
             cancel: false,
             confirm: false,
@@ -288,13 +293,21 @@ impl Draft {
         Ok(())
     }
     fn invitees(&self) -> Vec<&str> {
-        self.guests
-            .split([',', ';', ' ', '\n', '\t'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        guest_picker::addresses(&self.guests)
+            .chain(guest_picker::addresses(&self.guest_input))
             .collect()
     }
     fn request(&self) -> Result<Value, &'static str> {
+        if !self.cancel
+            && self.response.is_none()
+            && (!guest_picker::valid_list(&self.invitees(), &self.account)
+                || (!self.guest_input.trim().is_empty()
+                    && guest_picker::addresses(&self.guest_input).next().is_none()))
+        {
+            return Err(
+                "Select a name or enter a full email. Exclude yourself and repeated guests.",
+            );
+        }
         let mut value = json!({"account":self.account,"zone":self.zone});
         if let Some(c) = &self.control {
             value["event"] = json!(c.event);
@@ -352,18 +365,13 @@ impl Draft {
             value["notify"] = json!(c.shared || !self.invitees().is_empty());
         } else {
             let guests = self.invitees();
-            if guests
-                .iter()
-                .any(|a| !a.contains('@') || a.eq_ignore_ascii_case(&self.account))
-            {
-                return Err("Check the guest list and exclude your own address.");
-            }
             value["mode"] = json!("create");
             value["notify"] = json!(!guests.is_empty());
             value["nonce"] = json!(self.nonce);
             value["guests"] = json!(guests);
         }
-        let guests_changed = self.control.is_some() && self.guests != self.old_guests;
+        let guests_changed = self.control.is_some()
+            && (!self.guest_input.trim().is_empty() || self.guests != self.old_guests);
         let set_zone = self.event_zone && !self.values.all_day;
         let repeats = self.occurrences > 1;
         if repeats && self.repeating {
@@ -452,10 +460,18 @@ impl Draft {
             "Create and send invitations"
         }
     }
-    fn form(&mut self, ui: &mut Ui, accounts: &[String], providers: &BTreeMap<String, Value>) {
+    fn form(
+        &mut self,
+        ui: &mut Ui,
+        accounts: &[String],
+        providers: &BTreeMap<String, Value>,
+        picker: &mut guest_picker::Picker,
+        online: bool,
+    ) {
         let standalone = self.selection.is_some();
         let account = providers.get(&self.account);
         let outlook = account.is_some_and(|p| p["kind"] == "outlook");
+        let device = account.is_some_and(|p| p["kind"] == "device");
         let service = if outlook { "Outlook" } else { "Google" };
         let identity = account
             .and_then(|p| p["identity"].as_str())
@@ -517,7 +533,9 @@ impl Draft {
             }
             return;
         }
-        if let Some(control) = &self.control {
+        if let Some(control) = &self.control
+            && !device
+        {
             ui.checkbox(
                 &mut self.cancel,
                 if control.shared {
@@ -571,11 +589,15 @@ impl Draft {
             if self.control.is_none() {
                 egui::ComboBox::from_id_salt("owner-calendar")
                     .width(285.)
-                    .selected_text(&self.account)
+                    .selected_text(source_name(&self.account, providers))
                     .show_ui(ui, |ui| {
                         for account in accounts {
                             if ui
-                                .selectable_value(&mut self.account, account.clone(), account)
+                                .selectable_value(
+                                    &mut self.account,
+                                    account.clone(),
+                                    source_name(account, providers),
+                                )
                                 .changed()
                                 && standalone
                             {
@@ -587,7 +609,7 @@ impl Draft {
                         }
                     });
             } else {
-                ui.strong(&self.account);
+                ui.strong(source_name(&self.account, providers));
             }
         });
         if standalone {
@@ -728,123 +750,136 @@ impl Draft {
             &mut v.place,
             "Room, address or https:// meeting link",
         );
-        let can_add = !standalone
-            || providers
-                .get(&self.account)
-                .is_some_and(|p| p["conference"] == true);
-        if self.existing_call {
-            muted(
-                ui,
-                "Existing call details stay attached. Use the original calendar to replace the call.",
-            );
-        } else if can_add {
-            ui.checkbox(
-                &mut self.conference,
-                if providers
+        if !device {
+            let can_add = !standalone
+                || providers
                     .get(&self.account)
-                    .is_some_and(|p| p["kind"] == "outlook")
-                {
-                    "Add a Teams meeting"
-                } else {
-                    "Add a Google Meet call"
-                },
-            );
-            if self.conference {
+                    .is_some_and(|p| p["conference"] == true);
+            if self.existing_call {
                 muted(
                     ui,
-                    "Everyone invited to this event can see the new call link.",
+                    "Existing call details stay attached. Use the original calendar to replace the call.",
+                );
+            } else if can_add {
+                ui.checkbox(
+                    &mut self.conference,
+                    if providers
+                        .get(&self.account)
+                        .is_some_and(|p| p["kind"] == "outlook")
+                    {
+                        "Add a Teams meeting"
+                    } else {
+                        "Add a Google Meet call"
+                    },
+                );
+                if self.conference {
+                    muted(
+                        ui,
+                        "Everyone invited to this event can see the new call link.",
+                    );
+                }
+            } else {
+                muted(
+                    ui,
+                    "This calendar did not confirm permission to create an online meeting. Paste an existing link above.",
                 );
             }
-        } else {
-            muted(
+            picker.show(
                 ui,
-                "This calendar did not confirm permission to create an online meeting. Paste an existing link above.",
+                &self.account,
+                providers.get(&self.account),
+                &mut self.guests,
+                &mut self.guest_input,
+                online,
             );
-        }
-        entry(
-            ui,
-            "Invite guests",
-            &mut self.guests,
-            "Email addresses separated by commas",
-        );
-        if self.control.as_ref().is_some_and(|c| c.shared) {
-            muted(
-                ui,
-                format!(
-                    "{service} may notify all guests, including people removed from the meeting. Current guests · {}",
-                    self.old_guests
-                ),
-            );
-        }
-        if !self.repeating {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Repeat");
-                if ui.selectable_label(self.occurrences == 1, "Once").clicked() {
-                    self.occurrences = 1;
-                }
-                for (daily, label) in [(true, "Daily"), (false, "Weekly")] {
-                    if ui
-                        .selectable_label(self.occurrences > 1 && self.daily == daily, label)
-                        .clicked()
-                    {
-                        self.daily = daily;
-                        self.occurrences = self.occurrences.max(2);
-                    }
-                }
-                if self.occurrences > 1 {
-                    let maximum = if standalone {
-                        99
-                    } else if self.daily {
-                        30
-                    } else {
-                        5
-                    };
-                    self.occurrences = self.occurrences.min(maximum);
-                    ui.add(egui::DragValue::new(&mut self.occurrences).range(2..=maximum));
-                    ui.label("occurrences");
-                }
-            });
-            if self.occurrences > 1 {
+            if self.control.as_ref().is_some_and(|c| c.shared) {
                 muted(
                     ui,
                     format!(
-                        "Includes the first occurrence. The whole series uses {}.",
-                        self.display
+                        "{service} may notify all guests, including people removed from the meeting. Current guests · {}",
+                        self.old_guests
                     ),
                 );
-                if !standalone {
-                    muted(ui, "Every occurrence must fit within the next 30 days.");
+            }
+            if !self.repeating {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Repeat");
+                    if ui.selectable_label(self.occurrences == 1, "Once").clicked() {
+                        self.occurrences = 1;
+                    }
+                    for (daily, label) in [(true, "Daily"), (false, "Weekly")] {
+                        if ui
+                            .selectable_label(self.occurrences > 1 && self.daily == daily, label)
+                            .clicked()
+                        {
+                            self.daily = daily;
+                            self.occurrences = self.occurrences.max(2);
+                        }
+                    }
+                    if self.occurrences > 1 {
+                        let maximum = if standalone {
+                            99
+                        } else if self.daily {
+                            30
+                        } else {
+                            5
+                        };
+                        self.occurrences = self.occurrences.min(maximum);
+                        ui.add(egui::DragValue::new(&mut self.occurrences).range(2..=maximum));
+                        ui.label("occurrences");
+                    }
+                });
+                if self.occurrences > 1 {
+                    muted(
+                        ui,
+                        format!(
+                            "Includes the first occurrence. The whole series uses {}.",
+                            self.display
+                        ),
+                    );
+                    if !standalone {
+                        muted(ui, "Every occurrence must fit within the next 30 days.");
+                    }
                 }
+            } else {
+                muted(
+                    ui,
+                    "This change applies to one occurrence. Open the original calendar to change the series.",
+                );
+            }
+            ui.menu_button(
+                match self.reminder {
+                    None => "Keep provider reminders".to_string(),
+                    Some(-1) => "Use provider defaults".into(),
+                    Some(0) => "Turn off provider reminders".into(),
+                    Some(m) => format!("Provider alert · {m} min before"),
+                },
+                |ui| {
+                    ui.selectable_value(&mut self.reminder, None, "Keep provider reminders");
+                    if providers
+                        .get(&self.account)
+                        .is_none_or(|p| p["kind"] != "outlook")
+                    {
+                        ui.selectable_value(&mut self.reminder, Some(-1), "Use provider defaults");
+                    }
+                    ui.selectable_value(&mut self.reminder, Some(0), "No provider alerts");
+                    for m in [5, 10, 15, 30, 60] {
+                        ui.selectable_value(
+                            &mut self.reminder,
+                            Some(m),
+                            format!("{m} minutes before"),
+                        );
+                    }
+                },
+            );
+            if self.reminder.is_some() {
+                muted(ui, "This replaces your provider alerts for this event.");
             }
         } else {
             muted(
                 ui,
-                "This change applies to one occurrence. Open the original calendar to change the series.",
+                "Personal appointment on this Mac. The calendar’s sharing settings apply. Use the original calendar to invite guests or set alerts.",
             );
-        }
-        ui.menu_button(
-            match self.reminder {
-                None => "Keep provider reminders".to_string(),
-                Some(-1) => "Use provider defaults".into(),
-                Some(0) => "Turn off provider reminders".into(),
-                Some(m) => format!("Provider alert · {m} min before"),
-            },
-            |ui| {
-                ui.selectable_value(&mut self.reminder, None, "Keep provider reminders");
-                if providers
-                    .get(&self.account)
-                    .is_none_or(|p| p["kind"] != "outlook")
-                {
-                    ui.selectable_value(&mut self.reminder, Some(-1), "Use provider defaults");
-                }
-                ui.selectable_value(&mut self.reminder, Some(0), "No provider alerts");
-                for m in [5, 10, 15, 30, 60] {
-                    ui.selectable_value(&mut self.reminder, Some(m), format!("{m} minutes before"));
-                }
-            },
-        );
-        if self.reminder.is_some() {
-            muted(ui, "This replaces your provider alerts for this event.");
         }
         let rich = self.control.as_ref().is_some_and(|c| c.rich);
         let id = ui.label("Notes").id;
@@ -864,6 +899,9 @@ impl Draft {
         }
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut v.busy, "Show as busy");
+            if device {
+                return;
+            }
             ui.separator();
             egui::ComboBox::from_id_salt("owner-privacy")
                 .selected_text(if v.visibility == "default" {
@@ -881,6 +919,12 @@ impl Draft {
                 });
         });
     }
+}
+fn source_name<'a>(id: &'a str, providers: &'a BTreeMap<String, Value>) -> &'a str {
+    providers
+        .get(id)
+        .and_then(|p| p["label"].as_str())
+        .unwrap_or(id)
 }
 fn entry(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     let id = ui.label(label).id;
@@ -941,6 +985,7 @@ fn date_line(
 #[derive(Default)]
 pub(super) struct Actions {
     draft: Option<Draft>,
+    picker: guest_picker::Picker,
     running: bool,
     uncertain: bool,
     error: Option<String>,
@@ -951,13 +996,43 @@ pub(super) struct Actions {
     preview: Option<(Value, Value)>,
 }
 impl Actions {
+    #[cfg(test)]
+    pub(super) fn sample_composition(&mut self) {
+        let mut draft = Draft::new(
+            "host@example.invalid".into(),
+            "UTC".into(),
+            chrono::NaiveDate::from_ymd_opt(2027, 3, 16).unwrap(),
+            chrono_tz::UTC,
+            None,
+        )
+        .unwrap();
+        draft.guest_input = "Ave".into();
+        draft.guests = "invited@example.invalid".into();
+        draft.values.title = "Quartet rehearsal".into();
+        self.draft = Some(draft);
+    }
+    #[cfg(test)]
+    pub(super) fn composition(&self) -> Value {
+        json!(self.draft)
+    }
     pub(super) fn active(&self) -> bool {
         self.draft.is_some()
     }
 }
 impl Agenda {
     pub(super) fn can_create(&self) -> bool {
-        (self.paired || (!self.page.owner_providers.is_empty() && self.device_keys.is_empty()))
+        (self.paired
+            || (!self.page.owner_providers.is_empty()
+                && (self.device_keys.is_empty()
+                    || (calendar_sync_providers::STORE_EDITION
+                        && self.page.owner_accounts.iter().all(|key| {
+                            self.device_keys.contains(key)
+                                && self
+                                    .page
+                                    .owner_providers
+                                    .get(key)
+                                    .is_some_and(|p| p["kind"] == "device")
+                        })))))
             && !self.sample
             && self.loaded
             && !self.daily.offline
@@ -1108,6 +1183,11 @@ impl Agenda {
                     calendar_ui::open(ui, "Propose in Google Calendar ↗", url, false);
                 }
             }
+        } else if account.is_some_and(|p| p["kind"] == "device") {
+            muted(
+                ui,
+                "Edit this personal appointment on its original Mac calendar.",
+            );
         } else if e.details.as_ref().is_some_and(|d| d.repeating) {
             muted(
                 ui,
@@ -1243,11 +1323,16 @@ impl Agenda {
                         }
                     } else {
                         ui.add_enabled_ui(!running && !a.uncertain && !a.conflict, |ui| {
-                            draft.form(ui, &self.page.owner_accounts,&self.page.owner_providers)
+                            draft.form(ui, &self.page.owner_accounts,&self.page.owner_providers, &mut a.picker,fresh)
                         });
                     }
                 });
             let request = draft.request().and_then(|mut action|{
+                if draft.response.is_none() && !draft.cancel
+                    && let Some(identity)=self.page.owner_providers.get(&draft.account).and_then(|p|p["identity"].as_str())
+                    && !guest_picker::valid_list(&draft.invitees(),identity){
+                    return Err("Remove your own address and repeated guests.");
+                }
                 if self.paired{
                     if draft.selection.is_some(){return Err("Reopen the connected calendar to verify this draft.");}
                 }else{
@@ -1261,7 +1346,7 @@ impl Agenda {
             });
             if a.preview.as_ref().is_some_and(|(sent,_)|request.as_ref().ok()!=Some(sent)){a.preview=None;}
             if let Some((_,preview))=&a.preview{
-                ui.strong(format!("Verified · {} · {}",preview["provider"].as_str().unwrap_or_default(),draft.account));
+                ui.strong(format!("Verified · {} · {}",preview["provider"].as_str().unwrap_or_default(),source_name(&draft.account,&self.page.owner_providers)));
                 let people:Vec<_>=preview["notify"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 if people.is_empty(){muted(ui,"No guest notifications.");}
                 else{ScrollArea::vertical().id_salt("notify").max_height(66.).show(ui,|ui|{ui.label(format!("May notify · {}",people.join(", ")));});}
@@ -1288,7 +1373,7 @@ impl Agenda {
                 muted(ui,if reply {"You can send this reply without storage. An unsent choice stays in memory until you quit."}
                     else {"You can save the event without storage. Turn on encrypted storage to keep drafts after quitting."});
             }
-            if self.paired && !reply && !draft.cancel && !draft.invitees().is_empty(){
+            if self.paired && !reply && !draft.cancel && request.is_ok() && !draft.invitees().is_empty(){
                 ScrollArea::vertical().id_salt("paired-notify").max_height(60.).show(ui,|ui|{
                     ui.label(format!("Guests to notify · {}",draft.invitees().join(", ")));
                 });
@@ -1304,7 +1389,7 @@ impl Agenda {
             } else if draft.control.is_none() && !draft.invitees().is_empty() {
                 muted(ui, format!("Guests to notify · {}", draft.invitees().len()));
             } else {
-                muted(ui, format!("Saving to {}", draft.account));
+                muted(ui, format!("Saving to {}", source_name(&draft.account,&self.page.owner_providers)));
             }
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1342,6 +1427,11 @@ impl Agenda {
                 self.refresh();
             }
         } else if let Some(action) = submit {
+            let action_kind = if !self.device_keys.is_empty() {
+                "device-action"
+            } else {
+                "owner-action"
+            };
             let (args, packet) = if self.paired {
                 (words(&["owner-event"]), action)
             } else if let Some((sent, preview)) = a.preview.take() {
@@ -1350,12 +1440,12 @@ impl Agenda {
                     return;
                 }
                 (
-                    words(&["owner-action", "--confirm"]),
+                    words(&[action_kind, "--confirm"]),
                     json!({"draft":action,"approval":preview["approval"]}),
                 )
             } else {
                 a.preparing = Some(action.clone());
-                (words(&["owner-action"]), json!({"draft":action}))
+                (words(&[action_kind]), json!({"draft":action}))
             };
             let data = Zeroizing::new(packet.to_string());
             if data.len() > 120000 {
@@ -1512,12 +1602,13 @@ impl Draft {
             {
                 v.visibility.clone_from(&w.visibility);
             }
-            cols[0].label(format!("Guests · {}", self.guests));
+            cols[0].label(format!("Guests · {}", self.invitees().join(", ")));
             if cols[1]
                 .button(format!("Use guests · {}", latest.guests))
                 .clicked()
             {
                 self.guests.clone_from(&latest.guests);
+                self.guest_input.clear();
             }
         });
         if self.guests != latest.guests && latest.guests != self.old_guests {
@@ -1546,6 +1637,7 @@ impl Draft {
             next.selection.clone_from(&self.selection);
             next.values.clone_from(&self.values);
             next.guests.clone_from(&self.guests);
+            next.guest_input.clone_from(&self.guest_input);
             *self = next;
             return true;
         }
@@ -1868,6 +1960,45 @@ mod tests {
         assert!(s.worker.pending.is_empty());
         a.daily.offline = true;
         assert!(!a.can_create());
+    }
+
+    #[test]
+    fn guest_search_edits_only_addresses_in_new_and_existing_meetings() {
+        let page = live_surface("edit").page;
+        let mut edit = Draft::existing(&page.items[0], &page.owner_zone, None).unwrap();
+        edit.old_guests = "old@example.invalid".into();
+        edit.guests = edit.old_guests.clone();
+        let mut new = Draft::new(
+            ACCOUNT.into(),
+            "UTC".into(),
+            example_date(),
+            chrono_tz::UTC,
+            None,
+        )
+        .unwrap();
+        new.values.title = "Group workshop".into();
+        for draft in [&mut new, &mut edit] {
+            for invalid in ["Av", ACCOUNT, "one@example.invalid, ONE@example.invalid"] {
+                draft.guest_input = invalid.into();
+                assert!(draft.request().is_err());
+            }
+            draft.guest_input = "avery@example.invalid".into();
+            let req = draft.request().unwrap();
+            assert_eq!(req["notify"], true);
+            assert!(req.get("guest_input").is_none());
+            if draft.control.is_some() {
+                assert_eq!(
+                    req["changes"],
+                    json!({"guests":["old@example.invalid","avery@example.invalid"]})
+                );
+            } else {
+                assert_eq!(req["guests"], json!(["avery@example.invalid"]));
+            }
+        }
+        let mut saved = json!(edit);
+        saved.as_object_mut().unwrap().remove("guest_input");
+        let restored: Draft = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.invitees(), vec!["old@example.invalid"]);
     }
 
     #[test]

@@ -886,6 +886,110 @@ def historic_cases(worker, view, cfg, states, zone, now, personal):
     ]
 
 
+_APPLE_REASONS = {
+    "simultaneous": "Two originals occupy the same time. Both stay separate until their coverage is clear.",
+    "sameEvent": "This appointment also appears on iCloud. Another copy could reserve the time twice.",
+    "endedReceipt": "The previous reservation ended. It cannot be extended across earlier appointments.",
+    "overlap": "A different managed block overlaps this time. It must stay in place while coverage is checked.",
+}
+
+
+def apple_review(worker, personal, view, cfg, zone, now):
+    """Match a complete helper result to this read. Never grant write authority."""
+    count = personal.get("review", 0)
+    records = personal.get("reviewItems", [])
+    if type(count) is not int or not isinstance(records, list) or len(records) != count:
+        return None
+    if not count:
+        return []
+    busy = personal.get("busy")
+    if not isinstance(busy, list) or not all(
+        isinstance(span, list)
+        and len(span) == 2
+        and all(type(t) is int for t in span)
+        and span[0] < span[1]
+        for span in busy
+    ):
+        return None
+    sources = {}
+    for i, dest in cfg["routing"]["directions"]:
+        if dest != len(view):
+            continue
+        for eid, event in view[i][0].items():
+            key = worker.original_key(cfg["emails"][i], eid)
+            sources[worker.sha(("apple-source/1/" + key).encode())] = (i, event)
+    rows, seen = [], set()
+    for case in records:
+        if not isinstance(case, dict) or not all(
+            isinstance(case.get(k), str) and re.fullmatch("[0-9a-f]{64}", case[k])
+            for k in ("source", "revision", "occurrence")
+        ):
+            return None
+        occurrence = case["occurrence"]
+        reason = case.get("reason")
+        period = case.get("period")
+        if (
+            occurrence in seen
+            or not isinstance(reason, str)
+            or reason not in _APPLE_REASONS
+            or not isinstance(period, dict)
+            or type(period.get("day")) is not bool
+            or case["source"] not in sources
+        ):
+            return None
+        seen.add(occurrence)
+        i, source = sources[case["source"]]
+        start, end = period.get("start"), period.get("end")
+        left, right = g.period(source, zone)
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not left <= start < end <= right
+            or end <= now
+            or not source.get("etag")
+            or not g.opaque(source)
+            or g.placeholder(source)
+        ):
+            return None
+        source_id = key_for(cfg, i, source, zone)
+        # Keep the evidence stable as the clock moves. Even a changing partial
+        # gap must not acquire the status of an acknowledged, covered case.
+        gap = list(g.missing((max(start, now), end), g.union(busy)))
+        destination = impact("icloud", gap, apple=True)
+        rows.append(
+            {
+                "id": g.digest(cfg["key"], "apple-case", occurrence),
+                "kind": "icloud-review",
+                "revision": g.digest(
+                    cfg["key"],
+                    "apple-evidence",
+                    source_id,
+                    case["revision"],
+                    reason,
+                    str(start),
+                    str(end),
+                    str(period["day"]),
+                    str(bool(gap)),
+                ),
+                "source_id": source_id,
+                "source_calendar": cfg["emails"][i],
+                "calendar": "iCloud",
+                "title": "Check iCloud coverage",
+                "all_day": period["day"],
+                "start": g.stamp(start),
+                "end": g.stamp(end),
+                "zone": zone.key,
+                "reason": _APPLE_REASONS[reason],
+                "decision": None,
+                "gap_minutes": minutes(gap),
+                "unique_minutes": minutes(gap),
+                "destinations": [destination],
+                "gaps": [destination] if gap else [],
+            }
+        )
+    return rows
+
+
 def review_snapshot(
     worker,
     snap,
@@ -908,11 +1012,17 @@ def review_snapshot(
         worker, snap, cfg, view, zone, items, problems, conflicts, personal, issued
     )
     issues = list(problems)
-    if personal.get("review"):
+    apple = apple_review(worker, personal, view, cfg, zone, now)
+    if apple is None:
+        count = personal.get("review")
+        total = str(count) if type(count) is int and count > 0 else "unconfirmed"
         issues.append(
-            f"iCloud reported {personal['review']} cases without identifying individual entries. "
-            "Compare the original and iCloud calendar in Sync health before changing coverage."
+            f"iCloud reported {total} cases without complete matching evidence. "
+            "Refresh evidence and check the iCloud reader in Sync health before changing coverage."
         )
+    else:
+        items.extend(apple)
+        counts["unresolved"] += len(apple)
     if personal.get("delayed"):
         delayed = [
             (k, r)
@@ -1001,6 +1111,65 @@ def review_snapshot(
         errors=issues,
         **counts,
     ), missing
+
+
+def _group_protected(cfg, rows, children, originals):
+    """Show one reservation when the approved hold itself is the source.
+
+    The planner derives a different source key for every destination. It may
+    outlive the legacy placeholder. Only join complete verified groups here,
+    without creating a provider event, a sync source or an owner decision.
+    """
+    targets = cfg["routing"]["protected"]
+    if not targets:
+        return children
+    by_key = defaultdict(list)
+    for key, item in children:
+        by_key[key].append(item)
+    blocked = {
+        slot.split(".")[0]
+        for kind in ("frozen", "duplicates")
+        for slots in cfg.get(kind, {}).values()
+        for slot in slots
+    }
+    blocked.update(slot.split(".")[0] for _, slot, _ in cfg.get("exceptions", []))
+    starts = defaultdict(int)
+    for a, _, _ in cfg["protected"]:
+        starts[a] += 1
+    joined = set()
+    for a, b, source in cfg["protected"]:
+        if source in originals or starts[a] != 1:
+            continue
+        members = []
+        for i in targets:
+            key = mesh.token(cfg, i, "protected" + str(a))
+            if key in blocked or key in originals or len(by_key[key]) != 1:
+                break
+            item = by_key[key][0]
+            if (
+                not item["verified"]
+                or item["endpoint"] != cfg["emails"][i]
+                or item["all_day"]
+                or not item["busy"]
+                or item["declined"]
+                or (item["start"], item["end"]) != (g.stamp(a), g.stamp(b))
+                or item["id"] in cfg.get("managed_cases", {})
+            ):
+                break
+            members.append((key, item))
+        else:
+            # Retain the real occurrence on the first configured calendar and
+            # the other destination identities in Show copies. No edit controls.
+            primary = members[0][1]
+            primary.update(
+                title="Reserved",
+                standalone_copy=False,
+                exclude_from_agenda=True,
+                copies=[item for _, item in members[1:]],
+            )
+            rows.append(primary)
+            joined.update(key for key, _ in members)
+    return [(key, item) for key, item in children if key not in joined]
 
 
 def agenda(worker, request, view, cfg, states, zone, now, personal, problems):
@@ -1144,7 +1313,7 @@ def agenda(worker, request, view, cfg, states, zone, now, personal, problems):
             matches[0]["copies"].append(child)
             grouped.add(item["id"])
     rows = [row for row in rows if row["id"] not in grouped]
-    for key, item in children:
+    for key, item in _group_protected(cfg, rows, children, originals):
         if key in originals:
             originals[key]["copies"].append(item)
         else:

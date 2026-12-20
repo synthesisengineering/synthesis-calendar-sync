@@ -361,8 +361,9 @@ impl Local {
             references: Vec::new(),
         })
     }
-    // Compare the transformer's contextual next-token distributions against
-    // labelled examples. No free-form instruction following or generation.
+    // Pool the model's input embeddings alongside the contextual logits.
+    // The old last-token comparison mostly matched whatever name or place
+    // came last. Neither the padding nor a category prompt enters the pool.
     fn features(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         let seqs = texts
             .iter()
@@ -388,13 +389,22 @@ impl Local {
             ids.extend(entry);
         }
         let x = Tensor::from_slice(&ids, (texts.len(), width + 1), &Device::Cpu)?;
+        let embeddings = self.network.embed(&x)?.to_vec3::<f32>()?;
         let out = self
             .network
             .forward(&x, 0, &mut self.cache)?
             .to_vec2::<f32>()?;
         Ok(out
             .into_iter()
-            .map(|row| {
+            .zip(embeddings)
+            .zip(seqs)
+            .map(|((row, vectors), seq)| {
+                let mut pooled = vec![0.; vectors[0].len()];
+                for v in vectors.iter().rev().take(seq.len()) {
+                    for (sum, x) in pooled.iter_mut().zip(v) {
+                        *sum += *x;
+                    }
+                }
                 let mut sample: Vec<f32> = row.into_iter().step_by(16).collect();
                 let mean = sample.iter().sum::<f32>() / sample.len() as f32;
                 for v in &mut sample {
@@ -409,35 +419,33 @@ impl Local {
                 for v in &mut sample {
                     *v /= norm;
                 }
+                let length = pooled
+                    .iter()
+                    .map(|v| v * v)
+                    .sum::<f32>()
+                    .sqrt()
+                    .max(f32::EPSILON);
+                sample.extend(pooled.into_iter().map(|v| v / length));
                 sample
             })
             .collect())
     }
     fn classify(&mut self, title: &str) -> Result<Category> {
-        if title.len() > 512 || title.chars().any(char::is_control) || title.contains("<|") {
+        let Some(evidence) = model::activity::evidence(title)? else {
+            return Ok(Category::Unknown);
+        };
+        // Overlong encodings are unsupported input, not a failed worker.
+        if self
+            .tokens
+            .encode(title.to_lowercase(), false)
+            .map_or(true, |t| t.is_empty() || t.len() > 90)
+        {
             return Ok(Category::Unknown);
         }
-        let words: Vec<_> = title.split_whitespace().collect();
-        if !(2..=8).contains(&words.len()) {
-            return Ok(Category::Unknown);
-        }
-        let known = model::infer(title)?;
         let examples = std::str::from_utf8(model::EXAMPLES)?
             .lines()
             .filter_map(|row| row.split_once('\t'))
             .collect::<Vec<_>>();
-        // Avoid running a classifier on free-form instructions or bare names.
-        let normal = title.to_lowercase();
-        let lexicon = |word: &str| {
-            examples
-                .iter()
-                .any(|(_, s)| s.split_whitespace().any(|v| v.eq_ignore_ascii_case(word)))
-        };
-        if known == Category::Unknown
-            && (!normal.split_whitespace().all(lexicon) || words.len() > 4)
-        {
-            return Ok(Category::Unknown);
-        }
         if self.references.is_empty() {
             let mut refs = vec![];
             for (name, label) in [
@@ -475,42 +483,43 @@ impl Local {
             }
         }
         let v = self.features(&[title])?.pop().context("No model result")?;
-        let mut best = Vec::new();
-        for label in [
-            Category::Focus,
-            Category::Family,
-            Category::Flexible,
-            Category::Firm,
-        ] {
-            let score = self
-                .references
-                .iter()
-                .filter(|(c, _)| *c == label)
-                .map(|(_, f)| f.iter().zip(&v).map(|(a, b)| a * b).sum::<f32>())
-                .fold(-1f32, f32::max);
-            best.push((score, label));
+        let mut similarities = [f32::NEG_INFINITY; 4];
+        for (score, label) in similarities.iter_mut().zip(model::activity::CATEGORIES) {
+            for (_, f) in self.references.iter().filter(|(c, _)| *c == label) {
+                let similarity = f.iter().zip(&v).map(|(a, b)| a * b).sum::<f32>() * 0.5;
+                if !similarity.is_finite() {
+                    return Ok(Category::Unknown);
+                }
+                *score = score.max(similarity);
+            }
         }
-        best.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let (score, kind) = best[0];
-        let certain = score.is_finite() && score > 0.72 && score - best[1].0 > 0.007;
-        let novel = known == Category::Unknown
-            && score > 0.955
-            && score - best[1].0 > 0.08
-            && examples.iter().any(|(c, s)| {
-                c.parse::<Category>().ok() == Some(kind)
-                    && normal
-                        .split_whitespace()
-                        .filter(|w| s.split_whitespace().any(|v| v.eq_ignore_ascii_case(w)))
-                        .count()
-                        >= 2
-            });
-        Ok(if certain && (kind == known || novel) {
-            kind
-        } else {
-            Category::Unknown
-        })
+        Ok(select(&evidence, similarities))
     }
 }
+// Soft matching uses both the complete title and activity evidence. Reject
+// weak similarity, a competing category or a near tie. The embedding model
+// never emits text and cannot promote a suggestion to a calendar change.
+fn select(evidence: &model::activity::Evidence, similarities: [f32; 4]) -> Category {
+    if !similarities.iter().all(|s| s.is_finite()) {
+        return Category::Unknown;
+    }
+    let mut scores = [(0.0, Category::Unknown, 0.0); 4];
+    for (i, label) in model::activity::CATEGORIES.iter().enumerate() {
+        scores[i] = (
+            similarities[i] + 0.32 * evidence.overlap[i],
+            *label,
+            similarities[i],
+        );
+    }
+    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (first, kind, support) = scores[0];
+    if kind == evidence.best() && support >= 0.25 && first - scores[1].0 >= 0.05 {
+        kind
+    } else {
+        Category::Unknown
+    }
+}
+
 pub(super) fn serve(dir: &Path) -> Result<Value> {
     let mut worker = Local::load(dir)?;
     let mut input = std::io::stdin().lock();
@@ -533,6 +542,22 @@ pub(super) fn serve(dir: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn weak_conflicting_and_invalid_vectors_abstain() {
+        let evidence = model::activity::evidence("Deep work on optics")
+            .unwrap()
+            .unwrap();
+        assert_eq!(select(&evidence, [0.42, 0.75, 0.46, 0.41]), Category::Focus);
+        for scores in [
+            [0.; 4],
+            [0.98, 0.44, 0.2, 0.2],
+            [0.8, 0.49, 0.45, 0.2],
+            [0.3, f32::NAN, 0.3, 0.4],
+        ] {
+            assert_eq!(select(&evidence, scores), Category::Unknown);
+        }
+    }
+
     #[test]
     fn device_recommendation_requires_memory_processor_and_disk() {
         let memory = Some(4 * 1024 * 1024 * 1024);

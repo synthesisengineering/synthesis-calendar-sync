@@ -1,0 +1,23 @@
+{
+  "name": "Synthesis Calendar",
+  "subtitle": "One view of your calendars",
+  "sku": "synthesis-calendar-mac-001",
+  "bundle_id": "org.synthesiswork.SynthesisCalendar.mac",
+  "primary_language": "en-US",
+  "platform": "macOS",
+  "version": "1.0",
+  "build": "2",
+  "category": "Productivity",
+  "price": "Free",
+  "release": "MANUAL",
+  "keywords": "planner,agenda,appointments,schedule,availability,busy,events,organizer,time zones,day,week,month",
+  "description": "See your appointments and your free time together. Choose calendars already on your Mac, including work and personal accounts, and switch between Day, Week, Month and Agenda.\n\nFind a free hour\nSee meetings in their time slots, check the current time and change time zones when you travel. Search for a guest, an event or a phrase from your notes.\n\nSee what’s keeping you busy\nSelect an appointment to see its details and guest responses when available. Calendar groups reservations it can link to the original. Turn on Show copies to check each calendar. Uncertain matches stay separate.\n\nPlan a change\nCreate an appointment or edit an eligible individual event on a writable Mac calendar. Review the time and destination before saving. For invitation replies, guest changes and recurring events, use the original calendar.\n\nKeep your availability up to date\nOptional iCloud sync lets you preview busy blocks and approve each direction. Set Calendar to open at login to check enabled directions every five minutes while the app is running. Remote iCloud sync requires an app-specific password. Viewing calendars already set up on your Mac does not.\n\nCalendar runs its classification model on your Mac. Explore the example day without connecting an account.\n\nRequires an Apple silicon Mac with macOS 13 or later.",
+  "review_notes": "No Synthesis account, server or separate software is required. On first launch choose Try a sample or use Manage → Example calendar. Switch among Day, Week, Month and Agenda. Select the school appointment, choose Why is this time busy? and turn on Show copies to inspect its reservations. The supplied events and guests are fictional. The example is read-only.\n\nTo test appointment creation with a disposable local calendar, add a writable calendar in Apple Calendar. In Accounts choose Choose calendars on this Mac. Grant Calendar access, select that test calendar and choose View and compare selected calendars. Create an appointment without guests and review the preview before confirming. Select the new appointment to edit it. Invitations and repeating events use the original provider for changes.\n\nThe optional direct iCloud connection supports sync directions and uses the account holder’s app-specific password. Permissions are optional for the example. No login item is registered without confirmation in Sync health. Quitting stops scheduled checks. The app, its helpers and the local model are bundled. See Accounts → Privacy policy.",
+  "screenshots": [
+    "day.png",
+    "week.png",
+    "month.png",
+    "agenda.png"
+  ],
+  "preferred_release_control": "Hold for the account holder to release after approval"
+}

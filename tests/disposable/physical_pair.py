@@ -716,6 +716,10 @@ def rehearsal_round(binary, output, profiles, previous_documents=None, tls=False
         if tls:
             counts = dict(travel_gateway.requests)
             require(
+                travel_gateway.cancellation_lookups == 1,
+                "Home must verify the current source after handback.",
+            )
+            require(
                 set(counts) == {"phase", "google", "outlook"} and all(counts.values()),
                 "Home's real worker did not use all three permitted TLS route families.",
             )
@@ -734,6 +738,7 @@ def rehearsal_round(binary, output, profiles, previous_documents=None, tls=False
                 {
                     **guard_results,
                     "accepted_tls_requests": counts,
+                    "verified_moved_source": travel_gateway.cancellation_lookups,
                     "loopback_only": True,
                     "calendar_mutations": len(service.mutation_requests),
                     "home_adapter_closed_after_trial": True,

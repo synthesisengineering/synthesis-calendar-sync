@@ -1,12 +1,11 @@
 use crate::agenda::Agenda;
-use crate::client::{Job, Options, Reply, StartView, Worker, words};
+use crate::client::{Capture, Job, Options, Reply, StartView, Worker, words};
 use crate::migration::{Devices, Migration};
 use crate::retirement::Retirement;
 use crate::view::{self, Slot, card, field, input, list, muted, primary, title};
 use eframe::egui::{self, Color32, Context, Frame, Margin, RichText, Ui};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -143,6 +142,7 @@ pub struct Desktop {
     status: Value,
     paired_editor: crate::paired_settings::Editor,
     last_refresh: Instant,
+    reports: crate::health::Reading,
     model: Value,
     service: Value,
     calendars: BTreeMap<String, Value>,
@@ -160,7 +160,7 @@ pub struct Desktop {
     live_action: Option<Confirmation>,
     edit_ref: String,
     edit_category: String,
-    capture: Option<PathBuf>,
+    capture: Option<Capture>,
     unattended: bool,
     started: Instant,
     paint_frames: usize,
@@ -188,10 +188,13 @@ impl Desktop {
         }
         // Automated screenshots and smoke tests must never open a personal agenda.
         let sample_capture = options.smoke_test || options.screenshot.is_some();
-        let mut agenda = Agenda::default();
-        if sample_capture {
-            agenda.switch(true);
-        } else if !isolated_demo {
+        let layout = match options.screenshot {
+            Some(Capture::Sample(mode)) => Some(mode),
+            _ if sample_capture => Some(crate::agenda::Mode::Day),
+            _ => None,
+        };
+        let agenda = Agenda::initial(layout);
+        if !sample_capture && !isolated_demo {
             agenda.display_options(ctx);
         }
         if !isolated_demo {
@@ -244,6 +247,7 @@ impl Desktop {
             status: Value::Null,
             paired_editor: Default::default(),
             last_refresh: Instant::now(),
+            reports: Default::default(),
             model: Value::Null,
             service: Value::Null,
             calendars: BTreeMap::new(),
@@ -260,7 +264,7 @@ impl Desktop {
             notice: None,
             live_action: None,
             edit_ref: String::new(),
-            edit_category: "firm".into(),
+            edit_category: String::new(),
             capture: options.screenshot,
             unattended: options.smoke_test,
             started: Instant::now(),
@@ -290,6 +294,10 @@ impl Desktop {
         }
         if let Job::PairedReview(action) = &reply.job {
             self.agenda.review_response(action, &reply.value);
+            if action == "sync-read" {
+                self.paired_editor.review.refresh_evidence(reply.value);
+                return;
+            }
             if self.paired_editor.review.accept(action, reply.value) {
                 self.agenda.refresh();
                 self.refresh(ctx);
@@ -341,6 +349,11 @@ impl Desktop {
             self.agenda.receive_device_list(reply.value);
             return;
         }
+        if let Job::Reminders(request) = &reply.job {
+            self.agenda
+                .reminder_reply(*request, reply.value, chrono::Utc::now());
+            return;
+        }
         if let Job::Agenda(request) = &reply.job {
             self.agenda.accept(request, reply.value);
             return;
@@ -356,9 +369,21 @@ impl Desktop {
         if matches!(reply.job, Job::Demo) {
             self.demo_finished = true;
         }
-        let value = match reply.value {
+        let result = if reply.job == Job::Status {
+            self.reports
+                .receive(reply.value, chrono::Utc::now().timestamp())
+        } else {
+            reply.value
+        };
+        let value = match result {
             Ok(v) => v,
             Err(err) => {
+                if reply.job == Job::Model {
+                    self.model = Value::Null;
+                }
+                if reply.job == Job::Service {
+                    self.service = Value::Null;
+                }
                 if matches!(reply.job, Job::ModelTransfer) {
                     self.setup.pause_download();
                 }
@@ -368,6 +393,11 @@ impl Desktop {
                     }
                     if self.startup_retirement.take().is_some() {
                         self.retirement.failed(err.clone());
+                    }
+                    // The persistent health message follows the next good read.
+                    // Do not leave a second, transient error over the refreshed day.
+                    if !self.initial_status {
+                        return;
                     }
                 }
                 self.notice = Some((true, err));
@@ -394,6 +424,16 @@ impl Desktop {
                 }
                 if self.initial_status && !self.agenda.sample {
                     self.agenda.open_today(&value);
+                    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+                    if !self.unattended
+                        && self
+                            .worker
+                            .client
+                            .as_ref()
+                            .is_ok_and(|c| c.data_dir.is_none())
+                    {
+                        self.agenda.restore_store_selection();
+                    }
                 }
                 self.initial_status = false;
                 self.status = value;
@@ -401,6 +441,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             Job::DeviceCalendars => unreachable!(),
             Job::Agenda(_)
+            | Job::Reminders(_)
             | Job::OwnerEvent
             | Job::Rename
             | Job::MigrationReview(_)
@@ -491,6 +532,7 @@ impl Desktop {
                 self.preview = None;
                 self.edit_policy = None;
                 self.edit_ref.clear();
+                self.edit_category.clear();
                 self.start(
                     ctx,
                     Job::Preview(route.clone()),
@@ -537,6 +579,7 @@ impl Desktop {
                     });
                     self.target.clear();
                     self.edit_ref.clear();
+                    self.edit_category.clear();
                 }
                 Err(err) => self.notice = Some((true, err)),
             },
@@ -568,7 +611,7 @@ impl Desktop {
             Job::SetService(installed) => {
                 message = Some(
                     if installed {
-                        "Background startup enabled."
+                        if value["requires_approval"]==true {"Allow Calendar in System Settings → General → Login Items to finish setup."} else {"Background startup enabled."}
                     } else {
                         "Background startup removed."
                     }
@@ -632,7 +675,10 @@ impl Desktop {
                     {
                         target = Some(Tab::Calendar);
                     }
-                    if self.agenda.review_header(ui, &self.status, compact) {
+                    if self
+                        .agenda
+                        .review_header(ui, self.reports.evidence(&self.status), compact)
+                    {
                         target = Some(Tab::Calendar);
                     }
                     if !compact
@@ -646,6 +692,7 @@ impl Desktop {
                         for (tab, label) in [
                             (Tab::Accounts, "Accounts"),
                             (Tab::Routes, "Sync directions"),
+                            #[cfg(not(feature = "mac-app-store"))]
                             (Tab::Devices, "Sync devices"),
                             (Tab::Migration, "Migration"),
                             (Tab::Health, "Sync health"),
@@ -667,11 +714,12 @@ impl Desktop {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let pair = crate::health::paired(&self.status);
+                        let pair = crate::health::paired(self.reports.evidence(&self.status));
                         let good = pair.is_some_and(|v| {
                             v["state"] == "current" && v["healthy"] == v["directions"]
                         });
                         let label = match pair {
+                            _ if self.reports.problem.is_some() => "Check sync".into(),
                             Some(_v) if compact => "Sync".to_string(),
                             Some(v) if good => {
                                 format!("{}  ·  {} in sync", field(v, "primary"), v["healthy"])
@@ -681,7 +729,7 @@ impl Desktop {
                         };
                         let color = if good {
                             view::PINE
-                        } else if pair.is_some() {
+                        } else if pair.is_some() || self.reports.problem.is_some() {
                             Color32::from_rgb(155, 87, 20)
                         } else {
                             view::MUTED
@@ -691,7 +739,7 @@ impl Desktop {
                                 egui::Button::new(RichText::new(label).size(13.).color(color))
                                     .fill(if good { view::WASH } else { view::PAPER }),
                             )
-                            .on_hover_text(crate::health::summary(&self.status))
+                            .on_hover_text(self.reports.summary(&self.status))
                             .clicked()
                         {
                             target = Some(Tab::Health);
@@ -854,7 +902,29 @@ impl Desktop {
             "Connect the accounts that own the source events and the calendars where busy blocks will appear.",
         );
         let accounts = list(&self.status, "accounts").to_vec();
-        if self.status["migration"]["observation"] == true {
+        #[cfg(feature = "mac-app-store")]
+        ui.collapsing("Privacy policy", |ui| {
+            ui.set_max_width(650.);
+            for part in include_str!("../../../docs/mac-privacy.md")
+                .trim()
+                .split("\n\n")
+            {
+                if part.starts_with('#') {
+                    ui.strong(part.trim_start_matches('#').trim());
+                } else if part.contains("](mac-support.md)") {
+                    ui.hyperlink_to(
+                        "Synthesis Calendar support",
+                        "https://github.com/synthesisengineering/synthesis-calendar-sync/issues",
+                    );
+                    muted(ui, "Keep private information out of public reports.");
+                } else {
+                    ui.label(part);
+                }
+            }
+        });
+        if !calendar_sync_providers::STORE_EDITION
+            && self.status["migration"]["observation"] == true
+        {
             muted(
                 ui,
                 "Observation is active. Google and Microsoft sign-in request calendar reading access.",
@@ -1333,15 +1403,21 @@ impl Desktop {
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
                             for row in &entries {
-                                ui.selectable_value(
+                                if ui.selectable_value(
                                     &mut self.edit_ref,
                                     row.source_ref.clone(),
                                     label(row),
-                                );
+                                ).changed() {
+                                    self.edit_category.clear();
+                                }
                             }
                         });
                     egui::ComboBox::from_id_salt("category")
-                        .selected_text(view::human(&self.edit_category))
+                        .selected_text(if self.edit_category.is_empty() {
+                            "Choose a correction".to_string()
+                        } else {
+                            view::human(&self.edit_category)
+                        })
                         .show_ui(ui, |ui| {
                             for c in ["firm", "family", "flexible", "focus", "clear"] {
                                 ui.selectable_value(
@@ -1352,25 +1428,34 @@ impl Desktop {
                             }
                         });
                     let action = Job::EditEvent(preview.route.clone());
-                    let available =
-                        !self.edit_ref.is_empty() && !self.worker.pending.contains_key(&action);
+                    let selected = entries.iter().find(|r| r.source_ref == self.edit_ref);
+                    let revision = selected.and_then(|r| r.correction_version.as_deref());
+                    let can_correct = revision.is_some() || self.edit_category == "clear";
+                    if let Some(r) = selected {
+                        ui.label(&r.status);
+                        if can_correct {
+                            ui.label("Review and approve the updated preview before any title changes. Reader permissions still apply.");
+                        } else {
+                            ui.label("This calendar hasn’t supplied a revision. Refresh before correcting this event.");
+                        }
+                    }
+                    let available = selected.is_some() && !self.worker.pending.contains_key(&action);
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(available, egui::Button::new("Save correction"))
+                            .add_enabled(
+                                available && can_correct && !self.edit_category.is_empty(),
+                                egui::Button::new("Save correction"),
+                            )
                             .clicked()
                         {
+                            let mut args = words(&[
+                                "route", "override", &preview.route, &self.edit_ref, &self.edit_category,
+                            ]);
+                            if let Some(version) = revision {
+                                args.extend(words(&["--revision", version]));
+                            }
                             self.worker.start(
-                                ui.ctx(),
-                                action.clone(),
-                                "Saving event correction",
-                                words(&[
-                                    "route",
-                                    "override",
-                                    &preview.route,
-                                    &self.edit_ref,
-                                    &self.edit_category,
-                                ]),
-                                None,
+                                ui.ctx(), action.clone(), "Saving event correction", args, None,
                             );
                         }
                         if ui
@@ -1436,6 +1521,9 @@ impl Desktop {
                 }
             });
         });
+        if self.reports.show_problem(ui, &self.status) {
+            return;
+        }
         if !paired {
             muted(
                 ui,
@@ -1445,11 +1533,23 @@ impl Desktop {
         ui.add_space(7.);
         crate::health::local(ui, &self.status);
         if paired {
+            self.agenda.review_health(ui);
             if ui.button("Review events and coverage").clicked() {
                 self.agenda.open_review();
                 self.selected = Tab::Calendar;
             }
             self.paired_editor.show(ui, &mut self.worker);
+        }
+        #[cfg(target_os = "macos")]
+        if !self.isolated_demo
+            && !self.unattended
+            && self
+                .worker
+                .client
+                .as_ref()
+                .is_ok_and(|client| client.data_dir.is_none())
+        {
+            self.agenda.guest_health(ui);
         }
         crate::health::routes(ui, &self.status);
         if paired && list(&self.status, "routes").is_empty() {
@@ -1573,6 +1673,15 @@ impl Desktop {
             return;
         }
         let owner_calendar = self.selected == Tab::Calendar;
+        if matches!(self.capture, Some(Capture::Sample(_)))
+            && !(owner_calendar && self.agenda.sample)
+        {
+            self.finish(
+                ctx,
+                Err("The sample calendar is no longer selected.".into()),
+            );
+            return;
+        }
         if !owner_calendar && self.demo_finished && self.demo.is_empty() {
             self.finish(
                 ctx,
@@ -1646,16 +1755,37 @@ impl Desktop {
                 _ => None,
             })
         });
-        if let (Some(image), Some(path)) = (image, self.capture.as_ref()) {
-            let bytes: Vec<_> = image.pixels.iter().flat_map(|px| px.to_array()).collect();
-            let result = image::save_buffer_with_format(
-                path,
-                &bytes,
-                image.width() as u32,
-                image.height() as u32,
-                image::ColorType::Rgba8,
-                image::ImageFormat::Png,
-            )
+        if let (Some(image), Some(capture)) = (image, self.capture.as_ref()) {
+            use image::ImageEncoder;
+            let width = image.width() as u32;
+            let height = image.height() as u32;
+            let result = match capture {
+                Capture::File(path) => {
+                    let bytes: Vec<_> = image.pixels.iter().flat_map(|px| px.to_array()).collect();
+                    image::save_buffer_with_format(
+                        path,
+                        &bytes,
+                        width,
+                        height,
+                        image::ColorType::Rgba8,
+                        image::ImageFormat::Png,
+                    )
+                }
+                // Only the app framebuffer is exported. A pipe needs no file access entitlement.
+                Capture::Sample(_) => {
+                    let rgb: Vec<_> = image
+                        .pixels
+                        .iter()
+                        .flat_map(|px| [px.r(), px.g(), px.b()])
+                        .collect();
+                    image::codecs::png::PngEncoder::new(std::io::stdout().lock()).write_image(
+                        &rgb,
+                        width,
+                        height,
+                        image::ExtendedColorType::Rgb8,
+                    )
+                }
+            }
             .map_err(|e| e.to_string());
             self.finish(ctx, result);
         } else {
@@ -1740,6 +1870,16 @@ impl eframe::App for Desktop {
             self.apply_reply(ctx, reply);
         }
         if !self.isolated_demo
+            && !self.unattended
+            && self
+                .worker
+                .client
+                .as_ref()
+                .is_ok_and(|c| c.data_dir.is_none())
+        {
+            self.agenda.tick_review(ctx, &mut self.worker);
+        }
+        if !self.isolated_demo
             && (self.selected == Tab::Health || !list(&self.status, "local_workers").is_empty())
         {
             if self.last_refresh.elapsed() >= Duration::from_secs(60) {
@@ -1753,12 +1893,22 @@ impl eframe::App for Desktop {
         {
             crate::upgrade::notice(ctx, self.agenda.has_local_draft());
         }
+        self.reports.expire(chrono::Utc::now().timestamp());
         self.header(ctx);
+        if !self.isolated_demo
+            && !self.unattended
+            && self.worker.client.as_ref().is_ok_and(|c| !c.replaced())
+        {
+            self.agenda
+                .reminder_bar(ctx, &mut self.worker, self.selected == Tab::Calendar);
+        }
         if self.selected == Tab::Calendar {
             if !self.isolated_demo
-                && let Some(action) = self
-                    .agenda
-                    .review_panel(ctx, &mut self.worker, &self.status)
+                && let Some(action) = self.agenda.review_panel(
+                    ctx,
+                    &mut self.worker,
+                    self.reports.evidence(&self.status),
+                )
             {
                 match action {
                     "health" => {
@@ -1849,7 +1999,7 @@ impl eframe::App for Desktop {
                             && !list(&self.status, "local_workers").is_empty()
                         {
                             ui.horizontal_wrapped(|ui| {
-                                muted(ui, crate::health::summary(&self.status));
+                                muted(ui, self.reports.summary(&self.status));
                                 if ui.button("View sync health").clicked() {
                                     self.devices.clear_private_fields();
                                     self.selected = Tab::Health;
@@ -1887,5 +2037,136 @@ impl eframe::App for Desktop {
             });
         self.bridge_confirmation(ctx);
         self.check_capture(ctx);
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use crate::test_ui::Screen;
+    use serde_json::json;
+
+    fn report(instant: i64) -> Value {
+        let now = chrono::DateTime::from_timestamp(instant, 0).unwrap();
+        let time = now.to_rfc3339();
+        let routes = (0..7)
+            .map(|i| json!({"state":"current","from":"Example","to":format!("Test {i}")}))
+            .collect::<Vec<_>>();
+        json!({"accounts":[],"routes":[],"local_workers":[{
+            "kind":"paired", "primary":"Home", "state":"current", "healthy":7, "directions":7,
+            "checked_at":time, "expires":(now+chrono::Duration::minutes(15)).to_rfc3339(),
+            "devices":[{"name":"Home","state":"primary","at":time},{"name":"Travel","state":"standby","at":time}],
+            "routes":routes, "missing":0, "duplicates":0
+        }]})
+    }
+
+    #[test]
+    fn sleep_and_standby_expiry_require_fresh_evidence_after_resume() {
+        let now = 1_790_000_000;
+        let stamp = |t| json!(chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339());
+        let mut data = report(now);
+        data["local_workers"][0]["devices"][1]["at"] = stamp(now - 899);
+        let mut reading = crate::health::Reading::default();
+        let status = reading.receive(Ok(data), now).unwrap();
+        assert!(reading.problem.is_none());
+        reading.expire(now + 1);
+        assert!(reading.evidence(&status).is_null());
+        reading.receive(Ok(status), now + 10).unwrap();
+        assert!(
+            reading.problem.is_some(),
+            "re-reading an old report does not renew it"
+        );
+        let mut fresh = report(now);
+        fresh["local_workers"][0]["expires"] = stamp(now + 50);
+        reading.receive(Ok(fresh), now + 11).unwrap();
+        assert!(reading.problem.is_none());
+        reading.expire(now + 50);
+        assert!(reading.problem.is_some());
+        reading.expire(now + 45);
+        assert!(
+            reading.problem.is_some(),
+            "clock rollback cannot renew a lease"
+        );
+        reading.receive(Ok(report(now)), now + 55).unwrap();
+        reading.expire(now + 54);
+        assert!(reading.problem.is_some());
+    }
+
+    #[test]
+    fn inconsistent_positive_report_never_confirms_coverage_or_hides_a_failure() {
+        let mut reading = crate::health::Reading::default();
+        let now = 1_790_000_000;
+        for (field, bad) in [
+            ("primary", json!("Travel")),
+            ("devices", json!([])),
+            ("healthy", json!(6)),
+            ("directions", json!(8)),
+            ("routes", json!([])),
+            ("expires", Value::Null),
+            ("duplicates", json!(1)),
+            ("missing", json!(1)),
+            ("checked_at", json!("invalid")),
+        ] {
+            let mut broken = report(now);
+            broken["local_workers"][0][field] = bad;
+            assert!(reading.receive(Ok(broken), now).is_err(), "{field}");
+            assert!(reading.problem.is_some());
+        }
+        let mut failure = report(now);
+        let job = &mut failure["local_workers"][0];
+        job["state"] = json!("failed");
+        job["checked_at"] = Value::Null;
+        let status = reading.receive(Ok(failure), now).unwrap();
+        assert!(reading.problem.is_none());
+        assert!(reading.summary(&status).contains("scheduled check failed"));
+    }
+
+    #[test]
+    fn failed_read_retires_the_green_badge_until_a_complete_retry() {
+        let profile = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = Desktop::new(
+            &ctx,
+            Options {
+                smoke_test: true,
+                data_dir: Some(profile.path().into()),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        app.worker = Screen::new().worker;
+        let mut screen = Screen::new();
+        screen.events(vec![], |ctx, _| view::style(ctx));
+        let read = |app: &mut Desktop, value| {
+            app.apply_reply(
+                &ctx,
+                Reply {
+                    job: Job::Status,
+                    value,
+                },
+            )
+        };
+        read(&mut app, Ok(report(chrono::Utc::now().timestamp())));
+        screen.events(vec![], |ctx, _| app.header(ctx));
+        assert!(screen.has("7 in sync"));
+        for value in [
+            Err("Unable to read reports".into()),
+            Ok(json!({"accounts":[],"routes":[]})),
+        ] {
+            read(&mut app, value);
+            screen.events(vec![], |ctx, _| app.header(ctx));
+            assert!(!screen.has("7 in sync"));
+            assert!(screen.has("Check sync"));
+            screen.frame(None, |ui, _| app.health(ui));
+            assert!(screen.has("Coverage unconfirmed"));
+            assert!(!screen.has("up to date"));
+            assert!(crate::health::paired(&app.status).is_some());
+        }
+        screen.frame(Some("Refresh health"), |ui, _| app.health(ui));
+        assert_eq!(app.worker.last_args, Some(words(&["status"])));
+        assert_eq!(app.worker.pending.len(), 1);
+        read(&mut app, Ok(report(chrono::Utc::now().timestamp())));
+        screen.events(vec![], |ctx, _| app.header(ctx));
+        assert!(screen.has("7 in sync"));
     }
 }

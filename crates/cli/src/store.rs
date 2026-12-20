@@ -224,6 +224,48 @@ impl Store {
              params![route,t.mirror.key,serde_json::to_string(t)?])?;
         Ok(())
     }
+    pub fn source_remote(&self, route: &str, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT remote FROM source_proofs WHERE route=?1 AND key=?2",
+                params![route, key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+    /// A returning writer must never check a superseded source identifier
+    /// before deleting a copy. Import the ID with its confirmed receipt.
+    pub fn import_receipt(&self, route: &str, t: &Tracked, remote: Option<&str>) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let key = &t.mirror.key;
+        let changed = tx.execute(
+            "INSERT INTO tracked VALUES(?1,?2,?3) ON CONFLICT(route,key) DO UPDATE
+             SET value=excluded.value WHERE tracked.value<>excluded.value",
+            params![route, key, serde_json::to_string(t)?],
+        )? != 0;
+        if let Some(id) = remote {
+            ensure!(
+                !id.trim().is_empty() && !id.chars().any(char::is_control),
+                "Invalid original event reference"
+            );
+            // Repeated reads of the same receipt must allow the independent
+            // absence check to mature. A move starts a new verification.
+            tx.execute(
+                "INSERT INTO source_proofs VALUES(?1,?2,?3,NULL)
+                 ON CONFLICT(route,key) DO UPDATE SET remote=excluded.remote,missing_since=NULL
+                 WHERE source_proofs.remote<>excluded.remote OR ?4",
+                params![route, key, id, changed],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM source_proofs WHERE route=?1 AND key=?2",
+                params![route, key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn note_origin(&self, route: &str, key: &str, remote: &str) -> Result<()> {
         self.db.execute("INSERT INTO source_proofs VALUES(?1,?2,?3,NULL) ON CONFLICT(route,key) DO UPDATE SET remote=excluded.remote,missing_since=NULL",params![route,key,remote])?;
         Ok(())

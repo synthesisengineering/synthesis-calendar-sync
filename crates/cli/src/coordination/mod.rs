@@ -102,6 +102,9 @@ pub(super) enum Kind {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Intent {
     pub route: String,
+    // Kept in the sealed journal. Never pass this to the destination provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_remote: Option<String>,
     pub mirror: Mirror,
     pub previous: Option<Receipt>,
     pub kind: Kind,
@@ -115,6 +118,8 @@ pub(super) struct Pending {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Journal {
     pub confirmed: Vec<Tracked>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<String, String>,
     pub pending: Vec<Pending>,
     pub removed: Vec<String>,
 }
@@ -218,6 +223,8 @@ enum Request {
         fence: Fence,
         route: String,
         tracked: Tracked,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_remote: Option<String>,
     },
 }
 
@@ -539,11 +546,17 @@ impl Lease {
         })?;
         Ok(())
     }
-    pub fn adopt(&self, route: &str, tracked: &Tracked) -> Result<()> {
+    pub fn adopt(
+        &self,
+        route: &str,
+        tracked: &Tracked,
+        source_remote: Option<String>,
+    ) -> Result<()> {
         self.client.call(Request::Adopt {
             fence: self.fence.clone(),
             route: route.into(),
             tracked: tracked.clone(),
+            source_remote,
         })?;
         Ok(())
     }

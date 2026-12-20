@@ -137,6 +137,10 @@ pub struct Route {
     pub policy: Policy,
     pub enabled: bool,
     pub overrides: BTreeMap<String, Category>,
+    // Only a correction confirmed against a specific provider version can
+    // resolve an abstention. Previously saved corrections have no such grant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    correction_versions: BTreeMap<String, String>,
     pub excluded: BTreeSet<String>,
     #[serde(default)]
     pub approved: Option<String>,
@@ -165,6 +169,7 @@ impl Route {
             policy,
             enabled: false,
             overrides: BTreeMap::new(),
+            correction_versions: BTreeMap::new(),
             excluded: BTreeSet::new(),
             approved: None,
             marker_seed: Some(safety::MarkerSeed::new()?),
@@ -172,6 +177,48 @@ impl Route {
     }
     pub fn source_ref(&self, event: &str) -> String {
         fingerprint(&["source-v1", &self.from.account, &self.from.calendar, event])[..32].to_owned()
+    }
+    pub fn correction_version(&self, event: &Event) -> Option<String> {
+        let version = event.etag.as_deref()?.trim();
+        if version.is_empty() || event.id.is_empty() {
+            return None;
+        }
+        let (start, end, _) = bounds(&event.span);
+        Some(fingerprint(&[
+            "correction-v1",
+            &self.id,
+            &self.source_ref(&event.id),
+            version,
+            &start,
+            &end,
+        ]))
+    }
+    pub fn correct(
+        &mut self,
+        reference: &str,
+        choice: Option<Category>,
+        version: Option<&str>,
+    ) -> Result<()> {
+        ensure!(
+            reference.len() == 32 && reference.bytes().all(|v| v.is_ascii_hexdigit()),
+            "Choose an event in the latest preview"
+        );
+        ensure!(
+            version.is_none_or(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit())),
+            "Refresh the selected event"
+        );
+        self.correction_versions.remove(reference);
+        if let Some(category) = choice {
+            self.overrides.insert(reference.to_owned(), category);
+            if let Some(version) = version {
+                self.correction_versions
+                    .insert(reference.to_owned(), version.to_owned());
+            }
+        } else {
+            self.overrides.remove(reference);
+        }
+        self.approved = None;
+        Ok(())
     }
     pub fn approval(&self, audience: &Audience) -> Result<String> {
         let readers = match audience {
@@ -190,7 +237,11 @@ impl Route {
             &self.excluded,
             readers,
         ))?;
-        Ok(fingerprint(&["approval-v1", &value]))
+        if self.correction_versions.is_empty() {
+            return Ok(fingerprint(&["approval-v1", &value]));
+        }
+        let versions = serde_json::to_string(&self.correction_versions)?;
+        Ok(fingerprint(&["approval-v2", &value, &versions]))
     }
 }
 
@@ -228,7 +279,10 @@ pub struct Row {
     pub title: String,
     pub status: String,
     pub action: Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction_version: Option<String>,
 }
 
 pub fn bounds(span: &Span) -> (String, String, bool) {
@@ -253,6 +307,7 @@ pub fn rows(route: &Route, changes: &[Change]) -> Vec<Row> {
                 status: item.status.clone(),
                 action: item.action,
                 source_ref: item.source_ref.clone(),
+                correction_version: None,
             }
         })
         .collect();
