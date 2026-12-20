@@ -612,6 +612,79 @@ def personal_preview(local, journal, view, zone, now, **extra):
     return send_icloud(local, journal, view, zone, now, **extra)
 
 
+def order_icloud(data):
+    """Keep a destination occupied until its verified owner actually moves.
+
+    The signed helper checks *every* proposed interval against the current
+    calendar. It receives all receipts and an explicit hold on each dependent
+    source. The full demand still goes through the batch and rolling limits.
+    """
+    receipts = data["receipts"]
+    rows = data["rows"]
+    wanted = {r["key"]: r["period"] for r in rows}
+    live = {k: r for k, r in receipts.items() if r["period"]["end"] > data["now"]}
+    moving = {k for k in live if k in wanted and live[k]["period"] != wanted[k]}
+    if not moving:
+        return {}, set()
+
+    def overlaps(a, b):
+        return a["start"] < b["end"] and b["start"] < a["end"]
+
+    waiting = {}
+    for k, period in wanted.items():
+        blockers = {
+            other
+            for other in moving
+            if k != other and overlaps(period, live[other]["period"])
+        }
+        if blockers:
+            waiting[k] = blockers
+    if not waiting:
+        return {}, set()
+
+    involved = set(waiting).union(*waiting.values())
+    g.check(
+        len(involved) <= 12
+        and len(wanted) == len(rows)
+        and not involved.intersection(data["held"])
+        and len({r["uid"] for r in live.values()}) == len(live)
+        and all(
+            k not in receipts or (k in live and not live[k].get("missingSince"))
+            for k in involved
+        ),
+        "check iCloud move identities",
+    )
+    # Never vacate an independent hold, rely on a retirement, or move via
+    # temporary positions. Ambiguous final occupancy is not an ordering issue.
+    for k in involved:
+        g.check(
+            all(k == j or not overlaps(wanted[k], p) for j, p in wanted.items())
+            and all(
+                j in moving or not overlaps(wanted[k], r["period"])
+                for j, r in live.items()
+            ),
+            "check iCloud move coverage",
+        )
+    ready = involved - waiting.keys()
+    done = ready.copy()
+    later = {}
+    while rest := involved - done:
+        wave = sorted(k for k in rest if waiting[k] <= done)
+        g.check(wave, "cyclic iCloud moves need review")
+        for k in wave:
+            later[k] = {
+                "target": 3,
+                "action": "move" if k in live else "create",
+                "slot": k,
+                "period": wanted[k],
+                "previous": live[k]["uid"] if k in live else "",
+            }
+        done.update(wave)
+    data["rows"] = [r for r in rows if r["key"] not in later]
+    data["held"] = sorted(set(data["held"]).union(later))
+    return later, ready
+
+
 def send_icloud(
     local,
     journal,
@@ -656,7 +729,28 @@ def send_icloud(
         **journal["personal"],
         **extra,
     )
+    later, ready = order_icloud(data) if local.get("destination") else ({}, set())
+    if later and "intent" in extra:
+        g.check(extra["intent"]["slot"] not in later, "iCloud interval still occupied")
     result = apple(local, data)
+    if later and "intent" not in extra:
+        # Only the signed preview can supply a dependency-free move. Predictions
+        # are for the complete preview and limits, never for issuing an intent.
+        moves = {c["slot"]: c for c in result["changes"] if c["action"] == "move"}
+        rows = {r["key"]: r["period"] for r in data["rows"]}
+        g.check(
+            all(
+                k in moves
+                and moves[k]["period"] == rows[k]
+                and moves[k]["previous"] == data["receipts"][k]["uid"]
+                for k in ready
+            )
+            and not any(c["slot"] in later for c in result["changes"])
+            and len(result["changes"]) + len(later) <= 12,
+            "iCloud move not verified",
+        )
+        result["after_moves"] = sorted(later)
+        result["changes"] = [*result["changes"], *later.values()]
     if not local.get("destination"):
         g.check(
             "intent" not in extra
@@ -686,12 +780,29 @@ def send_icloud(
     return result
 
 
-def apple_work(local, journal, source, zone, now, bridge, result):
+def cloud_plan(result):
+    return {c["slot"]: c for c in result["changes"]}
+
+
+def apple_work(local, journal, source, zone, now, bridge, result, *, expected=None):
     total = 0
     if not cloud_on(journal):
         return 0
+    if expected is None:
+        expected = cloud_plan(result)
+    if result.get("after_moves"):
+        # Confirm the opening move against the signed reader after preflight.
+        # Every subsequent preview uses the preceding move's readback.
+        result = send_icloud(local, journal, source, zone, now)
     while result["changes"]:
         change = result["changes"][0]
+        g.check(
+            len(result["changes"]) == len(expected)
+            and cloud_plan(result) == expected
+            and change["slot"] not in result.get("after_moves", ()),
+            "iCloud plan changed before permit",
+        )
+        del expected[change["slot"]]
         if "routing" in journal["policy"]:
             change = dict(change, provider="icloud")
         g.check(total < 12 and change["target"] == 3, "personal limit")
@@ -708,6 +819,7 @@ def apple_work(local, journal, source, zone, now, bridge, result):
         bridge.call("confirm", journal=journal)
         total += 1
         result = send_icloud(local, journal, source, zone, now)
+    g.check(not expected, "iCloud plan changed during verification")
     journal["personal"]["receipts"] = result["receipts"]
     journal["personal"]["lastCount"] = cloud_input(local, journal, source, zone, now)[
         "count"
@@ -1051,6 +1163,7 @@ def cycle(action, local, bridge):
         return summary
     # All four providers succeeded before this contender may ask for the lease.
     batch = guard.mutations(ops, personal, states, now)
+    expected_cloud = cloud_plan(personal)
     guard.preflight(jobs, batch, now)
     guard.protect_plan(view, cfg, zone, services, states, batch, now)
     r = bridge.call("begin")
@@ -1070,7 +1183,9 @@ def cycle(action, local, bridge):
         )
         report, ops = inspect_google(view, journal, cfg, states, services, zone, now)
         personal = personal_preview(local, journal, view, zone, now)
-    writes += apple_work(local, journal, view, zone, now, bridge, personal)
+    writes += apple_work(
+        local, journal, view, zone, now, bridge, personal, expected=expected_cloud
+    )
     if writes:
         personal = personal_preview(local, journal, view, zone, now)
     g.check(
