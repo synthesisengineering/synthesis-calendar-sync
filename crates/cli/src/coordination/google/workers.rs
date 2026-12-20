@@ -410,9 +410,9 @@ impl Jobs {
                 let max = google_count(&self.journal)?;
                 ensure!(
                     self.active
+                        && !self.safety.paused
                         && !self.running
                         && self.pending.is_none()
-                        && self.expires > now
                         && !ops.is_empty()
                         && ops.len() <= 60
                         && ops.iter().all(|(dst, act, key, [a, b])| *dst <= max
@@ -428,9 +428,24 @@ impl Jobs {
                             == ops.len(),
                     "Invalid batch approval"
                 );
+                // A large plan fails preflight *before* Begin can renew an expired
+                // lease. The approved list and the next generation must be stored
+                // in one conditional write, or elect() would discard the approval.
+                // No pass has begun. Home must recheck the exact list on its tick.
+                if self.expires <= now {
+                    ensure!(
+                        self.proposal.as_ref().is_none_or(|p| p.until <= now)
+                            && self.safety.bulk.is_none(),
+                        "Check outstanding settings or approvals"
+                    );
+                    self.elect(&self.home.clone(), now, seconds)?;
+                }
                 self.safety.bulk = Some(Batch {
                     generation: self.generation,
-                    until: now + 600,
+                    until: now
+                        .checked_add(600)
+                        .context("Invalid approval time")?
+                        .min(self.expires),
                     ops,
                 });
             }
@@ -1034,6 +1049,136 @@ mod tests {
                 .charge(608, 2, 2, &json!({"action":"retire"}))
                 .is_err()
         );
+    }
+
+    fn future_creates() -> Vec<Mutation> {
+        (0..9)
+            .map(|i| {
+                let start = 29 * 86400 + 3600 * i;
+                let target = if i < 7 { 0 } else { (i - 6) as usize };
+                (
+                    target,
+                    "create".into(),
+                    format!("slot-{i}"),
+                    [start, start + 1800],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn paused_then_resumed_pair_accepts_only_the_reviewed_nine_creates() {
+        let mut j = active();
+        let now = j.expires + 100;
+        let prior = j.generation;
+        let original = j.journal.clone();
+        let last_pass = j.last_pass;
+        let ops = future_creates();
+        j.apply("travel", now, 900, Action::HoldWrites { paused: true })
+            .unwrap();
+        assert!(!j.active && j.safety.paused && j.holder.is_none());
+        j.apply("travel", now + 1, 900, Action::HoldWrites { paused: false })
+            .unwrap();
+        assert!(j.active && !j.safety.paused);
+        assert_eq!(j.generation, prior + 1);
+        assert_eq!(j.holder.as_deref(), Some("home"));
+        assert_eq!(j.journal, original);
+        assert_eq!(j.last_pass, last_pass);
+        j.apply(
+            "travel",
+            now + 2,
+            900,
+            Action::ApproveBatch { ops: ops.clone() },
+        )
+        .unwrap();
+        assert!(j.apply("travel", now + 3, 900, Action::Begin).is_err());
+        j.apply("home", now + 310, 900, Action::Begin).unwrap();
+        for (dst, act, slot, span) in ops {
+            let op = json!({"action":act,"slot":slot,"record":{"span":span}});
+            let guard = &mut j.safety;
+            assert!(guard.charge(now + 315, j.generation, dst + 1, &op).is_err());
+            guard.charge(now + 315, j.generation, dst, &op).unwrap();
+            assert!(guard.charge(now + 316, j.generation, dst, &op).is_err());
+        }
+        assert_eq!(j.safety.spend.len(), 9);
+        assert!(j.safety.bulk.unwrap().ops.is_empty());
+    }
+
+    #[test]
+    fn approved_batch_after_expiry_restores_home_without_starting_a_pass() {
+        let mut j = active();
+        let now = j.expires + 100;
+        let prior = j.generation;
+        let original = j.journal.clone();
+        let last_pass = j.last_pass;
+        let ops = future_creates();
+        j.apply(
+            "travel",
+            now,
+            900,
+            Action::ApproveBatch { ops: ops.clone() },
+        )
+        .unwrap();
+        assert!(j.active && !j.running && j.pending.is_none());
+        assert_eq!(j.holder.as_deref(), Some("home"));
+        assert_eq!(j.generation, prior + 1);
+        assert_eq!(j.expires, now + 900);
+        assert_eq!(j.journal, original);
+        assert_eq!(j.last_pass, last_pass);
+        let approved = j.safety.bulk.as_ref().unwrap();
+        assert_eq!(approved.generation, j.generation);
+        assert_eq!(approved.ops, ops);
+        assert_eq!(approved.until, now + 600);
+        assert!(j.apply("travel", now + 1, 900, Action::Begin).is_err());
+        j.apply("home", now + 300, 900, Action::Begin).unwrap();
+        assert!(j.running);
+    }
+
+    #[test]
+    fn invalid_or_unsettled_approval_never_takes_a_lease() {
+        for case in 0..7 {
+            let mut j = active();
+            let now = j.expires;
+            let mut ops = future_creates();
+            match case {
+                0 => j.running = true,
+                1 => j.pending = Some(json!({"intent":"unsettled"})),
+                2 => j.active = false,
+                3 => j.safety.paused = true,
+                4 => ops.clear(),
+                5 => ops.push(ops[0].clone()),
+                _ => ops[0].0 = 4,
+            }
+            let before = serde_json::to_value(&j).unwrap();
+            assert!(
+                j.apply("home", now, 900, Action::ApproveBatch { ops })
+                    .is_err()
+            );
+            assert_eq!(serde_json::to_value(&j).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn live_writer_stays_in_charge_and_approval_cannot_cross_lease_boundary() {
+        let mut j = active();
+        let now = j.expires + 1;
+        j.elect("travel", now, 120).unwrap();
+        let generation = j.generation;
+        j.apply(
+            "home",
+            now + 1,
+            900,
+            Action::ApproveBatch {
+                ops: future_creates(),
+            },
+        )
+        .unwrap();
+        assert_eq!(j.generation, generation);
+        assert_eq!(j.holder.as_deref(), Some("travel"));
+        assert_eq!(j.safety.bulk.as_ref().unwrap().until, j.expires);
+        j.apply("home", j.expires, 900, Action::Begin).unwrap();
+        assert_eq!(j.generation, generation + 1);
+        assert!(j.safety.bulk.is_none());
     }
 
     fn graph() -> Layout {
