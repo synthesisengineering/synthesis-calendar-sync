@@ -178,6 +178,24 @@ def fingerprint(app):
     ).hexdigest()
 
 
+def check_window_apis(path):
+    # Check the full image as well as the imports so a literal symbol lookup
+    # or a dependency change cannot quietly bring the rejected calls back.
+    image = path.read_bytes()
+    imports = run("nm", "-u", path)
+    for name in (b"CGSMainConnectionID", b"CGSSetWindowBackgroundBlurRadius"):
+        require(
+            name not in imports and name not in image,
+            f"Private window API in {path.name}: {name.decode()}",
+        )
+    for lib in run("otool", "-L", path).decode().splitlines()[1:]:
+        require(
+            lib.strip().startswith(("/usr/lib/", "/System/Library/Frameworks/"))
+            and "/PrivateFrameworks/" not in lib,
+            f"Unexpected system dependency in {path.name}: {lib.strip()}",
+        )
+
+
 def check_layout(app, distribution):
     contents = app / "Contents"
     resources = contents / "Resources"
@@ -213,11 +231,7 @@ def check_layout(app, distribution):
             and run("lipo", "-archs", path).strip() == b"arm64",
             "Unexpected executable",
         )
-        for lib in run("otool", "-L", path).decode().splitlines()[1:]:
-            require(
-                lib.strip().startswith(("/usr/lib/", "/System/Library/")),
-                "Dependency outside macOS",
-            )
+        check_window_apis(path)
     return info
 
 

@@ -10,7 +10,34 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import build_mac_store as build
 import mac_store as store
+
+
+class StoreBackend(unittest.TestCase):
+    def test_new_missing_or_ambiguous_backend_needs_review(self):
+        pkg = {"name": "winit", "version": build.VERSION, "checksum": build.SHA256}
+        for entries in (
+            [],
+            [pkg, pkg],
+            [dict(pkg, version="0.31.0")],
+            [dict(pkg, checksum="0" * 64)],
+        ):
+            with (
+                self.subTest(entries=entries),
+                self.assertRaisesRegex(ValueError, "Recheck"),
+            ):
+                build.locked_archive({"package": entries}, Path("/unused"))
+
+    def test_a_cached_crate_is_not_trusted_by_filename(self):
+        pkg = {"name": "winit", "version": build.VERSION, "checksum": build.SHA256}
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            cache = home / "registry/cache/example"
+            cache.mkdir(parents=True)
+            (cache / f"{build.CRATE}.crate").write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError, "Missing verified"):
+                build.locked_archive({"package": [pkg]}, home)
 
 
 class StorePackage(unittest.TestCase):
@@ -31,6 +58,32 @@ class StorePackage(unittest.TestCase):
 
     def rights(self):
         return store.rights_for(self.profile, self.team, self.signer)
+
+    def test_private_window_symbols_rejected_in_imports_and_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / store.GUI
+            for symbol in (b"CGSSetWindowBackgroundBlurRadius", b"CGSMainConnectionID"):
+                for data, imports in ((b"image", b"_" + symbol), (symbol, b"")):
+                    binary.write_bytes(data)
+                    with (
+                        self.subTest(symbol=symbol, imports=imports),
+                        patch.object(store, "run", return_value=imports),
+                        self.assertRaisesRegex(ValueError, "Private window API"),
+                    ):
+                        store.check_window_apis(binary)
+
+    def test_public_core_graphics_allowed_and_private_frameworks_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / store.READER
+            binary.write_bytes(b"_CGShieldingWindowLevel")
+            for folder in ("Frameworks", "PrivateFrameworks"):
+                libs = f"image:\n\t/System/Library/{folder}/Example.framework/Example\n"
+                with patch.object(store, "run", side_effect=[b"", libs.encode()]):
+                    if folder == "Frameworks":
+                        store.check_window_apis(binary)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "system dependency"):
+                            store.check_window_apis(binary)
 
     def test_store_entitlements_are_limited(self):
         rights = self.rights()
