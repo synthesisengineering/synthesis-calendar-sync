@@ -254,7 +254,7 @@ impl Desktop {
             setup: Default::default(),
             reader_consent: None,
             route: RouteForm::default(),
-            mesh_mode: false,
+            mesh_mode: true,
             mesh_calendars: BTreeSet::new(),
             edit_policy: None,
             preview: None,
@@ -1071,7 +1071,7 @@ impl Desktop {
     fn mesh(&mut self, ui: &mut Ui) {
         muted(
             ui,
-            "Select each calendar where you can write. Synthesis Calendar creates a Busy-only route in each direction. You can preview and enable them individually.",
+            "Choose calendars that should show each other’s availability. Each pair starts with two paused directions. Only Busy is shared. Preview and enable each direction separately.",
         );
         for account in list(&self.status, "accounts").to_vec() {
             let id = field(&account, "id");
@@ -1161,8 +1161,8 @@ impl Desktop {
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.mesh_mode, true, "Two-way availability");
                     ui.selectable_value(&mut self.mesh_mode, false, "One direction");
-                    ui.selectable_value(&mut self.mesh_mode, true, "All selected calendars");
                 });
                 if self.mesh_mode {
                     self.mesh(ui);
@@ -2119,6 +2119,30 @@ mod status_tests {
         let status = reading.receive(Ok(failure), now).unwrap();
         assert!(reading.problem.is_none());
         assert!(reading.summary(&status).contains("scheduled check failed"));
+    }
+
+    #[test]
+    fn new_routes_default_to_two_way_but_require_explicit_setup() {
+        let profile = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = Desktop::new(
+            &ctx,
+            Options {
+                smoke_test: true,
+                data_dir: Some(profile.path().into()),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        app.worker = Screen::new().worker;
+        app.status = json!({"accounts":[{"id":"sample","name":"Sample"}],"routes":[]});
+        let mut screen = Screen::new();
+        screen.frame(None, |ui, _| app.new_route(ui));
+        assert!(app.mesh_mode && screen.has("Two-way availability"));
+        assert!(screen.has("Create paused routes") && app.mesh_calendars.is_empty());
+        screen.frame(Some("One direction"), |ui, _| app.new_route(ui));
+        assert!(!app.mesh_mode && screen.has("Save route for preview"));
+        assert!(app.worker.last_args.is_none());
     }
 
     #[test]

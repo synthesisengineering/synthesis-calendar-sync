@@ -32,6 +32,19 @@ impl Editor {
         self.directions.retain(|[s, d]| s != who && d != who);
         self.protected.remove(who);
     }
+    fn add_calendar(&mut self, address: String) {
+        // Suggest directions only for a new local draft. Never infer the
+        // contents of a peer's proposal or add iCloud as a source.
+        if self.proposal.is_none() {
+            for other in &self.addresses {
+                self.directions.insert([other.clone(), address.clone()]);
+                self.directions.insert([address.clone(), other.clone()]);
+            }
+        }
+        self.addresses.push(address);
+        self.preview = None;
+        self.next.clear();
+    }
     pub fn accept(&mut self, reply: Result<Value, String>) {
         self.preview = None;
         self.error = reply.is_err();
@@ -123,6 +136,10 @@ impl Editor {
         let before = self.value();
         let mut remove = None;
         ui.add_space(6.);
+        muted(
+            ui,
+            "New Google calendars start with two-way availability in this draft. Clear a direction for one-way sync. Paired iCloud can only receive Busy blocks.",
+        );
         for address in &self.addresses {
             ui.push_id(address, |ui| {
                 ui.separator();
@@ -192,8 +209,7 @@ impl Editor {
                 .add_enabled(valid, egui::Button::new("Add calendar"))
                 .clicked()
             {
-                self.addresses.push(next);
-                self.next.clear();
+                self.add_calendar(next);
             }
         });
         if !self.native {
@@ -250,6 +266,30 @@ fn parse(v: &Value) -> Result<Choices, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_way_suggestions_only_affect_new_pairs_in_a_local_draft() {
+        let mut panel = Editor::default();
+        let original = json!({"calendars":["one","two"],"directions":[["one","icloud"],["one","two"]],"protected":["two"]});
+        panel.accept(Ok(json!({"settings":original})));
+        assert_eq!(panel.value(), original);
+        panel.add_calendar("three".into());
+        assert_eq!(panel.directions.len(), 6);
+        for other in ["one", "two"] {
+            assert!(panel.directions.contains(&[other.into(), "three".into()]));
+            assert!(panel.directions.contains(&["three".into(), other.into()]));
+        }
+        assert!(panel.directions.remove(&["three".into(), "one".into()]));
+        assert!(panel.directions.contains(&["one".into(), "three".into()]));
+        panel.remove("three");
+        assert_eq!(panel.value(), original);
+        panel.accept(Ok(
+            json!({"settings":original,"approval":"peer","unknown":1}),
+        ));
+        panel.add_calendar("three".into());
+        assert_eq!(panel.value()["directions"], original["directions"]);
+        assert!(panel.preview.is_none());
+    }
+
     #[test]
     fn native_editor_requires_a_read_before_preview_and_an_exact_review_before_activation() {
         let mut panel = Editor::default();

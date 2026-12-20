@@ -828,12 +828,18 @@ fn details_panel(ui: &mut Ui, e: &Event, sample: bool, tz: Tz) {
     }
     if !e.copies.is_empty() {
         divider(ui);
+        let calendars = e
+            .copies
+            .iter()
+            .map(|c| &c.endpoint)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         section(
             ui,
             format!(
                 "Reserved on {} other calendar{}",
-                e.copies.len(),
-                if e.copies.len() == 1 { "" } else { "s" }
+                calendars,
+                if calendars == 1 { "" } else { "s" }
             ),
         );
         for c in &e.copies {
@@ -853,6 +859,13 @@ fn details_panel(ui: &mut Ui, e: &Event, sample: bool, tz: Tz) {
                         "Example"
                     } else if c.verified {
                         "Verified"
+                    } else if c.evidence.as_deref() == Some("covered_local_hold") {
+                        "Kept only here"
+                    } else if matches!(
+                        c.evidence.as_deref(),
+                        Some("historical_block_same_time" | "covered_historical_block")
+                    ) {
+                        "Notion Calendar"
                     } else {
                         "Unverified"
                     };
