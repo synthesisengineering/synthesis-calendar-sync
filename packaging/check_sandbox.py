@@ -64,7 +64,13 @@ def check(stage, screenshots=None):
         "-o",
         reader,
     )
-    run(*swift, HERE / "CalendarLanguageModel.swift", "-o", model)
+    run(
+        *swift,
+        index / "TitleSuggestions.swift",
+        HERE / "CalendarLanguageModel.swift",
+        "-o",
+        model,
+    )
     run(*swift, HERE / "CalendarSandboxCheck.swift", "-o", host)
     sign = ["codesign", "-f", "-s", "-", "--timestamp=none", "--options", "runtime"]
     for binary in (reader, model, cli):

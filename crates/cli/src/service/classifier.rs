@@ -2,7 +2,10 @@ use super::*;
 use crate::ModelCommand;
 use calendar_sync_core::{
     Category,
-    model::{self, EXAMPLES, FILE, NAME, language::Selection},
+    model::{
+        self, EXAMPLES, FILE, NAME,
+        language::{AUTOMATIC, Selection},
+    },
 };
 use fs2::FileExt;
 use std::{
@@ -90,7 +93,7 @@ fn run_model(
     let start = Instant::now();
     let current = model::state(dir);
     let old = Selection::saved(dir);
-    let mut provider = old.clone();
+    let mut provider = old.clone().or_else(|| Selection::default_for(current));
     // Serialize activation with removal without holding the scheduled sync lock
     // while loading weights or running inference.
     let _model_lock = if matches!(&command, ModelCommand::Setup{model} if model == model::language::BUNDLED)
@@ -137,8 +140,10 @@ fn run_model(
     };
     // Run the invented check before taking the lock. A slow model cannot
     // block the worker. Passive status never talks to an external model.
+    let automatic = provider.as_ref().is_some_and(|p| p.name == AUTOMATIC);
     let active = provider.as_ref().filter(|choice| !choice.paused);
     if let Some(choice) = active
+        && !automatic
         && action.is_some()
     {
         ensure!(
@@ -146,11 +151,12 @@ fn run_model(
             "Language model unavailable or the example was uncertain. The previous setting is unchanged. Check device support or choose Calendar Lite."
         );
     }
-    let needs_test = action
-        .as_deref()
-        .map_or(matches!(current, "bundled" | "installed"), |bytes| {
-            bytes == EXAMPLES
-        });
+    let needs_test = (automatic && active.is_some())
+        || action
+            .as_deref()
+            .map_or(matches!(current, "bundled" | "installed"), |bytes| {
+                bytes == EXAMPLES
+            });
     let passed = needs_test
         && model::verify(EXAMPLES).is_ok()
         && matches!(test("Deep work"), Ok(Category::Focus));
@@ -187,6 +193,14 @@ fn run_model(
     }
     let state = model::state(dir);
     drop(lock);
+    if automatic {
+        return Ok(
+            json!({"model":AUTOMATIC, "state":state, "inference":"local",
+            "selected":true, "preferred":model::language::SYSTEM, "fallback":NAME,
+            "available":passed, "signed":model::verify(EXAMPLES).is_ok(), "download":0,
+            "fallback_example_passed":passed, "elapsed_ms":start.elapsed().as_millis()}),
+        );
+    }
     if let Some(choice) = &provider {
         return Ok(
             json!({"model":choice.name,"state":state,"inference":"local","selected":true,
@@ -205,6 +219,46 @@ fn run_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn automatic_respects_lite_apple_pause_removal_and_custom_models() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let run = |action| run_model(dir.path(), action, model::infer);
+        let status = run(ModelCommand::Status)?;
+        assert_eq!(status["model"], AUTOMATIC);
+        assert_eq!(status["preferred"], model::language::SYSTEM);
+        assert_eq!(status["fallback"], NAME);
+        assert!(!dir.path().join(FILE).exists());
+        assert_eq!(
+            run(ModelCommand::Setup { model: NAME.into() })?["model"],
+            NAME
+        );
+        assert_eq!(run(ModelCommand::Status)?["model"], NAME);
+        assert_eq!(
+            run(ModelCommand::Setup {
+                model: AUTOMATIC.into()
+            })?["model"],
+            AUTOMATIC
+        );
+        assert_eq!(run(ModelCommand::Pause)?["state"], "paused");
+        assert_eq!(run(ModelCommand::Resume)?["model"], AUTOMATIC);
+        assert_eq!(run(ModelCommand::Remove)?["available"], false);
+        assert_eq!(run(ModelCommand::Status)?["state"], "removed");
+        for name in [model::language::SYSTEM, "gpt-oss:20b", "gpt-oss:120b"] {
+            let item = Selection {
+                name: name.into(),
+                digest: if name == model::language::SYSTEM {
+                    "system-managed".into()
+                } else {
+                    "b".repeat(64)
+                },
+                paused: false,
+            };
+            replace(dir.path(), &serde_json::to_vec(&item)?)?;
+            assert_eq!(run(ModelCommand::Status)?["model"], name);
+        }
+        Ok(())
+    }
     #[test]
     fn passive_status_and_pausing_never_call_a_language_model() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -237,7 +291,13 @@ mod tests {
         assert_eq!(run(Resume)?["available"], true);
         assert!(replace(&dir, b"damaged").is_err());
         assert!(run_model(&dir, Resume, |_| Ok(Category::Unknown)).is_err());
-        assert_eq!(run(Status)?["state"], "installed");
+        let resumed = run(Status)?;
+        if cfg!(target_os = "macos") {
+            assert_eq!(resumed["model"], AUTOMATIC);
+            assert_eq!(resumed["state"], "selected");
+        } else {
+            assert_eq!(resumed["state"], "installed");
+        }
         fs::write(dir.join(FILE), b"corrupt")?;
         assert_eq!(run(Status)?["state"], "damaged");
         assert_eq!(run(Setup { model: NAME.into() })?["available"], true);

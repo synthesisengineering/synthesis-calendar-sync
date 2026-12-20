@@ -6,6 +6,8 @@ In the demonstration, open **Calendars and settings → Try My Agenda** to see h
 
 ## Your calendars
 
+When you open an original busy event, Synthesis Calendar can suggest a private category using Apple’s on-device model. Only the title goes to the model. Suggestions are automatic when the device, system language and model are ready. If the model is unavailable, the calendar still works without a download. Turn off **Private category suggestions** in **Calendars and settings**. Suggestions never edit an event, decide whether a block is a copy or change the time others see as free.
+
 **Use my calendars** requests access to calendars configured in iOS. Select the calendars to read. The app refreshes from the device when you open it, tap **Refresh** or receive a change from Apple’s calendar framework, EventKit. The last read time refers to the device. Provider updates may still be in transit.
 
 Choose Day, Week, Month or Agenda. In Month, tap a date to see that day’s appointments. Agenda starts with the selected date and covers seven days. Search by event, calendar or organizer in the selected period. **Only items needing review** narrows the list to uncertain entries. Use **Show full schedule** to clear both filters before checking for free time. Tap the clock for an hourly view. The line follows the current time on today’s live schedule. All-day events stay above the hours. Tap an event to see its details and tap **Done** to return. Larger accessibility text sizes switch to a list.

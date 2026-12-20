@@ -219,9 +219,9 @@ enum ModelCommand {
     Pause,
     Resume,
     Remove,
-    /// Install the bundled offline classifier.
+    /// Choose local suggestions. On macOS, Automatic uses Apple when available.
     Setup {
-        #[arg(long, default_value = "calendar-lite")]
+        #[arg(long, default_value = if cfg!(target_os = "macos") { "automatic" } else { "calendar-lite" })]
         model: String,
     },
 }

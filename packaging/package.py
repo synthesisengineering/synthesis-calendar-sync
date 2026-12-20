@@ -112,6 +112,7 @@ def macos(binary, out, staging, version, stem):
         "-parse-as-library",
         "-target",
         arch + "-apple-macosx13.0",
+        ROOT / "ios/Sources/CalendarIndex/TitleSuggestions.swift",
         HERE / "CalendarLanguageModel.swift",
         "-o",
         language,

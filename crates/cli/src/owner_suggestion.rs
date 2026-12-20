@@ -3,7 +3,10 @@
 use super::*;
 use calendar_sync_core::{
     Category, Row,
-    model::{self, language::BUNDLED},
+    model::{
+        self,
+        language::{AUTOMATIC, BUNDLED, SYSTEM},
+    },
 };
 
 pub(super) fn owner_rows(
@@ -23,8 +26,12 @@ pub(super) fn owner_rows(
         })
         .map(|event| (route.source_ref(&event.id), event))
         .collect();
-    let mut classifier =
-        classifier.filter(|m| matches!(m.name.as_deref(), Some(model::NAME | BUNDLED)));
+    let mut classifier = classifier.filter(|m| {
+        matches!(
+            m.name.as_deref(),
+            Some(model::NAME | BUNDLED | AUTOMATIC | SYSTEM)
+        )
+    });
     for row in &mut result {
         let Some(event) = row
             .source_ref

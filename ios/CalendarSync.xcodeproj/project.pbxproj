@@ -10,6 +10,7 @@
 		2FCA070503C656D53C1D1D20 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DF107BD882AA22F1FCF9941B /* Assets.xcassets */; };
 		8103DD9AEB9FF5BB1F5CC580 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 367C9E5482954F39AC2E73D7 /* PrivacyInfo.xcprivacy */; };
 		5A841A31A4B11D3E6BC4B59A /* CalendarIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAFD0FE76E8F6B5F4F5F6D70 /* CalendarIndex.swift */; };
+		3194C9F056D17D6CA09BD8C1 /* TitleSuggestions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C2B63D18B3E61DACA6AA016 /* TitleSuggestions.swift */; };
 		21EB305E1BD7497AB67A5D12 /* DaySchedule.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EA064140EC741CDBD38AF61 /* DaySchedule.swift */; };
 		96A8541FBD35B3702AFA114E /* Agenda.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28F6BF897DF992D951A3B3B0 /* Agenda.swift */; };
 		7F25C18245E9FCE1B6919B50 /* DeviceCalendarIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5120994EB8175D6F9314A698 /* DeviceCalendarIntegrationTests.swift */; };
@@ -54,6 +55,7 @@
 		367C9E5482954F39AC2E73D7 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		EA23D565E8E288921CFAE21F /* CalendarSyncUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarSyncUITests.swift; sourceTree = "<group>"; };
 		EAFD0FE76E8F6B5F4F5F6D70 /* CalendarIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarIndex.swift; sourceTree = "<group>"; };
+		4C2B63D18B3E61DACA6AA016 /* TitleSuggestions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TitleSuggestions.swift; sourceTree = "<group>"; };
 		2EA064140EC741CDBD38AF61 /* DaySchedule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaySchedule.swift; sourceTree = "<group>"; };
 		28F6BF897DF992D951A3B3B0 /* Agenda.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Agenda.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -93,6 +95,7 @@
 			isa = PBXGroup;
 			children = (
 				EAFD0FE76E8F6B5F4F5F6D70 /* CalendarIndex.swift */,
+				4C2B63D18B3E61DACA6AA016 /* TitleSuggestions.swift */,
 				2EA064140EC741CDBD38AF61 /* DaySchedule.swift */,
 				28F6BF897DF992D951A3B3B0 /* Agenda.swift */,
 			);
@@ -245,6 +248,7 @@
 				FEDFD389960BD813366CF6FB /* CalendarHome.swift in Sources */,
 				C62524798E3346848907D6D6 /* DayTimeline.swift in Sources */,
 				5A841A31A4B11D3E6BC4B59A /* CalendarIndex.swift in Sources */,
+				3194C9F056D17D6CA09BD8C1 /* TitleSuggestions.swift in Sources */,
 				21EB305E1BD7497AB67A5D12 /* DaySchedule.swift in Sources */,
 				96A8541FBD35B3702AFA114E /* Agenda.swift in Sources */,
 				D194D2FBC4E8AFD3932E2E68 /* DeviceCalendar.swift in Sources */,

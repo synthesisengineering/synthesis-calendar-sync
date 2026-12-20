@@ -112,7 +112,13 @@ def compile_helpers(mac):
         "-o",
         mac / READER,
     )
-    run(*common, HERE / "CalendarLanguageModel.swift", "-o", mac / LANGUAGE)
+    run(
+        *common,
+        sources / "TitleSuggestions.swift",
+        HERE / "CalendarLanguageModel.swift",
+        "-o",
+        mac / LANGUAGE,
+    )
     for tool in (READER, LANGUAGE):
         run(mac / tool, "self-check")
 

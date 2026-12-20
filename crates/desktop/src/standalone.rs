@@ -460,11 +460,14 @@ impl Setup {
             let available = model["available"] == true;
             if language {
                 let selected = match field(model,"model") {
+                    "automatic" => "Automatic · Apple on device when available, otherwise Calendar Lite",
                     "apple-on-device" => "Apple on-device language model",
                     "smollm2-135m" => "SmolLM2 · 135M",
                     "gemma4:12b" => "Gemma 4 12B",
                     "gemma4:e4b" => "Gemma 4 E4B",
                     "qwen2.5:1.5b" => "Qwen 2.5 1.5B",
+                    "gpt-oss:20b" => "OpenAI gpt-oss 20B · local",
+                    "gpt-oss:120b" => "OpenAI gpt-oss 120B · local",
                     _ => "Unknown model",
                 };
                 ui.label(format!("Selected · {selected}"));
@@ -477,6 +480,7 @@ impl Setup {
             ui.label(match state {
                 "paused" => "Paused · Busy only",
                 "removed" => "Local copy removed · Busy only",
+                _ if field(model, "model") == "automatic" && available => "Calendar Lite fallback verified · no download needed",
                 "selected" if model["example_passed"] == true => "Local example passed",
                 "selected" => "Saved choice · no language model runs during a health check",
                 _ if available => "Signature verified · local example passed",
@@ -498,8 +502,12 @@ impl Setup {
                     run(worker,ui,&["model","resume"]);
                 }
                 let label = if language { "Use Calendar Lite" } else if state == "removed" { "Install offline model" } else { "Repair model" };
-                if !available && (language || state != "paused") && ui.button(label).clicked() {
-                    run(worker,ui,&["model","setup"]);
+                if (language || !available && state != "paused") && ui.button(label).clicked() {
+                    run(worker,ui,&["model","setup","--model","calendar-lite"]);
+                }
+                #[cfg(target_os="macos")]
+                if field(model,"model") != "automatic" && ui.button("Use Automatic").clicked() {
+                    run(worker,ui,&["model","setup","--model","automatic"]);
                 }
                 if state != "removed" && ui.button("Remove model…").clicked() {
                     self.confirm_remove = true;
@@ -526,6 +534,8 @@ impl Setup {
             ui.collapsing("Use an existing local Ollama model", |ui| {
                 muted(ui, "Optional. Select only a trusted local installation. It receives titles and, for requested copy reviews, comparison evidence over the local loopback connection. No model is downloaded. A failed example keeps the current choice.");
                 for (name,flag) in [
+                    ("Test and use OpenAI gpt-oss 20B","installed:gpt-oss:20b"),
+                    ("Test and use OpenAI gpt-oss 120B","installed:gpt-oss:120b"),
                     ("Test and use Qwen 2.5 1.5B","installed:qwen2.5:1.5b"),
                     ("Test and use Gemma 4 E4B","installed:gemma4:e4b"),
                     ("Test and use Gemma 4 12B","installed:gemma4:12b"),

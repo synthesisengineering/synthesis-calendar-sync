@@ -102,6 +102,10 @@ struct CalendarEntry: Identifiable, Equatable {
     marker != nil || kind == .confirmedCopy || kind == .sampleCopy || kind == .agenda
   }
   var canOwn: Bool { !isMirror && kind.canOwn }
+  var suggestible: Bool {
+    kind == .appointment && !isMirror && busy == true && attendance != .declined
+      && TitleSuggestions.permitted(title)
+  }
   var canEdit: Bool { canOwn && kind != .localOnly && editable && attendance != .declined }
   var version: String {
     MobileMarker.fingerprint([

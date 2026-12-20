@@ -99,6 +99,29 @@ final class CalendarSyncUITests: XCTestCase {
     XCTAssertTrue(item.waitForExistence(timeout: 6))
   }
 
+  func testPrivateSuggestionsCanBeDisabledAcrossLaunches() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-use-device-calendars", "NO"]
+    for expected in ["1", "0"] {
+      openSample(app)
+      app.buttons["Calendars and settings"].tap()
+      let control = app.switches["private-title-suggestions"].firstMatch
+      XCTAssertTrue(control.waitForExistence(timeout: 6))
+      XCTAssertEqual(control.value as? String, expected)
+      // SwiftUI exposes the full labeled row as well as the switch at its
+      // trailing edge. A tap on the center of the row misses the control.
+      let thumb = control.switches.firstMatch
+      if thumb.exists {
+        thumb.tap()
+      } else {
+        control.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
+      }
+      XCTAssertEqual(control.value as? String, expected == "1" ? "0" : "1")
+      app.terminate()
+    }
+  }
+
   func testInventedAgendaHidesOtherNamesAndKeepsOverlap() {
     continueAfterFailure = false
     let app = XCUIApplication()

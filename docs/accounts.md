@@ -32,7 +32,9 @@ Use an Apple Account with two-factor authentication, generate an app-specific pa
 
 On Linux, unlock a Secret Service keyring in your desktop session. Use a separate operating system login for each person. Calendar Lite is included. The optional [SmolLM2 135M Instruct model](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac) uses the bundled CPU runtime and a local tokenizer. Allow 272 MB for the download. The offline package already has these files. The device recommendation uses storage, memory and processor count. Selection requires a successful local example. Pausing suggestions keeps the files. To reclaim a separate download, switch to Lite and remove the download in Manage. Removing a selection leaves the app’s own resources intact.
 
-You can separately choose an existing Apple on-device model on supported Macs or a trusted local Ollama installation. They are optional. An unverified suggestion cannot approve a route or a removal.
+On Mac, **Automatic** checks Apple's on-device model when a title needs classification. If it is unavailable, Automatic uses Calendar Lite for the rest of that pass and tries Apple again on the next pass. An uncertain answer stays uncertain. A model you chose explicitly stays selected. Pausing or removing suggestions stops inference.
+
+The desktop can use a trusted local Ollama installation. **Manage** lists supported models, including OpenAI gpt-oss 20B and 120B. These require local weights already installed in Ollama. Calendar checks an invented example before switching. It does not send calendar data to an OpenAI API. Suggestions cannot approve a route or a removal.
 
 ## Distributing a build
 

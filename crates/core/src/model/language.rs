@@ -1,5 +1,5 @@
-//! Model selection contains no event data. Only an explicit choice can
-//! invoke a language model. Failures never switch the user's chosen backend.
+//! Automatic uses only the signed app's on-device helper and Calendar Lite.
+//! An explicit selection never switches providers or starts a download on error.
 use super::{EXAMPLES, FILE, legacy, run_child};
 use crate::Category;
 use anyhow::{Context, Result, ensure};
@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::{fs, io::Read, path::Path, process::Command, time::Duration};
 
 pub const SYSTEM: &str = "apple-on-device";
+pub const AUTOMATIC: &str = "automatic";
 pub const BUNDLED: &str = "smollm2-135m";
 pub const WEIGHTS: &str = "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c";
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -19,9 +20,25 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub fn automatic() -> Self {
+        Self {
+            name: AUTOMATIC.into(),
+            digest: "on-device-with-lite-v1".into(),
+            paused: false,
+        }
+    }
+
+    /// Only an unconfigured, verified bundled profile has an implicit choice.
+    /// Never interpret a damaged, removed, paused or explicit Lite model as new.
+    pub fn default_for(state: &str) -> Option<Self> {
+        (cfg!(target_os = "macos") && state == "bundled").then(Self::automatic)
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let selected: Self = serde_json::from_slice(bytes).ok()?;
-        let acceptable = if selected.name == SYSTEM {
+        let acceptable = if selected.name == AUTOMATIC {
+            cfg!(target_os = "macos") && selected.digest == Self::automatic().digest
+        } else if selected.name == SYSTEM {
             selected.digest == "system-managed"
         } else if selected.name == BUNDLED {
             selected.digest == WEIGHTS
@@ -39,6 +56,9 @@ impl Selection {
         Self::from_bytes(&fs::read(path).ok()?)
     }
     pub fn choose(name: &str) -> Result<Self> {
+        if name == AUTOMATIC && cfg!(target_os = "macos") {
+            return Ok(Self::automatic());
+        }
         if name == BUNDLED {
             return Ok(Self {
                 name: name.into(),
@@ -61,6 +81,10 @@ impl Selection {
         ensure!(
             legacy::MODELS.contains(&requested),
             "Choose a supported local model"
+        );
+        ensure!(
+            !fetch || !requested.starts_with("gpt-oss:"),
+            "Choose an already installed local gpt-oss model"
         );
         if fetch {
             legacy::Model::setup(requested)?;
@@ -91,7 +115,7 @@ impl Selection {
                 title,
             );
         }
-        if self.name == SYSTEM {
+        if matches!(self.name.as_str(), SYSTEM | AUTOMATIC) {
             let mut helper = apple_helper()?;
             helper.arg("infer");
             return Ok(serde_json::from_slice(&run_child(
@@ -233,6 +257,23 @@ fn apple_helper() -> Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_applies_only_to_unused_apple_profiles() {
+        for state in ["paused", "removed", "damaged", "installed", "selected"] {
+            assert!(Selection::default_for(state).is_none());
+        }
+        assert_eq!(
+            Selection::default_for("bundled").is_some(),
+            cfg!(target_os = "macos")
+        );
+        for tag in [
+            "gpt-oss:20b",
+            "gpt-oss:120b",
+            "installed:gpt-oss:120b-cloud",
+        ] {
+            assert!(Selection::choose(tag).is_err());
+        }
+    }
     #[test]
     fn backend_records_are_bounded_and_explicit() {
         let item = Selection {

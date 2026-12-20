@@ -23,6 +23,7 @@ struct CalendarHome: View {
   @Environment(\.scenePhase) private var phase
   @State private var layout = CalendarView.day
   @State private var filters = false
+  @AppStorage("privateTitleSuggestions") private var privateSuggestions = true
   @State private var search = ""
   @State private var reviewOnly = false
   @State private var choosingCalendar = false
@@ -171,6 +172,16 @@ struct CalendarHome: View {
           if model.mode == .device {
             Toggle("Only items needing review", isOn: $reviewOnly)
           }
+        }
+        Section {
+          Toggle("Private category suggestions", isOn: $privateSuggestions)
+            .accessibilityIdentifier("private-title-suggestions")
+        } footer: {
+          Text(
+            TitleSuggestions.available
+              ? "Apple Intelligence uses the title of the event you open on this device. Suggestions never change events or availability."
+              : "Suggestions use Apple Intelligence when available on this device. Your calendar works without it."
+          )
         }
         if model.mode == .device {
           Section {
@@ -629,6 +640,9 @@ private struct OriginalInformation: View {
 
 private struct EventDetails: View {
   let id: String
+  @AppStorage("privateTitleSuggestions") private var privateSuggestions = true
+  @Environment(\.scenePhase) private var phase
+  @State private var hint: (version: String, label: String)?
   @EnvironmentObject var model: DeviceCalendar
   @Binding var editor: EditRequest?
   let done: () -> Void
@@ -720,9 +734,26 @@ private struct EventDetails: View {
         Section("Calendar event") {
           EventRow(event: group.original, count: 0, secondary: group.original.isMirror)
           if model.mode == .device { metadata(group.original) }
+          if privateSuggestions, !group.conflict, group.original.suggestible,
+            let hint, hint.version == group.original.version
+          {
+            LabeledContent("Private suggestion", value: hint.label)
+              .accessibilityHint("Only visible to you. Availability is unchanged.")
+          }
           if group.conflict {
             Text("Conflicting or missing evidence. We kept this item separate.")
           }
+        }
+        .task(id: privateSuggestions && phase == .active && !group.conflict
+          ? group.original.version : nil)
+        {
+          hint = nil
+          let event = group.original
+          guard privateSuggestions, phase == .active, !group.conflict, event.suggestible,
+            let category = try? await TitleSuggestions.category(event.title),
+            let label = category.label, !Task.isCancelled
+          else { return }
+          hint = (event.version, label)
         }
         if model.mode == .device, !group.conflict, let event = model.details(group.original) {
           OriginalInformation(event: event)
