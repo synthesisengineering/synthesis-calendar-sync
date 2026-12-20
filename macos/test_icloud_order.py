@@ -70,6 +70,11 @@ class SharedCoverage(unittest.TestCase):
         self.assertEqual(rows[extra], span(0))
         self.assertNotIn("x", rows)
 
+    def test_original_and_explicit_routes_share_the_same_coverage(self):
+        expected = self.plan()
+        del self.journal["policy"]["routing"]
+        self.assertEqual(self.plan(), expected)
+
     def test_do_not_claim_a_gap_or_hide_a_corrupt_receipt(self):
         self.events["d"] = (15, 24)
         self.assertFalse(self.plan()[0])

@@ -620,10 +620,25 @@ def shared_icloud_coverage(rows, held, receipts, now):
 
 
 def cloud_input(local, journal, view, zone, now):
+    """Use the same ownership rules for original, configured and direct reads."""
     policy = journal["policy"]
-    plan = policy.get("routing")
-    if plan is None:
-        return source_rows(view[0][0], local["accounts"][0], policy, zone, now)
+    prior = journal["personal"]["receipts"]
+    if not isinstance(view, list) or policy.get("routing") is None:
+        source = view[0][0] if isinstance(view, list) else view
+        part = source_rows(source, local["accounts"][0], policy, zone, now)
+        rows, held, count = part["rows"], set(part["held"]), part["count"]
+    else:
+        rows, held, count = routed_icloud_rows(local, policy, prior, view, zone, now)
+    rows = shared_icloud_coverage(rows, held, prior, now)
+    return {
+        "rows": rows,
+        "held": sorted(held),
+        "count": max(count, len(rows) + len(held)),
+    }
+
+
+def routed_icloud_rows(local, policy, prior, view, zone, now):
+    plan = policy["routing"]
     n = len(local["accounts"])
     rows, held, count = [], set(), 0
     for i, d in plan["directions"]:
@@ -636,7 +651,6 @@ def cloud_input(local, journal, view, zone, now):
             count += part["count"]
     # The signed helper must never see overlapping new rows from two accounts.
     # Prefer an existing owner for equal times so adding a source cannot churn it.
-    prior = journal["personal"]["receipts"]
     ordered = sorted(
         rows,
         key=lambda r: (
@@ -672,12 +686,7 @@ def cloud_input(local, journal, view, zone, now):
                     )
                 )
     held.update(set(plan["kept"][n]).intersection(prior) - {r["key"] for r in packed})
-    packed = shared_icloud_coverage(packed, held, prior, now)
-    return {
-        "rows": packed,
-        "held": sorted(held),
-        "count": max(count, len(packed) + len(held)),
-    }
+    return packed, held, count
 
 
 def cloud_on(journal):
@@ -793,11 +802,7 @@ def send_icloud(
             "account matching is read only",
         )
         expected = active_receipts(journal["personal"]["receipts"], now)
-    data = (
-        cloud_input(local, journal, source, zone, now)
-        if isinstance(source, list)
-        else source_rows(source, local["accounts"][0], policy, zone, now)
-    )
+    data = cloud_input(local, journal, source, zone, now)
     data.update(
         device=local["device"],
         destination=local.get("destination"),
