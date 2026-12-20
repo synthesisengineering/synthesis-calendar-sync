@@ -30,6 +30,7 @@ class Scheduled(unittest.TestCase):
         self.calendars = fixture.services
         self.now = NOW
         self.sequence = 1
+        self.group = "example"
         self.actions = []
         self.cloud = {}
         self.cloud_writes = 0
@@ -72,7 +73,7 @@ class Scheduled(unittest.TestCase):
                     device=device,
                     home="home",
                     profile=device,
-                    group="example",
+                    group=self.group,
                     bridgeHash=paired.sha(binary.read_bytes()),
                     destination=device[0] * 32,
                     automaticHandback=device == "home",
@@ -178,7 +179,7 @@ class Scheduled(unittest.TestCase):
             "status": status,
             "sequence": self.sequence,
             "now": self.now,
-            "group": "example",
+            "group": self.group,
             "device": device,
         }
         return SimpleNamespace(returncode=0, stdout=json.dumps(response).encode())
@@ -750,6 +751,229 @@ class Scheduled(unittest.TestCase):
             )
         )
         self.assertEqual(self.settings("review")["coexistence"], 1)
+        self.assertFalse(self.actions)
+
+    def test_owner_day_groups_reviewed_and_historical_coverage_without_writes(self):
+        from test_google_mesh import block
+
+        # Two destination calendars, two adjacent originals, partial coverage
+        # and overlapping historical blocks. All people and times are invented.
+        originals = [(300, 355), (425, 495), (495, 635), (635, 670), (700, 715)]
+        for n, (a, b) in enumerate(originals):
+            key = f"appointment-{n}"
+            self.calendars[0].items[key] = event(key, a, b, summary=f"Visit {n}")
+        for index in (1, 2):
+            for n, (a, b) in enumerate(
+                [(300, 355), (425, 455), (635, 670), (700, 715)]
+            ):
+                key = f"local-{index}-{n}"
+                self.calendars[index].items[key] = event(key, a, b, summary="Busy")
+        holds = [x for x in self.settings("review")["items"] if x["kind"] == "hold"]
+        self.assertEqual(len(holds), 8)
+        self.jobs["safety"] = {"choices": {x["id"]: "local" for x in holds}}
+        policy = self.jobs["journal"]["policy"]
+        for index in (1, 2):
+            periods = [(455, 530), (550, 565), (550, 565)]
+            if index == 2:
+                periods.append((455, 530))
+            for n, (a, b) in enumerate(periods):
+                key = f"history-{index}-{n}"
+                row = self.calendars[index].items[key] = block(key, a, b)
+                token = mesh.token(policy["config"], index, key)
+                policy["before"][index][token] = [
+                    g.timestamp(row["start"]["dateTime"]),
+                    g.timestamp(row["end"]["dateTime"]),
+                    True,
+                    True,
+                ]
+        before = deepcopy([s.items for s in self.calendars])
+        before_jobs = deepcopy(self.jobs)
+        low = event("boundary", 300, 715)["start"]["dateTime"]
+        for root in self.roots.values():
+            local = mesh.load(root / "local.json")
+            page = paired.settings.control(
+                paired,
+                local,
+                paired.Bridge(local),
+                {"action": "agenda", "days": 3, "owner_details": True},
+            )
+            queue = page["review_queue"]
+            rows = [r for r in page["items"] if r["start"] >= low]
+            extra = sum(r["title"] == "Busy" for r in rows)
+            unresolved = sum(r["start"] >= low for r in queue["history"])
+            self.assertEqual((extra, unresolved), (0, 0))
+            self.assertEqual(
+                [r["title"] for r in rows], [f"Visit {n}" for n in range(5)]
+            )
+            self.assertEqual(queue["errors"], [])
+            self.assertEqual(sum(r["decision"] == "local" for r in queue["items"]), 8)
+            children = {c["id"]: c for r in rows for c in r["copies"]}
+            self.assertEqual(len(children), 15)
+            self.assertEqual(
+                sum(c["evidence"] == "covered_local_hold" for c in children.values()), 8
+            )
+            self.assertTrue(
+                all(c["busy"] and not c["verified"] for c in children.values())
+            )
+            self.assertTrue(
+                all(
+                    "details" not in c and "open_url" not in c
+                    for c in children.values()
+                )
+            )
+            self.assertEqual(
+                len(
+                    {c["id"] for c in rows[1]["copies"]}
+                    & {c["id"] for c in rows[2]["copies"]}
+                ),
+                3,
+            )
+        self.assertEqual(before, [s.items for s in self.calendars])
+        self.assertEqual(before_jobs, self.jobs)
+        self.assertFalse(self.actions)
+        self.assertEqual(self.cloud_writes, 0)
+
+    def test_exact_history_precedes_overlap_across_the_whole_review_window(self):
+        from test_google_mesh import block
+
+        a, b, c = (s.items for s in self.calendars)
+        baseline = {row["id"] for row in self.settings("agenda", days=30)["items"]}
+        for day in (1, 5, 18, 23, 26):
+            for i, (start, end) in enumerate(((150, 210), (180, 240), (180, 210))):
+                key = f"{day}-{i}"
+                lo, hi = day * 1440 + start, day * 1440 + end
+                a[key] = event(key, lo, hi)
+                b[key] = block(key, lo, hi)
+                if i != 1:
+                    c[key] = block(key, lo, hi)
+        before = deepcopy([s.items for s in self.calendars])
+        page = self.settings("agenda", days=30, owner_details=True)
+        meetings = [p for p in page["items"] if p["id"] not in baseline]
+        self.assertEqual(len(meetings), 15)
+        self.assertEqual(page["review_queue"]["history"], [])
+        children = [c for p in meetings for c in p["copies"]]
+        self.assertEqual(len({c["id"] for c in children}), 25)
+        self.assertTrue(
+            all(c["evidence"] == "historical_block_same_time" for c in children)
+        )
+        self.assertTrue(all(not c["verified"] for c in children))
+        self.assertEqual(before, [s.items for s in self.calendars])
+        self.assertFalse(self.actions)
+
+    def test_explicit_display_choices_override_grouping_until_undone(self):
+        from test_google_mesh import block
+
+        a, b, _ = (s.items for s in self.calendars)
+        baseline = len(self.settings("agenda", days=3)["items"])
+        b["older"] = block("older", 415, 435)
+        page = self.settings("agenda", days=3, owner_details=True)
+        [item] = page["review_queue"]["history"]
+        keys = ("id", "calendar", "start", "end", "revision", "title", "reason")
+        raw = json.dumps([item.get(k) for k in keys], separators=(",", ":"))
+        fp = paired.sha(raw.encode())
+        a["visit"] = event("visit", 400, 470)
+        self.assertEqual(len(self.settings("agenda", days=3)["items"]), baseline + 1)
+        parent = self.roots["home"].parent
+        path = parent / ("view-" + "b" * 32 + "-v2.json")
+        with patch.object(paired, "ROOT", self.roots["home"]):
+            local = mesh.load(paired.ROOT / "local.json")
+            local["group"] = self.group = "a" * 64
+            g.atomic(paired.ROOT / "local.json", local)
+            for choice, count in (
+                ("separate", 2),
+                ("link", 2),
+                ("hide", 2),
+                ("undo", 1),
+            ):
+                g.atomic(path, {"entries": {fp: {"choice": {"action": choice}}}})
+                page = self.settings("agenda", days=3, owner_details=True)
+                self.assertEqual(len(page["items"]), baseline + count)
+                self.assertEqual(len(page["review_queue"]["history"]), count - 1)
+            g.atomic(path, {"entries": []})
+            self.assertIsNone(paired.guard._view_choices(parent))
+            self.assertIn(
+                item["id"], [r["id"] for r in self.settings("agenda", days=3)["items"]]
+            )
+        self.assertFalse(self.actions)
+        self.assertEqual(self.cloud_writes, 0)
+
+    def test_covered_hold_reappears_on_gap_overlap_or_change_of_decision(self):
+        from test_google_mesh import block
+
+        a, b, c = (s.items for s in self.calendars)
+        a["first"] = event("first", 380, 425)
+        a["last"] = event("last", 425, 470)
+        b["private"] = event("private", 405, 455, summary="Busy")
+        [case] = self.settings("review")["items"]
+        self.decide(case, "local")
+        c["legacy"] = block("legacy", 405, 455)
+        policy = self.jobs["journal"]["policy"]
+        policy["before"][2][mesh.token(policy["config"], 2, "legacy")] = [
+            g.timestamp(c["legacy"][p]["dateTime"]) for p in ("start", "end")
+        ] + [True, True]
+
+        def count():
+            page = self.settings("agenda", days=3, owner_details=True)
+            return sum(
+                r["start"] == b["private"]["start"]["dateTime"] and r["title"] == "Busy"
+                for r in page["items"]
+            )
+
+        self.assertEqual(count(), 0)
+        for start in (424, 426):
+            a["last"] = event("last", start, 470)
+            self.assertEqual(count(), 2)
+        for props in (
+            {"transparency": "transparent"},
+            {"attendees": [{"self": True, "responseStatus": "declined"}]},
+            {"status": "cancelled"},
+        ):
+            a["last"] = event("last", 425, 470, **props)
+            self.assertEqual(count(), 2)
+        a["last"] = event("last", 425, 470)
+        self.assertEqual(count(), 0)
+        b["private"]["etag"] = "changed"
+        self.assertEqual(count(), 1)
+        for field, value in (
+            ("attendees", [{"email": "guest@example.invalid"}]),
+            ("locked", True),
+        ):
+            c["legacy"][field] = value
+            self.assertEqual(count(), 2)
+            del c["legacy"][field]
+        c["legacy"]["attendeesOmitted"] = True
+        with self.assertRaisesRegex(g.Halt, "incomplete event list"):
+            count()
+        del c["legacy"]["attendeesOmitted"]
+        del a["last"]
+        self.assertEqual(count(), 2)
+        self.assertEqual(self.cloud_writes, 0)
+
+    def test_busy_title_or_timing_does_not_authorize_grouping(self):
+        from test_google_mesh import block
+
+        a, b, c = (s.items for s in self.calendars)
+        a["visit"] = event("visit", 400, 470)
+        a["same"] = block("same", 410, 435)
+        b["unknown"] = event("unknown", 410, 435, summary="Busy")
+        c["invitation"] = event(
+            "invitation",
+            410,
+            435,
+            summary="Busy",
+            organizer={"email": "guest@example.invalid"},
+            attendees=[
+                {"self": True, "responseStatus": "accepted"},
+                {"email": "guest@example.invalid"},
+            ],
+        )
+        page = self.settings("agenda", days=3, owner_details=True)
+        kept = [
+            r for r in page["items"] if r["start"] == b["unknown"]["start"]["dateTime"]
+        ]
+        self.assertCountEqual(
+            [r["evidence"] for r in kept], ["notion", "review", "original"]
+        )
         self.assertFalse(self.actions)
 
     def test_suspicious_return_keeps_agenda_available_and_prevents_any_send(self):

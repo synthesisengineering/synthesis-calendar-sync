@@ -5,6 +5,7 @@ identify a human hold, never promote an automation marker into an original.
 """
 
 import copy
+import hashlib
 import hmac
 import json
 import re
@@ -1172,6 +1173,113 @@ def _group_protected(cfg, rows, children, originals):
     return [(key, item) for key, item in children if key not in joined]
 
 
+def _view_choices(root):
+    """Read only local display choices. Never use these for provider decisions."""
+    try:
+        stores = [
+            p
+            for p in root.glob("view-*-v2.json")
+            if re.fullmatch(r"view-(?:[0-9a-f]{32}|local)-v2\.json", p.name)
+        ]
+        if not stores:
+            return set()
+        if len(stores) != 1:
+            return None
+        path = stores[0]
+        st = path.lstat()
+        if not path.is_file() or st.st_nlink != 1 or st.st_size > 4 * 1024 * 1024:
+            return None
+        entries = mesh.load(path)["entries"]
+        return {
+            key for key, entry in entries.items() if entry["choice"]["action"] != "undo"
+        }
+    except (g.Halt, OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
+def _view_key(item):
+    # Same fields and compact UTF-8 representation as the desktop's fingerprint.
+    keys = ("id", "calendar", "start", "end", "revision", "title", "review")
+    raw = json.dumps(
+        [item.get(k) for k in keys], ensure_ascii=False, separators=(",", ":")
+    )
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _group_covered(rows, reservations, originals, cfg):
+    """Collapse redundant display rows, never adopt a provider object.
+
+    A hold can fill part of a meeting or straddle two adjacent meetings.
+    Require one unambiguous source calendar and an uninterrupted span. Keep
+    the full occurrence on every contributing original so inspecting either
+    one explains the coverage. Calendar views deduplicate by destination ID.
+    """
+    routes = set(map(tuple, cfg["routing"]["directions"]))
+    ordered = sorted(originals, key=lambda entry: entry[0])
+    exact = defaultdict(list)
+    for a, b, origin, parent in ordered:
+        exact[a, b, parent["all_day"]].append((origin, parent))
+    choices = cfg.get("view_choices", set())
+    grouped = set()
+    for start, end, dest, item in reservations:
+        if item["evidence"] == "notion" and (
+            choices is None or _view_key(item) in choices
+        ):
+            continue
+        # A unique exact match takes precedence over shorter or longer meetings
+        # that happen to intersect the interval. Two exact matches remain ambiguous.
+        same = [
+            parent
+            for origin, parent in exact[start, end, item["all_day"]]
+            if (origin, dest) in routes
+        ]
+        if len(same) > 1:
+            continue
+        cursor = end if same else start
+        parents = same
+        source = None
+        for left, right, origin, original in () if same else ordered:
+            if left >= end:
+                break
+            if right <= start or (origin, dest) not in routes:
+                continue
+            if (
+                original["all_day"] != item["all_day"]
+                or (item["all_day"] and (left, right) != (start, end))
+                or (source is not None and source != origin)
+                or max(left, start) != cursor
+            ):
+                parents.clear()
+                break
+            source = origin
+            parents.append(original)
+            cursor = min(right, end)
+        if not parents or cursor != end:
+            continue
+        child = {
+            k: v
+            for k, v in item.items()
+            if k not in ("review", "copies", "standalone_copy")
+        }
+        if item["evidence"] == "local":
+            evidence = "covered_local_hold"
+        elif len(parents) == 1 and all(
+            parents[0][key] == item[key] for key in ("start", "end")
+        ):
+            evidence = "historical_block_same_time"
+        else:
+            evidence = "covered_historical_block"
+        child.update(
+            evidence=evidence,
+            verified=False,
+            coverage="Time already reserved. This entry remains independent.",
+        )
+        for parent in parents:
+            parent["copies"].append(child)
+        grouped.add(item["id"])
+    return [row for row in rows if row["id"] not in grouped]
+
+
 def agenda(worker, request, view, cfg, states, zone, now, personal, problems):
     days = request.get("days", 1)
     today = datetime.fromtimestamp(now, zone).date()
@@ -1186,8 +1294,7 @@ def agenda(worker, request, view, cfg, states, zone, now, personal, problems):
     links = scan_links(view, cfg, states, zone, now)
     rows, children, originals, clouds = [], [], {}, {}
     groups = defaultdict(list)
-    occupied = defaultdict(list)
-    historical = []
+    occupied, reservations = [], []
     protected = {key: (a, b) for a, b, key in cfg["protected"]}
     calendars = {cfg["emails"][i]: cfg["emails"][i] for i in cfg["routing"]["enabled"]}
     for i, (entries, _) in enumerate(view):
@@ -1244,15 +1351,21 @@ def agenda(worker, request, view, cfg, states, zone, now, personal, problems):
                 row["title"] = "Busy"
                 row["review"] = "Unlinked copy. Ownership unknown."
             if (
-                kind == "notion"
+                (kind == "notion" or event.get("_decision") == "local")
+                and not approved
+                and (event.get("summary") or "").strip().casefold() == "busy"
                 and row["busy"]
                 and not row["declined"]
                 and not event.get("attendees")
+                and not event.get("attendeesOmitted")
+                and not event.get("locked")
+                and event.get("etag")
+                and row["id"] not in cfg.get("managed_cases", {})
             ):
-                historical.append((row, (a, b, all_day)))
+                reservations.append((a, b, i, row))
             if kind == "original":
-                if row["busy"] and not row["declined"]:
-                    occupied[(a, b, all_day)].append(row)
+                if row["busy"] and not row["declined"] and event.get("etag"):
+                    occupied.append((a, b, i, row))
                 # Owner view only. These details never become part of a Busy block.
                 if request.get("owner_details") is True:
                     row["details"] = _owner_details(event)
@@ -1292,27 +1405,8 @@ def agenda(worker, request, view, cfg, states, zone, now, personal, problems):
                 if identity:
                     groups[identity].append(row)
             rows.append(row)
-    # Presentation only. Never infer ownership, edit permission, or a source for
-    # sync from identical times. Keep unmatched and ambiguous holds visible.
-    grouped = set()
-    for item, span in historical:
-        matches = [
-            owner for owner in occupied[span] if owner["endpoint"] != item["endpoint"]
-        ]
-        if len(matches) == 1:
-            child = {
-                k: v
-                for k, v in item.items()
-                if k not in ("review", "copies", "standalone_copy")
-            }
-            child.update(
-                evidence="historical_block_same_time",
-                verified=False,
-                coverage="Previously marked block at the same time. Ownership unverified.",
-            )
-            matches[0]["copies"].append(child)
-            grouped.add(item["id"])
-    rows = [row for row in rows if row["id"] not in grouped]
+    if not problems:
+        rows = _group_covered(rows, reservations, occupied, cfg)
     for key, item in _group_protected(cfg, rows, children, originals):
         if key in originals:
             originals[key]["copies"].append(item)
@@ -1489,6 +1583,8 @@ def control(worker, local, bridge, snap, old, request):
         personal = {"receipts": {}}
         problems.append("iCloud coverage unavailable")
     if action in ("agenda", "review", "classify"):
+        if re.fullmatch("[0-9a-f]{64}", local.get("group", "")):
+            cfg["view_choices"] = _view_choices(worker.ROOT.parent)
         issued = request.get("issued") if action == "classify" else now
         g.check(
             type(issued) is int and 0 <= now - issued <= 180,

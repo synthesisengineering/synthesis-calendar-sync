@@ -43,7 +43,7 @@ PACK_FILES = {
 }
 BASELINE = {
     "paired.py": "d028aca0c2abf56c3d3999d93006a13f037fd10329d4024b23c719b72fcb02b9",
-    "paired_guard.py": "acf42d1fa4a928cbd7aed660793ad54ef51fe1ef216c6713ad15b62d795cc14f",
+    "paired_guard.py": "a4a77c72fda9b702a9880c1965097e98b05d0b546a56c221bd56a866334ad0a2",
     "google_mesh.py": "3027f59464f20440013572c2269e26536de46ecef7965e6299c76d89e6a8b180",
     "google_direction.py": "07525c35aec521eb3dd67694f71d9860f16483397cf778fc657c94380010b010",
     "google_source.py": "7a6c52107081b511b6ab69b1f22d74f60ee925929671859109a6edc434c0b8f7",
@@ -55,7 +55,8 @@ BASELINE = {
 PREVIOUS_OWNER = "75e71b41b70d4f1e098650a73bcdcf7493f4e84a728fa136706c9df160f381fe"
 
 
-REVIEW_HASH = "a4a77c72fda9b702a9880c1965097e98b05d0b546a56c221bd56a866334ad0a2"
+REVIEW_HASH = BASELINE["paired_guard.py"]
+FIRST_COVERAGE_HASH = "b2d8d31c858497297c5e37b6c8372845cdffd9e34f6136d5c82b9203af6d65f2"
 CONTACTS_PURPOSE = "Search names and email addresses in your Mac contacts to suggest guests. You choose whom to invite."
 
 
@@ -636,6 +637,8 @@ def upgrade(
     review_only = binaries is None
     desktop_only = not review_only and (binaries.is_file() or sealed(binaries))
     prior = BASELINE
+    if review_only and current["paired_guard.py"][0] == FIRST_COVERAGE_HASH:
+        prior = {**BASELINE, "paired_guard.py": FIRST_COVERAGE_HASH}
     if desktop_only:
         # Do not replace or represent a changed checkout module as deployed.
         # Accept only the known deployed version or this exact verified source.
