@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      iphone_only:
+        description: Check only the iPhone tests and simulator package
+        type: boolean
+        default: false
   workflow_call:
 
 permissions:
@@ -22,7 +27,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        family: [iPhone, DUO, PAD]
+        # Pull requests and release callers always check every device family.
+        family: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.iphone_only && '["iPhone"]' || '["iPhone","DUO","PAD"]') }}
     env:
       FAMILY: ${{ matrix.family }}
     timeout-minutes: 75
@@ -77,16 +83,38 @@ jobs:
             -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable \
             -resultBundlePath iPhonePermission.xcresult test-without-building 2>&1 | tee iPhonePermission.log
-      - name: Check authorized EventKit edits and iPhone layouts
+      - name: Check authorized EventKit edits on iPhone
         if: matrix.family == 'iPhone'
-        timeout-minutes: 25
+        timeout-minutes: 12
         run: |
           set -o pipefail
           xcrun simctl privacy "$DEVICE" grant calendar org.synthesiswork.calendar-sync.mobile
           xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
             -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
-            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -skip-testing:CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable \
-            -resultBundlePath iPhone.xcresult test-without-building 2>&1 | tee iPhone.log
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncDeviceTests \
+            -skip-testing:CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable \
+            -resultBundlePath iPhoneEditing.xcresult test-without-building 2>&1 | tee iPhoneEditing.log
+      - name: Save EventKit results before starting UI tests
+        if: always() && matrix.family == 'iPhone'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPhone-eventkit-${{ github.run_attempt }}
+          path: |
+            iPhonePermission.xcresult
+            iPhonePermission.log
+            iPhoneEditing.xcresult
+            iPhoneEditing.log
+      - name: Verify ${{ matrix.family }} layouts
+        timeout-minutes: ${{ matrix.family == 'iPhone' && 40 || 25 }}
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
+            -destination "platform=iOS Simulator,id=$SIMULATOR" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
+            -resultBundlePath "$FAMILY.xcresult" test-without-building 2>&1 | tee "$FAMILY.log"
+          if [[ "$FAMILY" != iPhone ]]; then
+            xcrun simctl shutdown "$SIMULATOR"
+          fi
       - name: Export the overview verified by the UI test
         if: matrix.family == 'iPhone'
         run: |
@@ -128,22 +156,12 @@ jobs:
           shasum -a 256 CalendarSync-iOS-Simulator.zip iPhone.png > Simulator-SHA256SUMS
           shasum -a 256 -c Simulator-SHA256SUMS
           xcrun simctl shutdown "$DEVICE"
-      - name: Verify large-screen layouts
-        if: matrix.family != 'iPhone'
-        timeout-minutes: 25
-        run: |
-          set -o pipefail
-          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
-            -destination "platform=iOS Simulator,id=$SIMULATOR" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
-            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
-            -resultBundlePath "$FAMILY.xcresult" test-without-building 2>&1 | tee "$FAMILY.log"
-          xcrun simctl shutdown "$SIMULATOR"
       - name: Require all expected cases for this device
         run: |
           python3 - <<'PY'
           import json, os, subprocess
           expected = {
-              "iPhone": [("iPhonePermission.xcresult", 1), ("iPhone.xcresult", 8)],
+              "iPhone": [("iPhonePermission.xcresult", 1), ("iPhoneEditing.xcresult", 1), ("iPhone.xcresult", 7)],
               "DUO": [("DUO.xcresult", 7)],
               "PAD": [("PAD.xcresult", 7)],
           }
@@ -167,12 +185,10 @@ jobs:
           name: ${{ matrix.family }}-calendar-verification
           path: |
             iPhone.xcresult
-            iPhonePermission.xcresult
             DUO.xcresult
             PAD.xcresult
             iPhone.png
             build-tests.log
-            iPhonePermission.log
             iPhone.log
             DUO.log
             PAD.log
