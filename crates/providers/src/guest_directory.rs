@@ -589,6 +589,45 @@ mod tests {
             }
         }
     }
+    // Fixture builds must stop before opening the system vault, requesting
+    // sign-in, or trying to redeem a directory grant.
+    #[cfg(any(
+        feature = "disposable-providers",
+        feature = "google-coordination-pilot"
+    ))]
+    #[test]
+    fn isolated_directories_refuse_credentials_before_any_callback() {
+        for book in [Book::GoogleContacts, Book::Workspace, Book::Microsoft] {
+            let directory = Directory {
+                book,
+                email: "host@example.invalid".into(),
+            };
+            let disabled = |e: anyhow::Error| {
+                assert!(e.to_string().contains("credential changes are disabled"));
+            };
+            disabled(directory.credential_selector().unwrap_err());
+            disabled(directory.locked_vault().err().unwrap());
+            disabled(
+                directory
+                    .connect("fixture".into(), None, |_| panic!("opened a browser"))
+                    .unwrap_err(),
+            );
+            disabled(
+                directory
+                    .silent_with(
+                        |_, _, _| panic!("accessed a credential"),
+                        |_| panic!("contacted a directory"),
+                    )
+                    .err()
+                    .unwrap(),
+            );
+        }
+    }
+
+    #[cfg(not(any(
+        feature = "disposable-providers",
+        feature = "google-coordination-pilot"
+    )))]
     #[test]
     fn preview_record_survives_cold_start_and_changed_build_on_the_same_account() {
         let d = Directory {
@@ -645,6 +684,10 @@ mod tests {
         );
     }
 
+    #[cfg(not(any(
+        feature = "disposable-providers",
+        feature = "google-coordination-pilot"
+    )))]
     fn assert_contender_waits(directory: &Directory) {
         let attempt = directory.silent_with(
             |_, _, _| panic!("contender reached the vault before the first operation finished"),
@@ -656,6 +699,10 @@ mod tests {
         );
     }
 
+    #[cfg(not(any(
+        feature = "disposable-providers",
+        feature = "google-coordination-pilot"
+    )))]
     #[test]
     fn same_grant_cannot_be_redeemed_by_a_second_window() {
         let d = Directory {
@@ -684,6 +731,10 @@ mod tests {
         let _recovered = d.locked_vault().unwrap();
     }
 
+    #[cfg(not(any(
+        feature = "disposable-providers",
+        feature = "google-coordination-pilot"
+    )))]
     #[test]
     fn silent_rotation_never_uses_an_interactive_vault_even_on_failure() {
         let directory = Directory {
