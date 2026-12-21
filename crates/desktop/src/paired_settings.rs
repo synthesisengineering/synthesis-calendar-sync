@@ -132,6 +132,51 @@ impl Editor {
             if waiting{ui.spinner();}
         });
     }
+    fn draft_calendars(&self) -> impl Iterator<Item = &str> {
+        let cloud = self.directions.iter().any(|[_, to]| to == "icloud");
+        self.addresses
+            .iter()
+            .map(String::as_str)
+            .chain(cloud.then_some("icloud"))
+    }
+    // A healthy outbound route says nothing about the reverse direction.
+    // Count only direct inputs. A reserved copy must never become a source.
+    fn incoming(&self, destination: &str) -> String {
+        let selected: BTreeSet<_> = self
+            .directions
+            .iter()
+            .filter(|[_, to]| to == destination)
+            .map(|[from, _]| from.as_str())
+            .collect();
+        let mut possible = 0;
+        let mut missing = Vec::new();
+        for source in self.draft_calendars() {
+            if source == destination {
+                continue;
+            }
+            possible += 1;
+            if source == "icloud" || !selected.contains(source) {
+                missing.push(if source == "icloud" { "iCloud" } else { source });
+            }
+        }
+        let label = if destination == "icloud" {
+            "iCloud"
+        } else {
+            destination
+        };
+        let count = possible - missing.len();
+        let unit = if possible == 1 {
+            "calendar"
+        } else {
+            "calendars"
+        };
+        let mut line = format!("{label} · Busy from {count} of {possible} other {unit}");
+        if !missing.is_empty() {
+            line.push_str(". No incoming sync from ");
+            line.push_str(&missing.join(", "));
+        }
+        line
+    }
     fn form(&mut self, ui: &mut Ui, worker: &mut Worker) {
         let before = self.value();
         let mut remove = None;
@@ -225,6 +270,18 @@ impl Editor {
         if self.value() != before {
             self.preview = None;
         }
+        if self.draft_calendars().nth(1).is_some() {
+            ui.separator();
+            ui.strong("If you check just one calendar");
+            muted(
+                ui,
+                "These counts use the calendars in this draft. Check Sync health for the last completed run.",
+            );
+            for destination in self.draft_calendars() {
+                ui.label(self.incoming(destination));
+            }
+            ui.add_space(6.);
+        }
         if let Some(preview) = &self.preview {
             let data = &preview["impact"];
             ui.strong(format!(
@@ -266,6 +323,80 @@ fn parse(v: &Value) -> Result<Choices, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_unused_icloud_destination_does_not_count_as_a_missing_calendar() {
+        let mut panel = Editor::default();
+        panel.add_calendar("one".into());
+        panel.add_calendar("two".into());
+        assert_eq!(
+            panel.incoming("one"),
+            "one · Busy from 1 of 1 other calendar"
+        );
+        assert_eq!(panel.draft_calendars().collect::<Vec<_>>(), ["one", "two"]);
+        panel.directions.insert(["one".into(), "icloud".into()]);
+        assert_eq!(panel.draft_calendars().count(), 3);
+        panel.remove("one");
+        assert_eq!(panel.draft_calendars().collect::<Vec<_>>(), ["two"]);
+    }
+
+    #[test]
+    fn seven_healthy_directions_do_not_imply_complete_availability() {
+        let mut panel = Editor::default();
+        for name in ["one", "two", "three"] {
+            panel.add_calendar(name.into());
+        }
+        panel.directions.insert(["one".into(), "icloud".into()]);
+        let original = panel.value();
+        assert_eq!(panel.directions.len(), 7);
+        panel.accept(Ok(json!({"settings": original})));
+        let mut screen = crate::test_ui::Screen::new();
+        screen.frame(None, |ui, worker| panel.show(ui, worker));
+        assert!(screen.has("If you check just one calendar"));
+        for name in ["one", "two", "three"] {
+            assert!(screen.has(&format!(
+                "{name} · Busy from 2 of 3 other calendars. No incoming sync from iCloud"
+            )));
+        }
+        assert!(
+            screen
+                .has("iCloud · Busy from 1 of 3 other calendars. No incoming sync from two, three")
+        );
+        assert_eq!(panel.value(), original);
+        assert!(screen.worker.last_args.is_none());
+    }
+
+    #[test]
+    fn a_draft_counts_each_direction_independently_and_never_forwards_copies() {
+        let mut panel = Editor::default();
+        panel.accept(Ok(json!({"settings":{
+            "calendars":["one","two"],
+            "directions":[["one","two"],["two","icloud"]],
+            "protected":["one"]
+        }})));
+        assert_eq!(
+            panel.incoming("one"),
+            "one · Busy from 0 of 2 other calendars. No incoming sync from two, iCloud"
+        );
+        assert_eq!(
+            panel.incoming("icloud"),
+            "iCloud · Busy from 1 of 2 other calendars. No incoming sync from one"
+        );
+        panel.directions.insert(["one".into(), "icloud".into()]);
+        assert_eq!(
+            panel.incoming("icloud"),
+            "iCloud · Busy from 2 of 2 other calendars"
+        );
+        panel.remove("two");
+        assert_eq!(
+            panel.incoming("icloud"),
+            "iCloud · Busy from 1 of 1 other calendar"
+        );
+        assert_eq!(
+            panel.incoming("one"),
+            "one · Busy from 0 of 1 other calendar. No incoming sync from iCloud"
+        );
+    }
+
     #[test]
     fn two_way_suggestions_only_affect_new_pairs_in_a_local_draft() {
         let mut panel = Editor::default();
