@@ -31,6 +31,34 @@ def device(name):
 
 
 class DeviceTests(unittest.TestCase):
+    def test_matching_sdk_includes_device_specific_duo_image(self):
+        phone = device("iPhone 18 Pro")
+        pad = device("iPad Pro 13-inch")
+        duo = device("iPhone Duo")
+        images = {
+            RUNTIME + "27-0": [phone, pad],
+            RUNTIME + "27-1": [duo],
+            RUNTIME + "27-2": [phone, pad],
+            RUNTIME + "27-2-iPhone19-4": [duo],
+        }
+        for family, key, suffix in [
+            ("iPhone", "DEVICE", "27-2"),
+            ("PAD", "PAD", "27-2"),
+            ("DUO", "DUO", "27-2-iPhone19-4"),
+        ]:
+            with self.subTest(family=family):
+                selected = templates(images, (27, 2), family, match_sdk=True)
+                self.assertEqual(selected[key][1], RUNTIME + suffix)
+
+    def test_matching_sdk_refuses_older_or_unavailable_simulator(self):
+        images = {
+            RUNTIME + "27-0": [device("iPad Air")],
+            RUNTIME + "27-1": [dict(device("iPad Pro"), isAvailable=False)],
+            RUNTIME + "27-2": [device("iPad Pro")],
+        }
+        with self.assertRaisesRegex(ValueError, r"PAD for iOS 27\.1 SDK"):
+            templates(images, (27, 1), "PAD", match_sdk=True)
+
     def test_each_job_selects_just_its_own_family(self):
         runtime = RUNTIME + "27-3"
         all_devices = [

@@ -14,6 +14,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # The runner default can pair an older phone or tablet runtime with
+  # a different SDK. Use the installed SDK shared by all three layouts.
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
 concurrency:
   group: ios-checks-${{ github.event.pull_request.number || github.run_id }}
   # Complete the running simulator suite while the latest revision waits its turn.
@@ -44,7 +49,7 @@ jobs:
         if: matrix.family == 'iPhone'
         run: swift test --package-path ios
       - name: Create the assigned disposable simulator
-        run: python3 ios/Tests/simulators.py --only "$FAMILY"
+        run: python3 ios/Tests/simulators.py --only "$FAMILY" --match-sdk
       - name: Select the assigned disposable simulator
         run: |
           case "$FAMILY" in
@@ -181,7 +186,7 @@ jobs:
           test -s "$RUNNER_TEMP/phone-report/iPhone.png"
           cp "$RUNNER_TEMP/phone-report/iPhone.png" iPhone.png
       - name: Create one disposable iPhone for the Release app
-        run: python3 ios/Tests/simulators.py --only iPhone
+        run: python3 ios/Tests/simulators.py --only iPhone --match-sdk
       - name: Build and unpack the standalone simulator download
         timeout-minutes: 12
         run: |

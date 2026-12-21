@@ -23,19 +23,21 @@ def display_priority(name):
     return 0
 
 
-def templates(installed, sdk, only=None):
+def templates(installed, sdk, only=None, *, match_sdk=False):
     # Xcode can list runtimes newer than its SDK. Some releases supply the
     # foldable runtime separately from the one for conventional phones/tablets.
     required = set(FAMILIES.values()) if only is None else {FAMILIES[only]}
     targets = {}
     for runtime, devices in installed.items():
         match = re.fullmatch(
-            r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-(\d+)-(\d+)(?:-\d+)?", runtime
+            r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-(\d+)-(\d+)"
+            r"(?:-\d+)?(?:-iPhone\d+-\d+)?",
+            runtime,
         )
         if not match:
             continue
         version = tuple(map(int, match.groups()))
-        if version > sdk or version < (17, 0):
+        if version > sdk or version < (17, 0) or (match_sdk and version != sdk):
             continue
         for device in devices:
             kind = device.get("deviceTypeIdentifier", "")
@@ -58,11 +60,14 @@ def templates(installed, sdk, only=None):
                 targets[key] = priority, kind, runtime
     missing = required - targets.keys()
     if missing:
-        raise ValueError("Missing simulator families: " + ", ".join(sorted(missing)))
+        message = "Missing simulator families: " + ", ".join(sorted(missing))
+        if match_sdk:
+            message += f" for iOS {sdk[0]}.{sdk[1]} SDK"
+        raise ValueError(message)
     return {key: record[1:] for key, record in targets.items()}
 
 
-def main(only=None):
+def main(only=None, *, match_sdk=False):
     simctl = ["xcrun", "simctl"]
     output = subprocess.check_output(
         ["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], text=True
@@ -73,7 +78,7 @@ def main(only=None):
     installed = json.loads(
         subprocess.check_output(simctl + ["list", "devices", "available", "-j"])
     )
-    choices = templates(installed["devices"], sdk, only)
+    choices = templates(installed["devices"], sdk, only, match_sdk=match_sdk)
     run = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
     for key, (device, runtime) in choices.items():
         name = "Calendar Sync CI " + run + " " + key
@@ -93,4 +98,10 @@ def main(only=None):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--only", choices=FAMILIES, help="Create only this job's device")
-    main(cli.parse_args().only)
+    cli.add_argument(
+        "--match-sdk",
+        action="store_true",
+        help="Require the simulator runtime to match the SDK major and minor versions",
+    )
+    args = cli.parse_args()
+    main(args.only, match_sdk=args.match_sdk)
