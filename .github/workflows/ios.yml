@@ -68,6 +68,18 @@ jobs:
         run: |
           xcrun simctl boot "$SIMULATOR"
           xcrun simctl bootstatus "$SIMULATOR" -b
+      # Start UI automation on a fresh boot before changing EventKit permissions.
+      # Each layout runs the same eight cases. Keep the device for iPhone's
+      # permission checks and shut it down in cleanup, even if a test fails.
+      - name: Verify ${{ matrix.family }} layouts
+        timeout-minutes: ${{ matrix.family == 'iPhone' && 40 || 25 }}
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
+            -destination "platform=iOS Simulator,id=$SIMULATOR" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300 \
+            -resultBundlePath "$FAMILY.xcresult" test-without-building 2>&1 | tee "$FAMILY.log"
       - name: Install the EventKit test app
         if: matrix.family == 'iPhone'
         timeout-minutes: 7
@@ -94,7 +106,7 @@ jobs:
             -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncDeviceTests \
             -skip-testing:CalendarSyncDeviceTests/DeviceCalendarIntegrationTests/testDeniedAccessKeepsDeviceEventsAndEditorUnavailable \
             -resultBundlePath iPhoneEditing.xcresult test-without-building 2>&1 | tee iPhoneEditing.log
-      - name: Save EventKit results before starting UI tests
+      - name: Save EventKit results
         if: always() && matrix.family == 'iPhone'
         uses: actions/upload-artifact@v4
         with:
@@ -104,15 +116,6 @@ jobs:
             iPhonePermission.log
             iPhoneEditing.xcresult
             iPhoneEditing.log
-      - name: Verify ${{ matrix.family }} layouts
-        timeout-minutes: ${{ matrix.family == 'iPhone' && 40 || 25 }}
-        run: |
-          set -o pipefail
-          xcodebuild -project ios/CalendarSync.xcodeproj -scheme CalendarSync \
-            -destination "platform=iOS Simulator,id=$SIMULATOR" -derivedDataPath "$RUNNER_TEMP/calendar-build" \
-            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO -only-testing:CalendarSyncUITests \
-            -resultBundlePath "$FAMILY.xcresult" test-without-building 2>&1 | tee "$FAMILY.log"
-          xcrun simctl shutdown "$SIMULATOR"
       - name: Export the overview verified by the UI test
         if: matrix.family == 'iPhone'
         run: |
@@ -127,20 +130,8 @@ jobs:
               raise SystemExit("Expected one PNG overview from the verified calendar screen")
           shutil.copyfile(images[0], "iPhone.png")
           PY
-      - name: Require all expected cases for this device
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess
-          expected = {
-              "iPhone": [("iPhonePermission.xcresult", 1), ("iPhoneEditing.xcresult", 1), ("iPhone.xcresult", 7)],
-              "DUO": [("DUO.xcresult", 7)],
-              "PAD": [("PAD.xcresult", 7)],
-          }
-          for path, minimum in expected[os.environ["FAMILY"]]:
-              result = json.loads(subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", path]))
-              if result["result"] != "Passed" or result["failedTests"] or result["skippedTests"] or result["passedTests"] < minimum:
-                  raise SystemExit(f"{path}: expected at least {minimum} passing tests with no skips, got {result}")
-          PY
+      - name: Require every test by name on the selected device
+        run: python3 -I -B ios/Tests/verify_results.py "$FAMILY" "$SIMULATOR"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
