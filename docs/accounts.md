@@ -30,7 +30,11 @@ Use an Apple Account with two-factor authentication, generate an app-specific pa
 
 ## Operating systems and local models
 
-On Linux, unlock a Secret Service keyring in your desktop session. On all platforms, leave Ollama accessible on its default loopback address, 127.0.0.1 port 11434. Calendar Sync only chooses an installed, supported GGUF model. The owner can download one by name in the model controls. A shared computer should use separate operating system logins for different people. [Ollama downloads](https://ollama.com/download)
+You can use the [iPhone and iPad app](https://apps.apple.com/us/app/synthesis-calendar/id6849639503) without installing a model. Desktop Preview 3 includes Calendar Lite.
+
+In [development builds](../README.md#apple-foundation-models), Mac, iPhone and iPad use Apple Foundation Models by default when available. On a Mac, **Automatic** uses Calendar Lite if Apple’s model is unavailable. It checks again on the next pass. Any model you explicitly select stays selected.
+
+For the desktop source on this branch, leave [Ollama](https://ollama.com/download) accessible on its default loopback address, 127.0.0.1 port 11434. Calendar Sync only chooses an installed, supported GGUF model. You can download one by name in the model controls. On Linux, unlock a Secret Service keyring in your desktop session. On a shared computer, use separate operating system logins for different people.
 
 ## Distributing a build
 
