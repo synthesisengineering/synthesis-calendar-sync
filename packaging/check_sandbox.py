@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 import prepare_model
+from package import compile_mac_helpers
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -53,24 +54,8 @@ def check(stage, screenshots=None):
         "-module-cache-path",
         stage / "modules",
     ]
-    index = ROOT / "ios" / "Sources" / "CalendarIndex"
     reader, model = tools / "MacCalendarReader", tools / "CalendarLanguageModel"
-    run(
-        *swift,
-        index / "CalendarIndex.swift",
-        index / "Agenda.swift",
-        HERE / "LocalBlockLinks.swift",
-        HERE / "MacCalendarReader.swift",
-        "-o",
-        reader,
-    )
-    run(
-        *swift,
-        index / "TitleSuggestions.swift",
-        HERE / "CalendarLanguageModel.swift",
-        "-o",
-        model,
-    )
+    compile_mac_helpers(run, swift, reader, model)
     run(*swift, HERE / "CalendarSandboxCheck.swift", "-o", host)
     sign = ["codesign", "-f", "-s", "-", "--timestamp=none", "--options", "runtime"]
     for binary in (reader, model, cli):

@@ -9,6 +9,49 @@ from unittest.mock import patch
 import smoke
 
 
+class OfflineModels(unittest.TestCase):
+    def test_automatic_requires_the_apple_preference_and_a_tested_fallback(self):
+        status = {
+            "model": "automatic",
+            "state": "bundled",
+            "inference": "local",
+            "available": True,
+            "signed": True,
+            "download": 0,
+            "preferred": "apple-on-device",
+            "fallback": "calendar-lite",
+            "fallback_example_passed": True,
+        }
+        smoke.check_model_status(status, "automatic", "bundled")
+        for change in (
+            {"preferred": "calendar-lite"},
+            {"fallback": "unknown"},
+            {"fallback_example_passed": False, "example_passed": True},
+            {"download": 1},
+            {"signed": False},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                smoke.check_model_status(status | change, "automatic", "bundled")
+
+    def test_lite_still_requires_its_own_example_and_license(self):
+        status = {
+            "model": "calendar-lite",
+            "state": "installed",
+            "inference": "local",
+            "available": True,
+            "signed": True,
+            "download": 0,
+            "license": "Apache-2.0",
+            "example_passed": True,
+        }
+        smoke.check_model_status(status, "calendar-lite", "installed")
+        for key in ("license", "example_passed"):
+            report = status.copy()
+            del report[key]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                smoke.check_model_status(report, "calendar-lite", "installed")
+
+
 class MacArchive(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import check_sandbox
 import prepare_model
-from package import CLI, GUI, HERE, ROOT, TITLE, icon
+from package import CLI, GUI, HERE, ROOT, TITLE, compile_mac_helpers, icon
 
 BUNDLE = "org.synthesiswork.SynthesisCalendar.mac"
 APP = TITLE + ".app"
@@ -100,25 +100,7 @@ def compile_helpers(mac):
         "-target",
         "arm64-apple-macosx13.0",
     ]
-    sources = ROOT / "ios/Sources/CalendarIndex"
-    run(
-        *common,
-        "-DCALENDAR_STORE",
-        sources / "CalendarIndex.swift",
-        sources / "Agenda.swift",
-        HERE / "LocalBlockLinks.swift",
-        HERE / "StoreEvents.swift",
-        HERE / "MacCalendarReader.swift",
-        "-o",
-        mac / READER,
-    )
-    run(
-        *common,
-        sources / "TitleSuggestions.swift",
-        HERE / "CalendarLanguageModel.swift",
-        "-o",
-        mac / LANGUAGE,
-    )
+    compile_mac_helpers(run, common, mac / READER, mac / LANGUAGE, store=True)
     for tool in (READER, LANGUAGE):
         run(mac / tool, "self-check")
 

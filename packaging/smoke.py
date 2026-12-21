@@ -163,27 +163,45 @@ def background_worker(bin_dir, data):
     )
 
 
+def check_model_status(report, model, state):
+    """Automatic reports the fallback check, not an Apple inference result."""
+    active = state not in ("paused", "removed")
+    expected = {
+        "model": model,
+        "state": state,
+        "inference": "local",
+        "signed": True,
+        "available": active,
+        "download": 0,
+    }
+    if model == "automatic":
+        expected.update(
+            preferred="apple-on-device",
+            fallback="calendar-lite",
+            fallback_example_passed=active,
+        )
+    else:
+        expected.update(license="Apache-2.0", example_passed=active)
+    for key, value in expected.items():
+        if report.get(key) != value:
+            raise ValueError(f"Unexpected {model} {key} in {state} state")
+
+
 def offline_model(cli, profile):
     """Use only an empty, disposable directory, before the first sign-in."""
     if profile.exists():
         raise ValueError("Classifier tests require an unused profile")
 
-    def action(name):
+    def action(*args):
         result = command(
-            cli, "--data-dir", profile, "--json", "model", name, capture_output=True
+            cli, "--data-dir", profile, "--json", "model", *args, capture_output=True
         )
         return json.loads(result.stdout)
 
-    initial = action("status")
-    if not (
-        initial["signed"]
-        and initial["example_passed"]
-        and initial["license"] == "Apache-2.0"
-        and initial["state"] == "bundled"
-        and initial["download"] == 0
-        and not profile.exists()
-    ):
-        raise ValueError("Offline model failed its isolated example")
+    default = "automatic" if sys.platform == "darwin" else "calendar-lite"
+    check_model_status(action("status"), default, "bundled")
+    if profile.exists():
+        raise ValueError("Reading the model status created a profile")
     for title, expected in [
         ("Family dinner", "family"),
         ("Cita flexible", "flexible"),
@@ -196,15 +214,21 @@ def offline_model(cli, profile):
         )
         if json.loads(result.stdout) != expected:
             raise ValueError("Unexpected inference on invented title")
-    for name, expected in [
-        ("setup", "installed"),
-        ("pause", "paused"),
-        ("resume", "installed"),
-        ("remove", "removed"),
-    ]:
-        saved = action(name)
-        if saved["state"] != expected or action("status")["state"] != expected:
-            raise ValueError(f"Failed model transition {name}")
+
+    def transition(model, state, *args):
+        check_model_status(action(*args), model, state)
+        check_model_status(action("status"), model, state)
+
+    if default == "automatic":
+        transition(default, "selected", "setup")
+        transition(default, "paused", "pause")
+        transition(default, "selected", "resume")
+        transition("calendar-lite", "installed", "setup", "--model", "calendar-lite")
+    else:
+        transition(default, "installed", "setup")
+    transition("calendar-lite", "paused", "pause")
+    transition("calendar-lite", "installed", "resume")
+    transition("calendar-lite", "removed", "remove")
     if (profile / "state.sqlite").exists():
         raise ValueError("Model management opened the calendar database")
 

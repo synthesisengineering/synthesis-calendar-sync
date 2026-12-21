@@ -77,6 +77,26 @@ def include_binaries(source, dest, suffix=""):
         target.chmod(0o755)
 
 
+def compile_mac_helpers(invoke, swift, reader, language, *, store=False):
+    """Use the same Swift inputs for direct, Store and sandbox builds."""
+    index = ROOT / "ios/Sources/CalendarIndex"
+    # CalendarEntry validates titles with the same rules as the model helper.
+    suggestions = index / "TitleSuggestions.swift"
+    editor = ("-DCALENDAR_STORE", HERE / "StoreEvents.swift") if store else ()
+    invoke(
+        *swift,
+        *editor,
+        index / "CalendarIndex.swift",
+        index / "Agenda.swift",
+        suggestions,
+        HERE / "LocalBlockLinks.swift",
+        HERE / "MacCalendarReader.swift",
+        "-o",
+        reader,
+    )
+    invoke(*swift, suggestions, HERE / "CalendarLanguageModel.swift", "-o", language)
+
+
 def macos(binary, out, staging, version, stem):
     root = staging / "root"
     app = root / "Applications" / (TITLE + ".app")
@@ -88,35 +108,18 @@ def macos(binary, out, staging, version, stem):
     include_binaries(binary, mac)
     prepare_model.include(binary, resources)
     reader = mac / "MacCalendarReader"
-    arch = "arm64" if stem.endswith("aarch64-apple-darwin") else "x86_64"
-    run(
-        "xcrun",
-        "swiftc",
-        "-O",
-        "-parse-as-library",
-        "-target",
-        arch + "-apple-macosx13.0",
-        ROOT / "ios/Sources/CalendarIndex/CalendarIndex.swift",
-        ROOT / "ios/Sources/CalendarIndex/Agenda.swift",
-        HERE / "LocalBlockLinks.swift",
-        HERE / "MacCalendarReader.swift",
-        "-o",
-        reader,
-    )
-    run(reader, "self-check")
     language = mac / "CalendarLanguageModel"
-    run(
+    arch = "arm64" if stem.endswith("aarch64-apple-darwin") else "x86_64"
+    swift = [
         "xcrun",
         "swiftc",
         "-O",
         "-parse-as-library",
         "-target",
         arch + "-apple-macosx13.0",
-        ROOT / "ios/Sources/CalendarIndex/TitleSuggestions.swift",
-        HERE / "CalendarLanguageModel.swift",
-        "-o",
-        language,
-    )
+    ]
+    compile_mac_helpers(run, swift, reader, language)
+    run(reader, "self-check")
     run(language, "self-check")
     shutil.copy2(ROOT / "LICENSE", resources)
     with (contents / "Info.plist").open("wb") as dest:

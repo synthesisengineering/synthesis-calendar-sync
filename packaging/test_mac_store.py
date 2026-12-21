@@ -3,6 +3,7 @@
 import datetime
 import hashlib
 import json
+import platform
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,37 @@ from unittest.mock import patch
 
 import build_mac_store as build
 import mac_store as store
+import package
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Requires the macOS SDK")
+class SwiftHelpers(unittest.TestCase):
+    def test_compile_and_run_both_helper_variants(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            swift = [
+                "xcrun",
+                "swiftc",
+                "-parse-as-library",
+                "-target",
+                f"{platform.machine()}-apple-macosx13.0",
+                "-module-cache-path",
+                root / "modules",
+            ]
+            for edition in ("direct", "store"):
+                with self.subTest(edition=edition):
+                    output = root / edition
+                    output.mkdir()
+                    reader = output / store.READER
+                    language = output / store.LANGUAGE
+                    package.compile_mac_helpers(
+                        store.run, swift, reader, language, store=edition == "store"
+                    )
+                    self.assertEqual(
+                        json.loads(store.run(reader, "self-check")),
+                        {"self_check": True},
+                    )
+                    self.assertEqual(store.run(language, "self-check").strip(), b"ok")
 
 
 class StoreBackend(unittest.TestCase):
