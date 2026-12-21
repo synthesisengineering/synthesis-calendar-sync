@@ -1,10 +1,18 @@
-# Calendar Sync for iPhone and iPad
+# Synthesis Calendar for iPhone and iPad
 
-See the original invitation once, then expand it to inspect the labels your other calendars actually received. The native SwiftUI app opens with an invented day. Switch among Day, Week and Agenda, choose a date or a calendar, or turn on **Show availability copies**.
+[Download the free app from the US App Store](https://apps.apple.com/us/app/synthesis-calendar/id6849639503). The same app runs on iPhone with iOS 17 or later and iPad with iPadOS 17 or later.
 
-**Use my calendars** requests access to the calendars already configured in iOS. You can include Google, iCloud and Microsoft accounts that the device has synchronized. The phone starts read-only, including when Apple grants full EventKit access. To edit an original, turn off **Read-only on this device** in Calendars and settings, then select **Edit original event**. The phone’s preference is local. Keep it on while comparing Notion blocks. Apple’s editor handles permissions, invitations and recurrence choices.
+In version 1.0, choose **Explore invented calendars** to try the app without granting access. Choose **Use my calendars** to see the Google, iCloud and Microsoft calendars you’ve set up on your device. Turn on **Show availability copies** to see the labels your other calendars received.
 
-## How grouping works
+The app starts in read-only mode. To edit an original, turn off **Read-only on this device** in **Calendars and settings**, then select **Edit original event**. Apple’s editor handles permissions, invitations and recurrence choices. [Get help with version 1.0](https://github.com/synthesisengineering/synthesis-calendar-sync/blob/docs/mac-app-store/docs/mac-support.md#iphone-and-ipad).
+
+## Private category suggestions in development builds
+
+The [newer iPhone and iPad source](https://github.com/synthesisengineering/synthesis-calendar-sync/tree/b8b90219fdbb4a959b4cea584a8f2428cf306191/ios) uses Apple Foundation Models by default on iOS 26 or iPadOS 26 and later when Apple Intelligence is ready and supports your language. Version 1.0 predates these suggestions.
+
+When you open an eligible original event, the on-device model reads only its title. Suggestions leave events and availability unchanged. Turn off **Private category suggestions** in **Calendars and settings** to skip this step. If the model is unavailable, you can still use the calendar.
+
+## How grouping works in this source tree
 
 Calendar Sync writes an opaque, per-mirror matching code on its new busy blocks. The iOS app compares the code against local originals with the same interval. Only one matching original qualifies. A missing source, an ambiguous match or a provider that exposes different external IDs leaves the extra block visible. For an older block, select **Link as an availability copy** and choose the correct original. The manual link is local to the device and can be removed from the original's details. Independent meetings at the same time remain visible.
 

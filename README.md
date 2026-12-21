@@ -2,11 +2,22 @@
 
 See your availability from any of your calendars. Calendar Sync places busy blocks across Google Calendar, iCloud and Outlook. You choose which calendars receive them and whether their readers can see a booking instruction.
 
+**[Download Synthesis Calendar for iPhone and iPad on the US App Store](https://apps.apple.com/us/app/synthesis-calendar/id6849639503)** · Free · iOS 17 or iPadOS 17 or later
+
+Use the [iPhone and iPad app](ios/README.md) to see your schedule and edit original events on your device. A desktop computer handles automatic copying between calendars.
+
 A scheduling assistant might see **Ask first — family commitment** at 9:00, **May book over — focus time** at 10:00 and **Ask if needed — flexible** at 12:30. The instruction comes first so it fits in a narrow calendar column. Someone checking free/busy sees **Busy** for all three. The invitation, guests, location and meeting link stay on the source calendar. Google may show the creating account’s email address to people who can open event details.
+
+## Apple Foundation Models
+
+The [development builds](https://github.com/synthesisengineering/synthesis-calendar-sync/tree/b8b90219fdbb4a959b4cea584a8f2428cf306191) for Mac, iPhone and iPad use Apple Foundation Models by default to suggest event categories on your device. Apple Intelligence must be enabled, with the model ready for your language. This feature isn’t in the 1.0 mobile app or desktop Preview 3.
+
+- **Mac** — New profiles start on **Automatic**. If Apple’s model is unavailable, Calendar uses Calendar Lite. You can choose another model in **Manage**.
+- **iPhone and iPad** — When you open an eligible event, only its title goes to the on-device model. If the model is unavailable, the calendar works without suggestions.
 
 ## Try it
 
-Open **Synthesis Calendar Sync** to explore an invented day. Switch between the scheduling desk and the shared calendars. The sample runs without an account, network connection or model. The command-line equivalent is `synthesis-calendar-sync demo`.
+Open **Synthesis Calendar Sync** on your desktop to explore an invented day. Switch between the scheduling desk and the shared calendars. The sample runs without an account, network connection or model. The command-line equivalent is `synthesis-calendar-sync demo`.
 
 In a source build, open **Assistant view → Google Calendar demo**. The six events on March 16, 2027 use Eastern time. Start with **No approval** and compare **Owner only** with **Approve both readers**. The owner and scheduler can both see a shared title, so both must be approved before scheduling instructions appear. Switch between **Google events**, **Title reader** and **Free/busy only**. The last view always shows six Busy blocks. **Withdraw approval** returns the saved titles to Busy. No change leaves the simulation.
 
@@ -28,7 +39,7 @@ The corresponding Mac command is `mac compare --include-agenda --match-local-blo
 
 ## Set up your calendars
 
-1. **Set up local inference.** Install and start [Ollama](https://ollama.com/download), then open the app’s model controls. Choose a supported model and download it. Calendar Sync uses an installed local model for your events. The smaller Qwen2.5 1.5B is an option for limited memory. Gemma 4 12B is preferred when installed. A download requires internet access and disk space. Classifying calendar text uses no paid tokens.
+1. **Choose a local model.** Desktop Preview 3 includes Calendar Lite. For the desktop source on this branch, install and start [Ollama](https://ollama.com/download), then open the app’s model controls. Choose a supported model and download it. The smaller Qwen2.5 1.5B is an option for limited memory. Gemma 4 12B is preferred when installed. A download requires internet access and disk space. Classifying calendar text uses no paid tokens.
 2. **Connect accounts.** Choose a recognizable local name for each account. Google and Microsoft use your system browser. Apple uses your Apple Account email and an app-specific password. Accounts must permit the calendar access you request. For builds without a registered sign-in client, expand the connection settings and use your organization’s own registration. [Provider setup](docs/accounts.md)
 3. **Choose calendars.** Pick one source and one destination, or select several calendars to create paused Busy-only routes in both directions. A route controls one direction. Each direction can have its own audience and policy.
 4. **Preview the route.** Compare the proposed titles and the free/busy view. You can authorize the reason and the booking instruction separately, then explicitly allow book-over guidance for focus time. Check the people who can read titles on the destination. A group, unknown reader or unverified sharing arrangement gives everyone the generic Busy title. Booking advice does not grant editing rights.
@@ -46,7 +57,7 @@ To switch, review the matches and gaps, turn off the old rule for that direction
 
 ## Command line
 
-The native owner calendar shows Day, Week or Agenda. Open an original to see its owned copies, including the exact title on each destination. Overlapping originals remain separate. Use the desktop reader to rename a writable, non-recurring appointment without guests, or open a supported provider editor. The [iPhone and iPad app](ios/README.md) uses device calendars and Apple's event editor. A desktop computer handles background cross-provider writes.
+The native owner calendar shows Day, Week or Agenda. Open an original to see its owned copies, including the exact title on each destination. Overlapping originals remain separate. Use the desktop reader to rename a writable, non-recurring appointment without guests, or open a supported provider editor.
 
 Commands accept `--json` for scripts. Account names below are examples. Replace the calendar IDs and event references with values from your own local output.
 
