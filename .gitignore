@@ -1,5 +1,6 @@
 /target/
 /dist/
+/ios/.build/
 /.DS_Store
 *.sqlite*
 *.log
