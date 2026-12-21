@@ -18,6 +18,27 @@ private struct EditRequest: Identifiable {
   let event: EKEvent
 }
 
+private struct SuggestionStatus: View {
+  @Environment(\.scenePhase) private var phase
+  @State private var available = false
+
+  var body: some View {
+    Text(
+      available
+        ? "Apple Intelligence uses the title of the event you open on this device. Suggestions never change events or availability."
+        : "Suggestions use Apple Intelligence when available on this device. Your calendar works without it."
+    )
+    .task(id: phase) {
+      guard phase == .active else { return }
+      // Keep model discovery off the main actor. The switch must work even
+      // while the system is determining whether a model is available.
+      let ready = await Task.detached(priority: .utility) { TitleSuggestions.available }.value
+      guard !Task.isCancelled else { return }
+      available = ready
+    }
+  }
+}
+
 struct CalendarHome: View {
   @EnvironmentObject private var model: DeviceCalendar
   @Environment(\.scenePhase) private var phase
@@ -177,11 +198,12 @@ struct CalendarHome: View {
           Toggle("Private category suggestions", isOn: $privateSuggestions)
             .accessibilityIdentifier("private-title-suggestions")
         } footer: {
-          Text(
-            TitleSuggestions.available
-              ? "Apple Intelligence uses the title of the event you open on this device. Suggestions never change events or availability."
-              : "Suggestions use Apple Intelligence when available on this device. Your calendar works without it."
-          )
+          if privateSuggestions {
+            SuggestionStatus()
+          } else {
+            Text("Private suggestions are off. Calendar won’t use event titles to suggest categories.")
+              .accessibilityIdentifier("private-title-suggestions-off")
+          }
         }
         if model.mode == .device {
           Section {

@@ -109,6 +109,8 @@ final class CalendarSyncUITests: XCTestCase {
       let control = app.switches["private-title-suggestions"].firstMatch
       XCTAssertTrue(control.waitForExistence(timeout: 6))
       XCTAssertEqual(control.value as? String, expected)
+      let off = app.staticTexts["private-title-suggestions-off"]
+      if expected == "0" { XCTAssertTrue(off.waitForExistence(timeout: 6)) }
       // SwiftUI exposes the full labeled row as well as the switch at its
       // trailing edge. A tap on the center of the row misses the control.
       let thumb = control.switches.firstMatch
@@ -118,6 +120,7 @@ final class CalendarSyncUITests: XCTestCase {
         control.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
       }
       XCTAssertEqual(control.value as? String, expected == "1" ? "0" : "1")
+      if expected == "1" { XCTAssertTrue(off.waitForExistence(timeout: 6)) }
       app.terminate()
     }
   }
