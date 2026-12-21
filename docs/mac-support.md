@@ -4,7 +4,9 @@ Version 1.0 • [iPhone and iPad](#iphone-and-ipad) • [Mac](#mac) • [Get hel
 
 ## iPhone and iPad
 
-On iOS or iPadOS 17 or later, choose **Use my calendars**, allow full Calendar access and select the calendars to show. You can also choose **Explore invented calendars** without granting access. If a calendar is missing, check that it appears in Apple Calendar and that Synthesis Calendar has access under **Settings → Privacy & Security → Calendars**. Tap **Refresh** to read the latest events on the device.
+[Download Synthesis Calendar for iPhone and iPad on the US App Store](https://apps.apple.com/us/app/synthesis-calendar/id6849639503). The app is free and requires iOS or iPadOS 17 or later.
+
+Choose **Use my calendars**, allow full Calendar access and select the calendars to show. You can also choose **Explore invented calendars** without granting access. If a calendar is missing, check that it appears in Apple Calendar and that Synthesis Calendar has access under **Settings → Privacy & Security → Calendars**. Tap **Refresh** to read the latest events on the device.
 
 Use **Today** to return to your day, tap the clock to find an open hour or tap the month and year to jump to a date. A wider window shows the schedule alongside a timeline or event details. Clear search and review filters before relying on a gap in the schedule.
 
