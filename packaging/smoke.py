@@ -301,11 +301,35 @@ exit $process.ExitCode"""
     )
 
 
+def verify_windows_icons(directory):
+    """Check both the shell's icon group and each size of the shipping icon."""
+    import ctypes
+
+    extract = ctypes.WinDLL("shell32").ExtractIconExW
+    extract.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint
+    ]
+    extract.restype = ctypes.c_uint
+    icon = (Path(__file__).parent / "icons/CalendarSync.ico").read_bytes()
+    count = struct.unpack_from("<H", icon, 4)[0]
+    for name in (CLI, GUI):
+        binary = directory / (name + ".exe")
+        if extract(str(binary.resolve()), -1, None, None, 0) != 1:
+            raise ValueError(f"Expected one Windows shell icon group in {binary}")
+        data = binary.read_bytes()
+        for index in range(count):
+            size, start = struct.unpack_from("<II", icon, 14 + 16 * index)
+            if not 0 < size <= len(icon) - start or icon[start:start + size] not in data:
+                raise ValueError(f"Missing Calendar icon frame {index} in {binary}")
+    print(f"Verified {count} Windows icon sizes in both executables in {directory}")
+
+
 def windows(files, tmp, args):
     archive = one(files, f"*-{args.target}.zip")
     dest = tmp / "portable"
     with zipfile.ZipFile(archive) as package:
         package.extractall(dest)
+    verify_windows_icons(dest)
     if args.install:
         setup = one(files, f"*-{args.target}-setup.exe")
         dest = Path(os.environ["LOCALAPPDATA"]) / "Programs" / TITLE
@@ -320,6 +344,8 @@ def windows(files, tmp, args):
         for library in Path(driver).glob("*.dll"):
             shutil.copy2(library, dest)
     try:
+        if args.install:
+            verify_windows_icons(dest)
         consumer(dest, tmp / "data", args.screenshot)
         if args.install:
             background_worker(dest, tmp / "data")
