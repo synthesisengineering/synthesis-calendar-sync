@@ -119,6 +119,49 @@ def profile(path, keychain, options):
         out.write(f"profile={identifier}\ncertificate={certificate}\n")
 
 
+def check_app_icon(archive, base, info):
+    """Reject an uncompiled Icon Composer folder or an incomplete universal icon."""
+    resources = {
+        entry.filename[len(base) :]
+        for entry in archive.infolist()
+        if entry.filename.startswith(base) and entry.file_size > 0
+    }
+    require("Assets.car" in resources, "Missing compiled icon catalog Assets.car.")
+    require(
+        info.get("CFBundleDisplayName") == "Synthesis Calendar",
+        "Unexpected Calendar display name.",
+    )
+    for key, name in (
+        ("CFBundleIcons", "AppIcon60x60"),
+        ("CFBundleIcons~ipad", "AppIcon76x76"),
+    ):
+        primary = info.get(key, {}).get("CFBundlePrimaryIcon", {})
+        require(
+            primary.get("CFBundleIconName") == "AppIcon"
+            and name in primary.get("CFBundleIconFiles", []),
+            f"{key} must register the AppIcon artwork for {name}.",
+        )
+        require(
+            any(
+                re.fullmatch(rf"{name}(?:@[123]x)?(?:~ipad)?\.png", resource)
+                for resource in resources
+            ),
+            f"Missing {name} icon in the packaged app.",
+        )
+
+
+def check_simulator(path):
+    base = "CalendarSync.app/"
+    with zipfile.ZipFile(path) as archive:
+        info = plistlib.loads(archive.read(base + "Info.plist"))
+        require(
+            info.get("CFBundleIdentifier") == "org.synthesiswork.calendar-sync.mobile"
+            and "iPhoneSimulator" in info.get("CFBundleSupportedPlatforms", []),
+            "Expected the Calendar simulator app.",
+        )
+        check_app_icon(archive, base, info)
+
+
 def check_ipa(path):
     with zipfile.ZipFile(path) as archive:
         files = [
@@ -128,6 +171,7 @@ def check_ipa(path):
         ]
         require(len(files) == 1, "Expected one iOS app in the IPA.")
         info = plistlib.loads(archive.read(files[0]))
+        check_app_icon(archive, files[0].removesuffix("Info.plist"), info)
     require(
         info["CFBundleIdentifier"] == os.environ["IOS_BUNDLE_ID"],
         "Exported bundle ID differs from the publisher configuration.",
@@ -154,6 +198,8 @@ def main():
     setup.add_argument("profile", type=Path)
     setup.add_argument("keychain")
     setup.add_argument("options", type=Path)
+    simulator = tasks.add_parser("simulator")
+    simulator.add_argument("path", type=Path)
     exported = tasks.add_parser("ipa")
     exported.add_argument("path", type=Path)
     value = args.parse_args()
@@ -161,6 +207,8 @@ def main():
         version_tag()
     elif value.task == "profile":
         profile(value.profile, value.keychain, value.options)
+    elif value.task == "simulator":
+        check_simulator(value.path)
     else:
         check_ipa(value.path)
 

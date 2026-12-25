@@ -1,4 +1,6 @@
-# Installing Synthesis Calendar Sync
+<img src="icons/calendar.svg" width="72" height="72" alt="">
+
+# Installing Synthesis Calendar
 
 Each native package contains the desktop app and the `synthesis-calendar-sync` command. Open the app to explore the invented calendar. In **Assistant view**, compare the exact titles displayed on each sample destination. Connecting an account and enabling a route are separate actions.
 

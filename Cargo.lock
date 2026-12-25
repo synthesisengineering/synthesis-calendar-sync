@@ -596,6 +596,7 @@ version = "0.1.0-preview.2"
 dependencies = [
  "chrono",
  "eframe",
+ "find-msvc-tools",
  "image",
  "serde",
  "serde_json",
@@ -3802,6 +3803,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "directories",
+ "find-msvc-tools",
  "flate2",
  "fs2",
  "iana-time-zone",

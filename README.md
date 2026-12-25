@@ -1,4 +1,6 @@
-# Synthesis Calendar Sync
+<img src="packaging/icons/calendar.svg" width="72" height="72" alt="">
+
+# Synthesis Calendar
 
 See your availability from any of your calendars. Calendar Sync places busy blocks across Google Calendar, iCloud and Outlook. You choose which calendars receive them and whether their readers can see a booking instruction.
 

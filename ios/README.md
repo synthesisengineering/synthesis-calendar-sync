@@ -1,3 +1,5 @@
+<img src="../packaging/icons/calendar.svg" width="72" height="72" alt="">
+
 # Synthesis Calendar for iPhone and iPad
 
 [Download the free app from the US App Store](https://apps.apple.com/us/app/synthesis-calendar/id6849639503). The same app runs on iPhone with iOS 17 or later and iPad with iPadOS 17 or later.
@@ -20,7 +22,7 @@ The mobile app refreshes from EventKit when you open it or iOS reports a change.
 
 ## Build and verify
 
-Open [CalendarSync.xcodeproj](CalendarSync.xcodeproj) in Xcode. Choose the CalendarSync scheme and an iOS 17 or newer iPhone or iPad simulator. The UI test opens an invented family appointment and checks the labels on its copies. The calendar-index tests also run with Swift Package Manager.
+Open [CalendarSync.xcodeproj](CalendarSync.xcodeproj) in Xcode. Use Xcode 26 or newer to compile the app icon. The simulator download and exported device package must include the compiled catalog and register icons for both phone and tablet. Choose the CalendarSync scheme and an iOS 17 or newer iPhone or iPad simulator. The UI test opens an invented family appointment and checks the labels on its copies. The calendar-index tests also run with Swift Package Manager.
 
 The iPhone workflow creates a disposable simulator for the EventKit integration tests. It checks the reader with Calendar access revoked, then grants full access and creates two local fixture calendars. The test opens the original in Apple's event editor, changes its title, and reads both events back from a separate EventKit store. The scheduling copy keeps its label and has no editor, even when its original is filtered out. The workflow removes its simulator after testing.
 

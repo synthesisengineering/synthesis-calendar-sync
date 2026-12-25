@@ -1,7 +1,7 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Synthesis Calendar Sync
+Name=Synthesis Calendar
 Comment=Keep availability in sync across calendars
 Exec=synthesis-calendar-sync-desktop
 Icon=org.synthesiswork.CalendarSync
