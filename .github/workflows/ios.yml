@@ -16,10 +16,18 @@ concurrency:
 
 jobs:
   calendar:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the Icon Composer toolchain and packaging tests
+        run: |
+          xcodebuild -version
+          test "$(xcrun --sdk iphonesimulator --show-sdk-version | cut -d. -f1)" -ge 26
+          python packaging/test_identity.py
       - name: Test calendar identity and duplicate handling
         run: swift test --package-path ios
       - name: Create a disposable iPhone
@@ -83,6 +91,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$release" CODE_SIGNING_ALLOWED=NO build
           built="$release/Build/Products/Release-iphonesimulator/CalendarSync.app"
           ditto -c -k --sequesterRsrc --keepParent "$built" CalendarSync-iOS-Simulator.zip
+          python packaging/ios_release.py simulator CalendarSync-iOS-Simulator.zip
           extracted="$RUNNER_TEMP/calendar-download"
           ditto -x -k CalendarSync-iOS-Simulator.zip "$extracted"
           app="$extracted/CalendarSync.app"
@@ -96,6 +105,10 @@ jobs:
           xcrun simctl install "$DEVICE" "$app"
           installed=$(xcrun simctl get_app_container "$DEVICE" "$bundle" app)
           cmp "$app/CalendarSync" "$installed/CalendarSync"
+          cmp "$app/Assets.car" "$installed/Assets.car"
+          for icon in "$app"/AppIcon*.png; do
+            cmp "$icon" "$installed/$(basename "$icon")"
+          done
           xcrun simctl launch "$DEVICE" "$bundle" -use-device-calendars NO
           test -s iPhone.png
           shasum -a 256 CalendarSync-iOS-Simulator.zip iPhone.png > Simulator-SHA256SUMS
