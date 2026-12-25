@@ -552,7 +552,7 @@ impl Desktop {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Synthesis Calendar Sync")
+                        RichText::new("Synthesis Calendar")
                             .color(Color32::WHITE)
                             .size(19.)
                             .strong(),

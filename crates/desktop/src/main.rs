@@ -35,7 +35,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Synthesis Calendar Sync")
+            .with_title("Synthesis Calendar")
             .with_app_id("org.synthesiswork.CalendarSync")
             .with_icon(icon)
             .with_inner_size([980., 740.])
@@ -43,7 +43,7 @@ fn run() -> Result<(), String> {
         ..Default::default()
     };
     eframe::run_native(
-        "Synthesis Calendar Sync",
+        "Synthesis Calendar",
         native,
         Box::new(move |cc| Ok(Box::new(Desktop::new(&cc.egui_ctx, opts, worker_verdict)))),
     )

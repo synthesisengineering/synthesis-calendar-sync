@@ -7,7 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		2FCA070503C656D53C1D1D20 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DF107BD882AA22F1FCF9941B /* Assets.xcassets */; };
+		2FCA070503C656D53C1D1D20 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = DF107BD882AA22F1FCF9941B /* AppIcon.icon */; };
 		5A841A31A4B11D3E6BC4B59A /* CalendarIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAFD0FE76E8F6B5F4F5F6D70 /* CalendarIndex.swift */; };
 		7F25C18245E9FCE1B6919B50 /* DeviceCalendarIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5120994EB8175D6F9314A698 /* DeviceCalendarIntegrationTests.swift */; };
 		B0573D8FA132A658879094CE /* CalendarSyncUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA23D565E8E288921CFAE21F /* CalendarSyncUITests.swift */; };
@@ -39,7 +39,7 @@
 		7ADF1876E6988B9A7E1B4082 /* CalendarSyncUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CalendarSyncUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A3442A338AD15BF9BAF45B26 /* DeviceCalendar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceCalendar.swift; sourceTree = "<group>"; };
 		D418012FBDE6D6537B48B07C /* CalendarSync.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = CalendarSync.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		DF107BD882AA22F1FCF9941B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		DF107BD882AA22F1FCF9941B /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		EA23D565E8E288921CFAE21F /* CalendarSyncUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarSyncUITests.swift; sourceTree = "<group>"; };
 		EAFD0FE76E8F6B5F4F5F6D70 /* CalendarIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalendarIndex.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -87,7 +87,7 @@
 		AF17CBCC695520E4DE331514 /* App */ = {
 			isa = PBXGroup;
 			children = (
-				DF107BD882AA22F1FCF9941B /* Assets.xcassets */,
+				DF107BD882AA22F1FCF9941B /* AppIcon.icon */,
 				67498ABA2592969A6C7A5685 /* CalendarHome.swift */,
 				A3442A338AD15BF9BAF45B26 /* DeviceCalendar.swift */,
 			);
@@ -201,7 +201,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				2FCA070503C656D53C1D1D20 /* Assets.xcassets in Resources */,
+				2FCA070503C656D53C1D1D20 /* AppIcon.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

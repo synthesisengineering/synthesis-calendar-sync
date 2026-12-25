@@ -1,7 +1,7 @@
 #define Product "Synthesis Calendar Sync"
 [Setup]
 AppId={{D9546757-752F-4301-A842-6FD9967BA151}
-AppName={#Product}
+AppName=Synthesis Calendar
 AppPublisher=Synthesis Work
 AppPublisherURL=https://synthesiswork.org/calendar-sync/
 AppVersion={#ProductVersion}

@@ -1,3 +1,5 @@
+<img src="../packaging/icons/calendar.svg" width="72" height="72" alt="">
+
 # Synthesis Calendar for iPhone and iPad
 
 [Download the free app from the US App Store](https://apps.apple.com/us/app/synthesis-calendar/id6849639503). The same app runs on iPhone with iOS 17 or later and iPad with iPadOS 17 or later.

@@ -7,13 +7,11 @@ import platform
 import plistlib
 import re
 import shutil
-import struct
 import subprocess
 import tarfile
 import tempfile
 import tomllib
 import zipfile
-import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -26,45 +24,6 @@ GUI = CLI + "-desktop"
 
 def run(*args, **kwargs):
     return subprocess.run([str(v) for v in args], check=True, **kwargs)
-
-
-def icon(size):
-    """The product mark, a pair of offset calendar blocks on a dark green tile."""
-    raw = bytearray()
-    for y in range(size):
-        raw.append(0)
-        for x in range(size):
-            px, py = (x + 0.5) / size, (y + 0.5) / size
-            corner_x = max(0.13 - px, px - 0.87, 0)
-            corner_y = max(0.13 - py, py - 0.87, 0)
-            color = (26, 68, 55, 255)
-            if corner_x * corner_x + corner_y * corner_y >= 0.13**2:
-                color = (0, 0, 0, 0)
-            elif 0.19 < px < 0.70 and 0.22 < py < 0.7:
-                color = (164, 206, 180, 255)
-            if 0.30 < px < 0.81 and 0.33 < py < 0.81:
-                color = (247, 249, 239, 255)
-                if 0.35 < px < 0.76 and (0.38 < py < 0.46 or 0.52 < py < 0.76):
-                    color = (31, 81, 64, 255)
-                if 0.54 < px < 0.72 and 0.6 < py < 0.71:
-                    color = (164, 206, 180, 255)
-            raw.extend(color)
-
-    def chunk(tag, data):
-        return (
-            struct.pack(">I", len(data))
-            + tag
-            + data
-            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        )
-
-    header = struct.pack(">2I5B", size, size, 8, 6, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(raw))
-        + chunk(b"IEND", b"")
-    )
 
 
 def include_binaries(source, dest, suffix=""):
@@ -96,8 +55,8 @@ def macos(binary, out, staging, version, stem):
     with (contents / "Info.plist").open("wb") as dest:
         plistlib.dump(
             {
-                "CFBundleDisplayName": TITLE,
-                "CFBundleName": TITLE,
+                "CFBundleDisplayName": "Synthesis Calendar",
+                "CFBundleName": "Synthesis Calendar",
                 "CFBundleIdentifier": APP_ID,
                 "CFBundleExecutable": GUI,
                 "CFBundlePackageType": "APPL",
@@ -113,12 +72,7 @@ def macos(binary, out, staging, version, stem):
             },
             dest,
         )
-    iconset = staging / "CalendarSync.iconset"
-    iconset.mkdir()
-    for size in [16, 32, 128, 256, 512]:
-        (iconset / f"icon_{size}x{size}.png").write_bytes(icon(size))
-        (iconset / f"icon_{size}x{size}@2x.png").write_bytes(icon(size * 2))
-    run("iconutil", "-c", "icns", "-o", resources / "CalendarSync.icns", iconset)
+    shutil.copy2(HERE / "icons/CalendarSync.icns", resources / "CalendarSync.icns")
     identity = os.environ.get("CALENDAR_MAC_APP_IDENTITY", "-")
     sign = ["codesign", "--force", "--sign", identity]
     if identity != "-":
@@ -233,13 +187,7 @@ def windows(binary, out, staging, version, stem):
         shutil.which("ISCC.exe")
         or Path(os.environ.get("ProgramFiles(x86)", "")) / "Inno Setup 6/ISCC.exe"
     )
-    png = icon(256)
-    ico = staging / "calendar.ico"
-    ico.write_bytes(
-        struct.pack("<HHH", 0, 1, 1)
-        + struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png), 22)
-        + png
-    )
+    ico = HERE / "icons/CalendarSync.ico"
     run(
         program,
         "/Qp",
@@ -262,7 +210,7 @@ def windows(binary, out, staging, version, stem):
 def linux(binary, out, staging, version, stem, target):
     payload = staging / stem
     include_binaries(binary, payload / "bin")
-    (payload / "calendar-sync.png").write_bytes(icon(256))
+    shutil.copy2(ROOT / "crates/desktop/assets/calendar-sync.png", payload / "calendar-sync.png")
     for file in ["calendar-sync.desktop", "install.sh", "uninstall.sh"]:
         shutil.copy2(HERE / file, payload / file)
     for file in ("install.sh", "uninstall.sh"):
