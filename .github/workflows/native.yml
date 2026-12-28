@@ -27,7 +27,21 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+    # The Apple silicon check installs the app, so on a maintainer's own Mac it runs in a virtual one, deleted after it.
+    # It goes there only when VIRTUAL_MAC_ACTORS (a repository variable: a JSON list of GitHub logins) names both the
+    # person who started the run and the one who started this attempt, and the code is on a branch of this repository.
+    # Every other run, a fork's included, and every run while the variable is unset, uses GitHub's Mac. This is routing,
+    # not the control: a fork's run waits for a maintainer, who approves it only after reading what it changes under
+    # .github/, and the Mac checks each job again before its first step.
+    # A signed build holds Apple's keys and makes the downloads: it stays on GitHub's Mac.
+    runs-on: >-
+      ${{ matrix.target == 'aarch64-apple-darwin' && !inputs.signing
+      && contains(fromJSON(vars.VIRTUAL_MAC_ACTORS || '[]'), github.actor)
+      && contains(fromJSON(vars.VIRTUAL_MAC_ACTORS || '[]'), github.triggering_actor)
+      && (contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+      || github.event.pull_request.head.repo.full_name == github.repository)
+      && fromJSON('["self-hosted", "macOS", "ARM64", "virtual-mac"]')
+      || matrix.os }}
     # Finish the current installer check on each platform before testing its newest revision.
     concurrency:
       group: calendar-package-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ matrix.target }}
@@ -62,22 +76,31 @@ jobs:
           $opengl = Get-ChildItem $driver -Recurse -Filter opengl32.dll | Select-Object -First 1
           if (!$opengl) { throw 'Missing software OpenGL driver.' }
           "CALENDAR_SMOKE_DISPLAY=$($opengl.DirectoryName)" >> $env:GITHUB_ENV
+      - name: Add Rust's toolchain manager where the Mac has none
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: |
+          if ! command -v rustup >/dev/null; then
+            brew install rustup
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
       - name: Set up Rust and verify runner target
         shell: bash
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
           rustc -vV | grep -Fx 'host: ${{ matrix.target }}'
+      # A signed build starts clean: nothing another run built and saved goes into a download.
       - uses: actions/cache@v4
+        if: ${{ !inputs.signing }}
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: rust-${{ runner.environment }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            rust-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-
-            rust-${{ matrix.target }}-
+            rust-${{ runner.environment }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-
+            rust-${{ runner.environment }}-${{ matrix.target }}-
       - name: Check single-Mac sync and local receipt matching on invented calendars
         if: matrix.target == 'aarch64-apple-darwin'
         shell: bash

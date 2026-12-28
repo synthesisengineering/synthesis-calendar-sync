@@ -16,7 +16,21 @@ concurrency:
 
 jobs:
   calendar:
-    runs-on: macos-26
+    # A maintainer's own checks can run in a virtual Mac on one of their Macs, deleted after the job. A job goes
+    # there only when VIRTUAL_MAC_ACTORS (a repository variable: a JSON list of GitHub logins) names both the person who
+    # started the run and the one who started this attempt, and the code is on a branch of this repository. Every other
+    # run, a fork's included, and every run while the variable is unset, uses GitHub's Mac. This is routing, not the
+    # control: a fork's run waits for a maintainer, who approves it only after reading what it changes under .github/, and
+    # the Mac checks each job again before its first step.
+    # A release that calls this file stays on GitHub's Macs, so nothing else can touch its downloads.
+    runs-on: >-
+      ${{ contains(github.workflow_ref, '/.github/workflows/ios.yml@')
+      && contains(fromJSON(vars.VIRTUAL_MAC_ACTORS || '[]'), github.actor)
+      && contains(fromJSON(vars.VIRTUAL_MAC_ACTORS || '[]'), github.triggering_actor)
+      && (contains(fromJSON('["push", "workflow_dispatch"]'), github.event_name)
+      || github.event.pull_request.head.repo.full_name == github.repository)
+      && fromJSON('["self-hosted", "macOS", "ARM64", "virtual-mac"]')
+      || 'macos-26' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
